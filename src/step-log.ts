@@ -1,0 +1,51 @@
+import { appendFile, mkdir } from "node:fs/promises";
+import path from "node:path";
+import type { JobState, StepName } from "./job.ts";
+import type { Step } from "./steps.ts";
+
+export interface StepLogEntry {
+  jobId: string;
+  step: StepName;
+  attempt: number;
+  event: "started" | "finished" | "failed";
+  detail?: string;
+}
+
+export interface StepLog {
+  write(entry: StepLogEntry): Promise<void>;
+}
+
+/** Appends one JSON line per entry to `steps.jsonl` in `directory`. */
+export function createFileStepLog(directory: string, now: () => Date = () => new Date()): StepLog {
+  return {
+    async write(entry) {
+      await mkdir(directory, { recursive: true });
+      const line = JSON.stringify({ time: now().toISOString(), ...entry });
+      await appendFile(path.join(directory, "steps.jsonl"), `${line}\n`, "utf8");
+    },
+  };
+}
+
+function detailOf(step: StepName, state: JobState): { detail?: string } {
+  if (step === "log" && state.outcome !== null) {
+    return { detail: state.outcome };
+  }
+  const rejected = (step === "tests" || step === "skeptic" || step === "babysit") && !state.passed;
+  return rejected ? { detail: `rejected: ${state.feedback}` } : {};
+}
+
+/** Wraps a step so that its start and its end, or its failure, are logged. */
+export function withStepLog(log: StepLog, step: StepName, run: Step): Step {
+  return async (state) => {
+    const entry = { jobId: state.job.id, step, attempt: state.attempt };
+    await log.write({ ...entry, event: "started" });
+    try {
+      const next = await run(state);
+      await log.write({ ...entry, event: "finished", ...detailOf(step, next) });
+      return next;
+    } catch (error) {
+      await log.write({ ...entry, event: "failed", detail: String(error) });
+      throw error;
+    }
+  };
+}
