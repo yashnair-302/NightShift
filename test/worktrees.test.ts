@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { createWorktrees } from "../src/worktrees.ts";
+import { GIT } from "./find-git.ts";
 import { createTarget, gitIn } from "./target-repo.ts";
 
 const job = { id: "job-1", title: "Fix one thing", instructions: "Fix it." };
@@ -14,6 +15,7 @@ async function setUp() {
     worktreesFolder: target.worktreesFolder,
     recordsFolder: path.join(target.root, "state", "worktrees"),
     baseBranch: "master",
+    gitExecutable: GIT,
   });
   const folder = path.join(target.worktreesFolder, job.id);
   const write = async (file: string, contents: string): Promise<void> => {
@@ -28,6 +30,16 @@ async function prepared() {
   await setup.worktrees.prepare(job);
   return { ...setup, worktree: await setup.worktrees.open(job.id) };
 }
+
+test("git is started by its full path, not found through the PATH", async () => {
+  const { worktrees, folder, write, base } = await setUp();
+  vi.stubEnv("PATH", "");
+  onTestFinished(() => void vi.unstubAllEnvs());
+  expect(await worktrees.prepare(job)).toEqual({ path: folder, baseCommit: base });
+  await write("a.txt", "fixed\n");
+  const worktree = await worktrees.open(job.id);
+  expect(await worktree.commit(base, "Fix")).toMatchObject({ status: "committed" });
+});
 
 describe("prepare", () => {
   test("makes a clean worktree on the job's branch and can be repeated", async () => {

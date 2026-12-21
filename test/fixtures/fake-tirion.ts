@@ -8,6 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileS
 import path from "node:path";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
+import { GIT } from "../find-git.ts";
 
 const SCRIPT = fileURLToPath(import.meta.url);
 
@@ -74,7 +75,7 @@ async function main(folder: string, args: string[]): Promise<void> {
     writeFileSync(path.join(worktree, file), contents);
   }
   plan.remove?.forEach((file) => rmSync(path.join(worktree, file), { recursive: true }));
-  plan.git?.forEach((command) => execFileSync("git", command, { cwd: worktree, stdio: "ignore" }));
+  plan.git?.forEach((command) => execFileSync(GIT, command, { cwd: worktree, stdio: "ignore" }));
 
   if (plan.hang) {
     spawn(process.execPath, [SCRIPT, "hang", folder, ...args], { stdio: "ignore", detached: true });

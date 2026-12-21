@@ -24,11 +24,12 @@ test("the example file has exactly the known settings", async () => {
 
 test("every wrong value is reported at once", async () => {
   const { file } = await setUp({
-    targetRepo: "relative", baseBranch: "--force", model: undefined, effort: "huge", timeLimitSeconds: 0, typo: 1,
+    targetRepo: "relative", baseBranch: "--force", gitExecutable: "git", model: undefined, effort: "huge", timeLimitSeconds: 0, typo: 1,
   });
   const error = await loadSettings(file).catch((reason: Error) => reason.message);
   for (const text of [
     '"targetRepo" must be a full path', '"baseBranch" must be a name', '"model" is missing',
+    '"gitExecutable" must be a full path',
     '"effort" must be one of', '"timeLimitSeconds" must be a whole number', '"typo" is not a setting',
   ]) {
     expect(error).toContain(text);
@@ -52,6 +53,21 @@ test("a missing branch, folder clash and missing Tirion are explained", async ()
   await mkdir(path.join(repo, "sub"));
   expect(await attempt({ targetRepo: path.join(repo, "sub") })).toContain("must be the top folder");
   expect(await attempt({ targetRepo: path.join(root, "none") })).toContain("is not a git repo");
+});
+
+test("a missing or wrong git is explained, without blaming the repo", async () => {
+  const { file, root } = await setUp({ gitExecutable: path.resolve("no-such-git.exe") });
+  const missing = await loadSettings(file).catch((reason: Error) => reason.message);
+  expect(missing).toContain('"gitExecutable" was not found');
+  expect(missing).not.toContain("targetRepo");
+
+  const values = JSON.parse(await readFile(file, "utf8")) as object;
+  const attempt = async (gitExecutable: string) => {
+    await writeFile(file, JSON.stringify({ ...values, gitExecutable }));
+    return loadSettings(file).catch((reason: Error) => reason.message);
+  };
+  expect(await attempt(process.execPath)).toContain('"gitExecutable" does not run as git');
+  expect(await attempt(root)).toContain('"gitExecutable" was not found');
 });
 
 test("unreadable settings and incomplete jobs are refused", async () => {

@@ -1,6 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { git } from "./git.ts";
+import { createGit } from "./git.ts";
 import { isInside, isSamePath, realLocation, unlessMissing } from "./paths.ts";
 import { SetupError } from "./setup-error.ts";
 
@@ -8,6 +8,7 @@ export interface Settings {
   targetRepo: string;
   worktreesFolder: string;
   baseBranch: string;
+  gitExecutable: string;
   tirionExecutable: string;
   model: string;
   effort: string;
@@ -39,6 +40,7 @@ const CHECKS: Record<keyof Settings, Check> = {
   targetRepo: absolutePath,
   worktreesFolder: absolutePath,
   baseBranch: word,
+  gitExecutable: absolutePath,
   tirionExecutable: absolutePath,
   model: word,
   effort,
@@ -55,7 +57,21 @@ function problemsInFields(values: Record<string, unknown>): string[] {
   return [...wrong, ...unknown.map((name) => `"${name}" is not a setting`)];
 }
 
-async function repoProblem({ targetRepo, baseBranch }: Settings): Promise<string | undefined> {
+async function gitProblem({ gitExecutable }: Settings): Promise<string | undefined> {
+  const found = await unlessMissing(stat(gitExecutable));
+  if (!found?.isFile()) {
+    return `"gitExecutable" was not found: ${gitExecutable}`;
+  }
+  try {
+    const version = await createGit(gitExecutable)(["--version"], { cwd: path.dirname(gitExecutable) });
+    return version.startsWith("git version ") ? undefined : `"gitExecutable" is not git: ${gitExecutable}`;
+  } catch {
+    return `"gitExecutable" does not run as git: ${gitExecutable}`;
+  }
+}
+
+async function repoProblem({ targetRepo, baseBranch, gitExecutable }: Settings): Promise<string | undefined> {
+  const git = createGit(gitExecutable);
   let top: string;
   try {
     top = (await git(["rev-parse", "--show-toplevel"], { cwd: targetRepo })).trim();
@@ -111,7 +127,14 @@ export async function loadSettings(file: string): Promise<Settings> {
   const values = await readObject(file);
   refuse(file, problemsInFields(values));
   const settings = values as unknown as Settings;
-  const problems = await Promise.all([repoProblem(settings), folderProblem(settings), tirionProblem(settings)]);
+  const gitTrouble = await gitProblem(settings);
+  const problems = await Promise.all([
+    gitTrouble,
+    // Without a working git, this check would blame the repo.
+    gitTrouble === undefined ? repoProblem(settings) : undefined,
+    folderProblem(settings),
+    tirionProblem(settings),
+  ]);
   refuse(file, problems.filter((problem) => problem !== undefined));
   return settings;
 }

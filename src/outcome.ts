@@ -80,15 +80,32 @@ export function parseReport(stdout: string): TirionReport {
   }
 }
 
+/** Adds up a text such as "4h 16m", in which every number is followed by its unit. */
+function durationMs(text: string): number {
+  const counts = text.match(/\d+/g) ?? [];
+  const units = [...text.matchAll(/\d\s*([dhms])/gi)].map(([, unit]) => UNIT_MS[unit!.toLowerCase()] ?? 0);
+  return units.reduce((sum, unitMs, index) => sum + Number(counts[index]) * unitMs, 0);
+}
+
+/** The first date and time that follows "resets" on the same line. */
+function findResetDate(text: string): RegExpExecArray | null {
+  for (const line of text.split("\n")) {
+    const start = line.search(/resets/i);
+    const found = start === -1 ? null : /(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d)/i.exec(line.slice(start));
+    if (found !== null) {
+      return found;
+    }
+  }
+  return null;
+}
+
 /** "resets in 4h 16m" is preferred, then a local "(2026-10-11 15:42)", then "resets at 3:30pm". */
 export function findResetTime(text: string, now: Date): Date | undefined {
   const duration = /resets in ((?:\d+\s*(?:d|h|m|s)[a-z]*[\s,]*)+)/i.exec(text)?.[1];
   if (duration !== undefined) {
-    const parts = [...duration.matchAll(/(\d+)\s*([dhms])/gi)];
-    const wait = parts.reduce((sum, [, count, unit]) => sum + Number(count) * (UNIT_MS[unit!.toLowerCase()] ?? 0), 0);
-    return new Date(now.getTime() + wait);
+    return new Date(now.getTime() + durationMs(duration));
   }
-  const local = /resets[^\n]*?(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d)/i.exec(text);
+  const local = findResetDate(text);
   if (local !== null) {
     const date = new Date(`${local[1]}T${local[2]}:00`);
     return Number.isNaN(date.getTime()) || date <= now ? undefined : date;

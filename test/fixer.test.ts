@@ -11,6 +11,7 @@ import { SetupError } from "../src/setup-error.ts";
 import { createFileStepLog } from "../src/step-log.ts";
 import { createTirionRunner, PASSED_VARIABLES, type TirionOptions } from "../src/tirion.ts";
 import { createWorktrees } from "../src/worktrees.ts";
+import { GIT } from "./find-git.ts";
 import type { FakeRun } from "./fixtures/fake-tirion.ts";
 import { readStepLog } from "./helpers.ts";
 import { createTarget, FAKE_TIRION, gitIn, isAlive, planRuns } from "./target-repo.ts";
@@ -37,6 +38,7 @@ async function setUp(plan: FakeRun[], tirion: Partial<TirionOptions> = {}) {
     worktreesFolder: target.worktreesFolder,
     recordsFolder: path.join(target.root, "state", "worktrees"),
     baseBranch: "master",
+    gitExecutable: GIT,
   });
   const { path: worktreePath } = await worktrees.prepare(job);
   const clock = fastClock();

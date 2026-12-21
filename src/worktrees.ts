@@ -2,7 +2,7 @@ import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:f
 import path from "node:path";
 import { writeFileAtomic } from "./atomic-file.ts";
 import { findForbiddenChange, type ChangedFile } from "./change-policy.ts";
-import { git } from "./git.ts";
+import { createGit, type Git } from "./git.ts";
 import { assertJobId, type Job } from "./job.ts";
 import { exists, isInside, isSamePath, unlessMissing } from "./paths.ts";
 import type { Worktrees } from "./ports.ts";
@@ -15,6 +15,7 @@ export interface WorktreeOptions {
   /** Where to record which worktrees are ours. */
   recordsFolder: string;
   baseBranch: string;
+  gitExecutable: string;
 }
 
 export type CommitResult =
@@ -44,14 +45,14 @@ interface Place {
   record: string;
 }
 
-async function commonGitDir(targetRepo: string): Promise<string> {
+async function commonGitDir(git: Git, targetRepo: string): Promise<string> {
   const output = await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: targetRepo });
   return path.resolve(output.trim());
 }
 
 /** Git's own folder for the worktree at `worktree`, found from the target repo's side. */
-async function findGitDir(targetRepo: string, worktree: string): Promise<string | undefined> {
-  const parent = path.join(await commonGitDir(targetRepo), "worktrees");
+async function findGitDir(git: Git, targetRepo: string, worktree: string): Promise<string | undefined> {
+  const parent = path.join(await commonGitDir(git, targetRepo), "worktrees");
   for (const name of (await unlessMissing(readdir(parent))) ?? []) {
     const directory = path.join(parent, name);
     const link = await unlessMissing(readFile(path.join(directory, "gitdir"), "utf8"));
@@ -80,7 +81,7 @@ async function isOurs({ path: worktree, record }: Place, targetRepo: string): Pr
 }
 
 /** Where a branch is checked out: a path, "" for nowhere, or undefined if there is no such branch. */
-async function checkoutOf(targetRepo: string, branch: string): Promise<string | undefined> {
+async function checkoutOf(git: Git, targetRepo: string, branch: string): Promise<string | undefined> {
   const ref = `refs/heads/${branch}`;
   const output = await git(["for-each-ref", "--format=%(refname)%00%(worktreepath)", ref], { cwd: targetRepo });
   const line = output.split(/\r?\n/).find((text) => text.startsWith(`${ref}\0`));
@@ -88,8 +89,8 @@ async function checkoutOf(targetRepo: string, branch: string): Promise<string | 
 }
 
 /** Saves the claim before anything is created, so that a half-made worktree is still known to be ours. */
-async function claim(place: Place, targetRepo: string): Promise<void> {
-  const checkout = await checkoutOf(targetRepo, place.branch);
+async function claim(git: Git, place: Place, targetRepo: string): Promise<void> {
+  const checkout = await checkoutOf(git, targetRepo, place.branch);
   if (!(await isOurs(place, targetRepo))) {
     if (checkout !== undefined || (await exists(place.path))) {
       throw new Error(`${place.path} or branch ${place.branch} already exists, but NightShift did not make it.`);
@@ -120,7 +121,7 @@ function parseRawDiff(output: string): ChangedFile[] {
   return files;
 }
 
-function openWorktree({ path: worktree, branch }: Place, gitDir: string): JobWorktree {
+function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: string): JobWorktree {
   // The .git file in the worktree can be edited by whoever works there, so git is never asked to read it.
   const env = { GIT_DIR: gitDir, GIT_WORK_TREE: worktree };
   const run = (args: string[], extra: { input?: string; env?: Record<string, string> } = {}) =>
@@ -192,6 +193,7 @@ function openWorktree({ path: worktree, branch }: Place, gitDir: string): JobWor
 /** Gives each job one worktree and one branch, and touches nothing else. */
 export function createWorktrees(options: WorktreeOptions): JobWorktrees {
   const { targetRepo, baseBranch } = options;
+  const git = createGit(options.gitExecutable);
 
   const placeOf = async (jobId: string): Promise<Place> => {
     assertJobId(jobId);
@@ -211,9 +213,9 @@ export function createWorktrees(options: WorktreeOptions): JobWorktrees {
       const place = await placeOf(job.id);
       const base = await git(["rev-parse", "--verify", `refs/heads/${baseBranch}^{commit}`], { cwd: targetRepo });
       const baseCommit = base.trim();
-      await claim(place, targetRepo);
+      await claim(git, place, targetRepo);
       await rm(place.path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-      const gitDir = await findGitDir(targetRepo, place.path);
+      const gitDir = await findGitDir(git, targetRepo, place.path);
       if (gitDir !== undefined) {
         await removeStaleLocks(gitDir, place.branch);
         // Forced twice, because git locks its record of a worktree while making it, and a crash leaves it locked.
@@ -224,11 +226,11 @@ export function createWorktrees(options: WorktreeOptions): JobWorktrees {
     },
     async open(jobId) {
       const place = await placeOf(jobId);
-      const gitDir = await findGitDir(targetRepo, place.path);
+      const gitDir = await findGitDir(git, targetRepo, place.path);
       if (gitDir === undefined || !(await exists(place.path)) || !(await isOurs(place, targetRepo))) {
         throw new Error(`Job ${jobId} has no worktree of its own at ${place.path}.`);
       }
-      return openWorktree(place, gitDir);
+      return openWorktree(git, place, gitDir);
     },
   };
 }

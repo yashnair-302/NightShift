@@ -26,10 +26,13 @@ function gitEnvironment(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 }
 
 /** Runs one git command with hooks off and returns what it printed. */
-export function git(args: readonly string[], { cwd, env, input }: GitOptions): Promise<string> {
-  return new Promise((resolve, reject) => {
+export type Git = (args: readonly string[], options: GitOptions) => Promise<string>;
+
+/** `executable` is a full path, so that nothing else called git on the PATH can be started by mistake. */
+export function createGit(executable: string): Git {
+  return (args, { cwd, env, input }) => new Promise((resolve, reject) => {
     const options = { cwd, env: gitEnvironment(env), maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true };
-    const child = execFile("git", [...SAFE_CONFIG, ...args], options, (error, stdout, stderr) => {
+    const child = execFile(executable, [...SAFE_CONFIG, ...args], options, (error, stdout, stderr) => {
       if (error === null) {
         resolve(stdout);
       } else {

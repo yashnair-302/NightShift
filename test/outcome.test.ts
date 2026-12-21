@@ -42,13 +42,34 @@ test("a usage limit in the report gives its reset time, plus a minute", () => {
 test.each([
   ["resets in 2d 3h", later(51 * HOUR)],
   ["resets in 45 minutes", later(45 * MINUTE)],
+  ["resets in 1 d, 2 hours,3M 4s", later(26 * HOUR + 3 * MINUTE + 4_000)],
+  ["resets in 010m then 5h", later(10 * MINUTE)],
   ["resets on 2026-12-22 01:30", new Date(2026, 11, 22, 1, 30)],
+  ["it resets soon\nand Resets, or resets, on 2026-12-22T01:30 or 2026-12-23 01:30", new Date(2026, 11, 22, 1, 30)],
+  ["resets soon\n2026-12-22 01:30", undefined],
   ["resets at 11:30pm", new Date(2026, 11, 21, 23, 30)],
   ["resets 3am", new Date(2026, 11, 22, 3, 0)],
   ["resets on 2026-12-20 01:30", undefined],
   ["resets soon", undefined],
 ])("the reset time of %j", (text, expected) => {
   expect(findResetTime(text, now)).toEqual(expected);
+});
+
+const LONG = 100_000;
+
+test.each<[string, string, Date | undefined]>([
+  ["digits without a unit", `resets in ${"1".repeat(LONG)}`, undefined],
+  ["a unit, then digits without one", `resets in 1h ${"1".repeat(LONG)}`, later(HOUR)],
+  ["zeros before the number", `resets in ${"0".repeat(LONG)}2h`, later(2 * HOUR)],
+  ["many units", `resets in ${"1s ".repeat(LONG)}`, later(LONG * 1_000)],
+  ["spaces without a unit", `resets in 1${" ".repeat(LONG)}`, undefined],
+  ["spaces before a unit", `resets in 1${" ".repeat(LONG)}h`, later(HOUR)],
+  ["the word resets again and again", "resets ".repeat(LONG), undefined],
+  ["many half dates", `resets ${"2026-12-22 ".repeat(LONG)}`, undefined],
+])("the reset time is found quickly in long input: %s", (_name, text, expected) => {
+  const start = performance.now();
+  expect(findResetTime(text, now)).toEqual(expected);
+  expect(performance.now() - start).toBeLessThan(1_000);
 });
 
 test.each([

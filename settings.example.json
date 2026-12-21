@@ -2,6 +2,7 @@
   "targetRepo": "C:\\path\\to\\target-repo",
   "worktreesFolder": "C:\\path\\to\\worktrees",
   "baseBranch": "main",
+  "gitExecutable": "C:\\path\\to\\git.exe",
   "tirionExecutable": "C:\\path\\to\\tirion.exe",
   "model": "claude-sonnet-5-5",
   "effort": "medium",

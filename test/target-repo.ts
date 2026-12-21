@@ -3,6 +3,7 @@ import { mkdir, readdir, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Settings } from "../src/settings.ts";
+import { GIT } from "./find-git.ts";
 import type { FakeRun, RecordedRun } from "./fixtures/fake-tirion.ts";
 import { readLines, temporaryDirectory } from "./helpers.ts";
 
@@ -10,7 +11,7 @@ export const FAKE_TIRION = fileURLToPath(new URL("./fixtures/fake-tirion.ts", im
 
 export function gitIn(cwd: string, ...args: string[]): string {
   const config = ["user.name=Owner", "user.email=owner@localhost", "core.hooksPath=none"];
-  return execFileSync("git", [...config.flatMap((setting) => ["-c", setting]), ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  return execFileSync(GIT, [...config.flatMap((setting) => ["-c", setting]), ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
 const HOOKS = ["pre-commit", "commit-msg", "post-commit", "post-checkout", "post-index-change", "reference-transaction"];
@@ -42,6 +43,7 @@ export function settingsFor(target: { repo: string; worktreesFolder: string }): 
     targetRepo: target.repo,
     worktreesFolder: target.worktreesFolder,
     baseBranch: "master",
+    gitExecutable: GIT,
     tirionExecutable: process.execPath,
     model: "claude-sonnet-5-5",
     effort: "medium",

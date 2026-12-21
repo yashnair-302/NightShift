@@ -25,6 +25,7 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `targetRepo` | Full path of the repo to work on |
 | `worktreesFolder` | Full path of a folder for the job worktrees, outside the target repo |
 | `baseBranch` | Local branch that each job starts from. It is not fetched first |
+| `gitExecutable` | Full path of git, used for every git command. In PowerShell, `(Get-Command git).Source` shows it |
 | `tirionExecutable` | Full path of Tirion |
 | `model`, `effort` | What Tirion runs on |
 | `timeLimitSeconds` | Longest time for one Tirion run |
