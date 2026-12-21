@@ -1,7 +1,7 @@
 import { OmegaRuntime, ProviderRegistry, type ModelProvider } from "@future-agi/omega-core";
-import { TemporaryProblem } from "./claude-provider.ts";
 import { resumeTime, sleepUntil, systemClock, type Clock } from "./clock.ts";
 import type { StepLog, StepLogEntry } from "./step-log.ts";
+import { TemporaryProblem } from "./temporary-problem.ts";
 
 export interface AgentOptions {
   id: string;

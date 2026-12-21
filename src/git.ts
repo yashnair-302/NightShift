@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { devNull } from "node:os";
+import { cleanEnvironment } from "./program.ts";
 
 /** The target repo is third-party code, so none of its hooks may run, and nothing may keep running afterwards. */
 const SAFE_CONFIG = [
@@ -17,12 +18,15 @@ export interface GitOptions {
   cwd: string;
   env?: Record<string, string>;
   input?: string;
+  /** For commands that use the network; without it a command may take as long as it likes. */
+  timeLimitMs?: number;
 }
 
-/** A GIT_DIR or similar in our own environment would point git at another repo, and git needs no SonarQube token. */
+/** A GIT_DIR or similar in our own environment would point git at another repo. */
 function gitEnvironment(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const inherited = Object.entries(process.env).filter(([name]) => !/^(GIT_|SONAR)/i.test(name));
-  return { ...Object.fromEntries(inherited), GIT_TERMINAL_PROMPT: "0", ...extra };
+  const inherited = Object.entries(cleanEnvironment()).filter(([name]) => !/^GIT_/i.test(name));
+  // Nobody is there to answer a sign-in window either.
+  return { ...Object.fromEntries(inherited), GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", ...extra };
 }
 
 /** Runs one git command with hooks off and returns what it printed. */
@@ -39,13 +43,14 @@ export async function listFiles(git: Git, repo: string, commit: string): Promise
 
 /** `executable` is a full path, so that nothing else called git on the PATH can be started by mistake. */
 export function createGit(executable: string): Git {
-  return (args, { cwd, env, input }) => new Promise((resolve, reject) => {
-    const options = { cwd, env: gitEnvironment(env), maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true };
+  return (args, { cwd, env, input, timeLimitMs = 0 }) => new Promise((resolve, reject) => {
+    const options = { cwd, env: gitEnvironment(env), maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true, timeout: timeLimitMs };
     const child = execFile(executable, [...SAFE_CONFIG, ...args], options, (error, stdout, stderr) => {
       if (error === null) {
         resolve(stdout);
       } else {
-        reject(new Error(`git ${args[0]} failed: ${stderr.trim() || error.message}`, { cause: error }));
+        const reason = timeLimitMs > 0 && error.killed ? "operation timed out" : stderr.trim() || error.message;
+        reject(new Error(`git ${args[0]} failed: ${reason}`, { cause: error }));
       }
     });
     // Git may end without reading its input; its exit code already tells what happened.

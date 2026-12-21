@@ -2,11 +2,11 @@
 
 An overnight maintenance crew for one repository. It will fix technical debt, update packages and look after its own pull requests.
 
-**Status:** the job workflow, crash recovery, git worktrees, the Tirion fixer and the debt scout work. The quality gate check is built, but no step calls it yet. Tests, review and GitHub are still stubs that always say yes, so a job that ends as `merged` has only a local commit on its branch. Nothing is pushed.
+**Status:** jobs run from the scout to a pull request, with tests in a container, the quality gate and an optional merge. The skeptic is still a stub that always says yes, so **nobody reviews a change yet. Keep `autoMerge` at `false` until the skeptic is real.** The container and GitHub steps have only been tested with stand-ins for `docker` and `gh`.
 
 ## Use
 
-Needs Node 22.18 or later, git, and Tirion and Claude Code, both signed in to a Claude plan.
+Needs Node 22.18 or later, git, Tirion and Claude Code, both signed in to a Claude plan, the GitHub CLI signed in as the owner of the fork, and Docker with a running container that holds the target and its installed packages.
 
 ```
 npm ci --ignore-scripts
@@ -27,7 +27,7 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 |---|---|
 | `targetRepo` | Full path of the repo to work on |
 | `worktreesFolder` | Full path of a folder for the job worktrees, outside the target repo |
-| `baseBranch` | Local branch that each job starts from. It is not fetched first |
+| `baseBranch` | Default branch of the fork. Each job starts from its latest commit on GitHub |
 | `gitExecutable` | Full path of git, used for every git command. In PowerShell, `(Get-Command git).Source` shows it |
 | `tirionExecutable` | Full path of Tirion |
 | `model`, `effort` | What Tirion runs on |
@@ -37,7 +37,17 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `claudeExecutable` | Full path of Claude Code. On Windows this must be `claude.exe` itself, in `node_modules\@anthropic-ai\claude-code\bin` of an npm install, not `claude.cmd` |
 | `scoutModel` | Model of the debt scout |
 | `authorName`, `authorEmail` | Author of the crew's commits |
-| `gateTimeLimitSeconds` | Longest wait for the quality gate of one commit |
+| `gateTimeLimitSeconds` | Longest wait for the quality gate and the other GitHub checks of one commit |
+| `githubRepo` | The fork, as `owner/name` |
+| `ghExecutable`, `dockerExecutable` | Full paths of the GitHub CLI and Docker |
+| `containerName` | The running container for the tests |
+| `containerProjectFolder` | Folder in the container that holds the project's `node_modules` |
+| `testCommands` | List of commands, each a list of arguments. They run at the same time, without a shell |
+| `testTimeLimitSeconds` | Longest time for the tests |
+| `maxMergeFiles`, `maxMergeLines` | Largest change that may merge by itself. Added and removed lines both count |
+| `autoMerge` | `false`: the crew never merges. It is read again right before each merge |
+
+Before a run, NightShift checks that `gh` is signed in as the owner of the fork and may push, that the fork is not archived and its default branch is `baseBranch`, that the target's `origin` is exactly the fork, and that the container is running. `gh`, git and Docker get no variable that starts with `GH_`, `GITHUB_`, `SONAR`, `ANTHROPIC` or `CLAUDE`; `gh` uses its own saved login.
 
 A public SonarQube project needs no token. For a private one, set the environment variable `SONAR_TOKEN`. NightShift does not read `.env` by itself; `node --env-file=.env dist/main.js ...` does. The token is only sent to `https://sonarcloud.io`, in a header. It is never logged or saved, and git, Tirion and Claude Code do not get it.
 
@@ -47,14 +57,16 @@ The scout writes job files, and you can write your own. A job file holds an `id`
 { "id": "my-job", "title": "Fix one thing", "instructions": "What to fix, and where" }
 ```
 
+It may also hold `file`, `rule` and `issues` (a list of `{ "line": 1, "message": "..." }`) for the pull request text, and `mayMergeAlone`. Without `"mayMergeAlone": true`, a person must merge the change.
+
 ## How the scout finds jobs
 
 `scout` reads the open issues of the main branch and makes one job per file and rule: bugs and vulnerabilities first, then code smells. It drops files that the fixer may not change or that are not in the base branch. A Claude agent without tools then decides which of the rest are safe to fix unattended. It can only leave jobs out; code checks its answer.
 
 The output folder gets one `<job id>.json` per job, and `skipped.json` with the order of the jobs and the reason for each one left out. A repeat replaces only the scout's own files.
 
-- SonarQube's last scan must be of the commit that the local base branch is at, or the line numbers could be wrong. If not, the scout stops with exit code 2.
-- A job for a file that is not JavaScript or TypeScript gets `"mayMergeAlone": false`, because the target's tests do not cover it. The merge step will use this.
+- SonarQube's last scan must be of the latest commit of the base branch on GitHub, or the line numbers could be wrong. If not, the scout stops with exit code 2.
+- A job for a file that is not JavaScript or TypeScript gets `"mayMergeAlone": false`, because the target's tests do not cover it. A person must merge it.
 - The same file and rule always get the same job id. If an issue comes back after its job finished, the crew sees the job as done.
 - An invalid answer gets one more try, then the scout fails with exit code 1. A usage limit is waited out.
 
@@ -62,7 +74,7 @@ The agent runs on the signed-in Claude plan, never on an API key. The wording of
 
 ## The quality gate
 
-`createGateCheck` in `src/gate.ts` waits for the gate of a pull request. It accepts a result only if SonarQube analysed exactly the wanted commit, and checks the commit again after reading. A missing pull request, an older commit or the status `NONE` means waiting. When the time is up, the check fails; it never passes without a result.
+`createGateCheck` in `src/gate.ts` waits for the gate of a pull request. It accepts a result only if SonarQube analysed exactly the wanted commit, and checks the commit again after reading. A missing pull request, an older commit or the status `NONE` means waiting. When the time is up, the job is parked without a second try; the check never passes without a result.
 
 ## How a job runs
 
@@ -73,6 +85,8 @@ claim -> worktree -> fix -> tests -> skeptic -> push -> babysit -> merge -> log
                      |                      |
                      +----- once ------- retry ---- then ---> park -> log
 ```
+
+A push or merge that needs a person, and any failure that no code change can fix, goes to `park` without a second try.
 
 - Each job is one Omega workflow. Its checkpoint is saved in `state/` after every step.
 - After a crash, only the step that was running runs again, so every step must be safe to repeat.
@@ -95,9 +109,28 @@ Tirion always runs on its built-in Claude plan provider: NightShift sets `TIRION
 
 Every Tirion run has a unique id in its command line, saved in `state/` before it starts. After a crash, NightShift ends the process that carries that id, and the processes below it, before it resets the worktree. If it cannot check, it leaves the worktree alone and the job stays unfinished.
 
+## How a fix is tested
+
+The target's code never runs on this machine. NightShift sends the files of exactly the fix's commit to a new folder, `/tmp/nightshift-<job id>`, in the container, links the installed `node_modules` there and runs the test commands at the same time. All must exit with 0. The container needs `sh`, `tar`, `tr`, `grep`, `sleep` and `/proc`.
+
+- A failed test or a timeout rejects the fix, and the end of the output goes to Tirion for the second try.
+- A change to a `package.json` or lockfile is rejected; package updates come later.
+- If Docker or the container does not answer, the crew stops and the job resumes at the next start.
+- Before and after each run, NightShift ends the processes that carry this job's marker and removes this job's folder. It never starts or stops a container.
+
+## Pull requests and merging
+
+Every `gh` call names the fork, and a pull request is used only if its repos and branches are the expected ones. NightShift pushes one commit to `nightshift/<job id>`, never by force. It parks the job if that branch holds someone else's commit or if a person closed the pull request.
+
+Code, not a model, writes the text of the pull request: the changed lines, the size and the result of each check, in a code block. The job's final state in `state/` holds the same summary, the reason if it was parked, the pull request's address, and the merge commit with how to undo it.
+
+A failed GitHub check rejects the fix. SonarQube's own check is left out, because the gate check decides. The crew merges only if `autoMerge` and `mayMergeAlone` are true, the change is small and allowed, there is no conflict, and the pull request still holds exactly the checked commit. Otherwise it stays open for a person. After a merge, only the job's own branch on GitHub is deleted.
+
+Network errors and GitHub's rate limit are waited out up to four times without using up an attempt. After that the job stays unfinished and continues at the next start.
+
 ## Tests
 
-The tests use a fake Tirion, a fake Claude Code, a fake SonarQube and temporary git repos. They never call an AI model or SonarQube. On Windows, some tests list processes and create a folder junction, so they fail in a sandbox that blocks either.
+The tests use fakes for Tirion, Claude Code, SonarQube, `gh` and Docker, and temporary git repos with a local `origin`. They never reach an AI model, SonarQube, GitHub or a container, so the scripts that run inside the container are not covered. On Windows, some tests list processes, create a folder junction or make git start its own `sh.exe`, so they fail in a sandbox that blocks any of these.
 
 ## Built with
 

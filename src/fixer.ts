@@ -9,6 +9,7 @@ import type { Fixer, FixRequest, FixResult } from "./ports.ts";
 import { endRun } from "./process-guard.ts";
 import { SetupError } from "./setup-error.ts";
 import type { StepLog, StepLogEntry } from "./step-log.ts";
+import { safeTitle } from "./text.ts";
 import type { RunTirion } from "./tirion.ts";
 import type { JobWorktree, JobWorktrees } from "./worktrees.ts";
 
@@ -41,7 +42,7 @@ function taskText({ job, feedback }: FixRequest): string {
 }
 
 function commitMessage({ job, attempt }: FixRequest): string {
-  return `${job.title.replace(/\s+/g, " ").trim()}\n\nNightShift-Job: ${job.id}\nNightShift-Attempt: ${attempt}\n`;
+  return `${safeTitle(job.title)}\n\nNightShift-Job: ${job.id}\nNightShift-Attempt: ${attempt}\n`;
 }
 
 function runData(run: TirionRun, report: TirionReport): Record<string, unknown> {

@@ -1,7 +1,7 @@
 import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomic } from "./atomic-file.ts";
-import { findForbiddenChange, type ChangedFile } from "./change-policy.ts";
+import { changedFiles, forbiddenChange } from "./diff.ts";
 import { createGit, type Git } from "./git.ts";
 import { assertJobId, type Job } from "./job.ts";
 import { exists, isInside, isSamePath, unlessMissing } from "./paths.ts";
@@ -12,7 +12,8 @@ export interface WorktreeOptions {
   worktreesFolder: string;
   /** Where to record which worktrees are ours. */
   recordsFolder: string;
-  baseBranch: string;
+  /** Gets the latest base branch from GitHub and returns its commit. */
+  fetchBase: () => Promise<string>;
   gitExecutable: string;
   /** The author and committer of every commit. */
   authorName: string;
@@ -113,15 +114,6 @@ async function removeStaleLocks(gitDir: string, branch: string): Promise<void> {
   await Promise.all(locks.map((lock) => rm(lock, { force: true })));
 }
 
-function parseRawDiff(output: string): ChangedFile[] {
-  const parts = output.split("\0");
-  const files: ChangedFile[] = [];
-  for (let index = 0; index + 1 < parts.length; index += 2) {
-    files.push({ mode: parts[index]?.split(" ")[1] ?? "", path: parts[index + 1] ?? "" });
-  }
-  return files;
-}
-
 type Author = Pick<WorktreeOptions, "authorName" | "authorEmail">;
 
 function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: string, author: Author): JobWorktree {
@@ -177,14 +169,12 @@ function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: strin
       }
       // From here on only this saved tree counts, so what is checked is exactly what is committed.
       const tree = (await run(["write-tree"])).trim();
-      const changes = parseRawDiff(await run(["diff-tree", "-r", "-z", "--raw", "--no-renames", parent, tree]));
+      const changes = await changedFiles(run, parent, tree);
       const files = changes.map((change) => change.path);
       if (files.length === 0) {
         return rejected("no files were changed");
       }
-      const forbidden = await findForbiddenChange(changes, (paths) =>
-        run(["--literal-pathspecs", "diff-tree", "-r", "-p", "-U0", "--text", "--no-renames", "--no-ext-diff",
-          "--no-textconv", "--no-color", parent, tree, "--", ...paths]));
+      const forbidden = await forbiddenChange(run, parent, tree, changes);
       if (forbidden !== undefined) {
         return rejected(forbidden, files);
       }
@@ -195,7 +185,7 @@ function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: strin
 
 /** Gives each job one worktree and one branch, and touches nothing else. */
 export function createWorktrees(options: WorktreeOptions): JobWorktrees {
-  const { targetRepo, baseBranch } = options;
+  const { targetRepo, fetchBase } = options;
   const git = createGit(options.gitExecutable);
 
   const placeOf = async (jobId: string): Promise<Place> => {
@@ -214,8 +204,7 @@ export function createWorktrees(options: WorktreeOptions): JobWorktrees {
     /** Nothing in the worktree is worth keeping yet, so a repeat simply makes it again. */
     async prepare(job: Job) {
       const place = await placeOf(job.id);
-      const base = await git(["rev-parse", "--verify", `refs/heads/${baseBranch}^{commit}`], { cwd: targetRepo });
-      const baseCommit = base.trim();
+      const baseCommit = await fetchBase();
       await claim(git, place, targetRepo);
       await rm(place.path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       const gitDir = await findGitDir(git, targetRepo, place.path);

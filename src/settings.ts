@@ -1,7 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { createGit } from "./git.ts";
-import type { Job } from "./job.ts";
+import { cleanJob, type Job } from "./job.ts";
 import { isInside, isSamePath, realLocation, unlessMissing } from "./paths.ts";
 import { SetupError } from "./setup-error.ts";
 
@@ -24,8 +24,23 @@ export interface Settings {
   /** Who the crew's commits are by. */
   authorName: string;
   authorEmail: string;
-  /** How long to wait for the quality gate of one commit. */
+  /** How long to wait for the quality gate and the other checks of one commit. */
   gateTimeLimitSeconds: number;
+  /** The fork that the crew works on, as `owner/name`. */
+  githubRepo: string;
+  ghExecutable: string;
+  dockerExecutable: string;
+  containerName: string;
+  /** Where the target and its installed packages are inside the container. */
+  containerProjectFolder: string;
+  /** Each command is a list of arguments. They run at the same time. */
+  testCommands: string[][];
+  testTimeLimitSeconds: number;
+  /** The largest change that may merge by itself. Lines are the added and the removed ones together. */
+  maxMergeFiles: number;
+  maxMergeLines: number;
+  /** While this is false, the crew never merges anything. */
+  autoMerge: boolean;
 }
 
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -56,6 +71,27 @@ const personName: Check = (value) =>
 const emailAddress: Check = (value) =>
   typeof value === "string" && /^[^\s<>@]+@[^\s<>@]+$/.test(value) ? undefined : "must be an email address";
 
+const repoName: Check = (value) =>
+  typeof value === "string" && /^[a-z\d][a-z\d-]*\/[\w.-]+$/i.test(value) && !/(\.git|\/\.{1,2})$/i.test(value)
+    ? undefined
+    : 'must be a GitHub repo as "owner/name"';
+const containerName: Check = (value) =>
+  typeof value === "string" && /^[a-z\d][\w.-]*$/i.test(value) ? undefined : "must be the name of a container";
+const containerFolder: Check = (value) =>
+  typeof value === "string" && value.length > 1 && path.posix.isAbsolute(value) && path.posix.normalize(value) === value
+    ? undefined
+    : 'must be a full path inside the container, such as "/work/project"';
+const isCommand = (value: unknown): boolean =>
+  Array.isArray(value) && value.length > 0 && value.every((part) => typeof part === "string" && !part.includes("\0"))
+  && word(value[0]) === undefined;
+const commands: Check = (value) =>
+  Array.isArray(value) && value.length > 0 && value.every(isCommand)
+    ? undefined
+    : 'must be a list of commands, each a list of arguments such as ["npx", "tsc"]';
+const wholeNumber: Check = (value) =>
+  Number.isSafeInteger(value) && (value as number) >= 1 ? undefined : "must be a whole number of at least 1";
+const yesOrNo: Check = (value) => (typeof value === "boolean" ? undefined : "must be true or false");
+
 const CHECKS: Record<keyof Settings, Check> = {
   targetRepo: absolutePath,
   worktreesFolder: absolutePath,
@@ -72,6 +108,16 @@ const CHECKS: Record<keyof Settings, Check> = {
   authorName: personName,
   authorEmail: emailAddress,
   gateTimeLimitSeconds: seconds,
+  githubRepo: repoName,
+  ghExecutable: absolutePath,
+  dockerExecutable: absolutePath,
+  containerName,
+  containerProjectFolder: containerFolder,
+  testCommands: commands,
+  testTimeLimitSeconds: seconds,
+  maxMergeFiles: wholeNumber,
+  maxMergeLines: wholeNumber,
+  autoMerge: yesOrNo,
 };
 
 function problemsInFields(values: Record<string, unknown>): string[] {
@@ -96,7 +142,7 @@ async function gitProblem({ gitExecutable }: Settings): Promise<string | undefin
   }
 }
 
-async function repoProblem({ targetRepo, baseBranch, gitExecutable }: Settings): Promise<string | undefined> {
+async function repoProblem({ targetRepo, gitExecutable }: Settings): Promise<string | undefined> {
   const git = createGit(gitExecutable);
   let top: string;
   try {
@@ -104,15 +150,9 @@ async function repoProblem({ targetRepo, baseBranch, gitExecutable }: Settings):
   } catch {
     return `"targetRepo" is not a git repo: ${targetRepo}`;
   }
-  if (!isSamePath(await realLocation(top), await realLocation(targetRepo))) {
-    return `"targetRepo" must be the top folder of the repo: ${top}`;
-  }
-  try {
-    await git(["rev-parse", "--verify", "--quiet", `refs/heads/${baseBranch}^{commit}`], { cwd: targetRepo });
-    return undefined;
-  } catch {
-    return `"baseBranch" does not exist in the target repo: ${baseBranch}`;
-  }
+  return isSamePath(await realLocation(top), await realLocation(targetRepo))
+    ? undefined
+    : `"targetRepo" must be the top folder of the repo: ${top}`;
 }
 
 async function folderProblem({ targetRepo, worktreesFolder }: Settings): Promise<string | undefined> {
@@ -124,9 +164,11 @@ async function folderProblem({ targetRepo, worktreesFolder }: Settings): Promise
   return found === undefined || found.isDirectory() ? undefined : `"worktreesFolder" is not a folder: ${folder}`;
 }
 
-async function tirionProblem({ tirionExecutable }: Settings): Promise<string | undefined> {
-  const found = await unlessMissing(stat(tirionExecutable));
-  return found?.isFile() ? undefined : `"tirionExecutable" was not found: ${tirionExecutable}`;
+async function programProblem(
+  settings: Settings, name: "tirionExecutable" | "ghExecutable" | "dockerExecutable",
+): Promise<string | undefined> {
+  const found = await unlessMissing(stat(settings[name]));
+  return found?.isFile() ? undefined : `"${name}" was not found: ${settings[name]}`;
 }
 
 async function claudeProblem({ claudeExecutable }: Settings): Promise<string | undefined> {
@@ -170,16 +212,33 @@ export async function loadSettings(file: string): Promise<Settings> {
     // Without a working git, this check would blame the repo.
     gitTrouble === undefined ? repoProblem(settings) : undefined,
     folderProblem(settings),
-    tirionProblem(settings),
+    programProblem(settings, "tirionExecutable"),
+    programProblem(settings, "ghExecutable"),
+    programProblem(settings, "dockerExecutable"),
     claudeProblem(settings),
   ]);
   refuse(file, problems.filter((problem) => problem !== undefined));
   return settings;
 }
 
-/** Reads a job file: an object with an id, a title, instructions and perhaps `mayMergeAlone`. */
+/** Reads only `autoMerge`, which may change while the crew runs. */
+export async function readAutoMerge(file: string): Promise<boolean> {
+  const { autoMerge } = await readObject(file);
+  if (typeof autoMerge !== "boolean") {
+    throw new SetupError(`Settings file ${file} needs true or false for "autoMerge".`);
+  }
+  return autoMerge;
+}
+
+function isIssue(value: unknown): boolean {
+  const { line, message } = (value ?? {}) as Record<string, unknown>;
+  return (line === null || Number.isSafeInteger(line)) && typeof message === "string";
+}
+
+/** Reads a job file: an object with an id, a title, instructions and perhaps the optional fields of a job. */
 export async function loadJob(file: string): Promise<Job> {
-  const { id, title, instructions, mayMergeAlone } = await readObject(file);
+  const values = await readObject(file);
+  const { id, title, instructions, mayMergeAlone, issues } = values;
   for (const [name, value] of Object.entries({ id, title, instructions })) {
     if (typeof value !== "string" || value.trim() === "") {
       throw new SetupError(`Job file ${file} needs a "${name}" text.`);
@@ -188,5 +247,13 @@ export async function loadJob(file: string): Promise<Job> {
   if (mayMergeAlone !== undefined && typeof mayMergeAlone !== "boolean") {
     throw new SetupError(`Job file ${file} needs true or false for "mayMergeAlone".`);
   }
-  return { id, title, instructions, ...(mayMergeAlone === undefined ? {} : { mayMergeAlone }) } as Job;
+  for (const name of ["file", "rule"]) {
+    if (values[name] !== undefined && typeof values[name] !== "string") {
+      throw new SetupError(`Job file ${file} needs a text for "${name}".`);
+    }
+  }
+  if (issues !== undefined && !(Array.isArray(issues) && issues.every(isIssue))) {
+    throw new SetupError(`Job file ${file} needs a list for "issues", each with a "line" and a "message".`);
+  }
+  return cleanJob(values as Job);
 }

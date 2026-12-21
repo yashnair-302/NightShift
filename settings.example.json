@@ -13,5 +13,20 @@
   "scoutModel": "claude-haiku-5-5",
   "authorName": "Your Name",
   "authorEmail": "you@example.com",
-  "gateTimeLimitSeconds": 1800
+  "gateTimeLimitSeconds": 1800,
+  "githubRepo": "your-name/your-fork",
+  "ghExecutable": "C:\\path\\to\\gh.exe",
+  "dockerExecutable": "C:\\path\\to\\docker.exe",
+  "containerName": "your-container",
+  "containerProjectFolder": "/path/to/project",
+  "testCommands": [
+    ["node", "node_modules/typescript/bin/tsc", "--noEmit"],
+    ["node", "node_modules/jest/bin/jest.js", "--shard=1/3"],
+    ["node", "node_modules/jest/bin/jest.js", "--shard=2/3"],
+    ["node", "node_modules/jest/bin/jest.js", "--shard=3/3"]
+  ],
+  "testTimeLimitSeconds": 600,
+  "maxMergeFiles": 2,
+  "maxMergeLines": 60,
+  "autoMerge": false
 }

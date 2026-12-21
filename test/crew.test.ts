@@ -1,10 +1,10 @@
 import { describe, expect, test } from "vitest";
 import { runJob, startCrew } from "../src/crew.ts";
-import type { FixRequest, FixResult, Ports, Verdict } from "../src/ports.ts";
+import type { ChecksResult, FixRequest, FixResult, Ports, Verdict } from "../src/ports.ts";
 import { SetupError } from "../src/setup-error.ts";
-import { createStubPorts } from "../src/stub-ports.ts";
 import { crewOptions, readStepLog, temporaryDirectory } from "./helpers.ts";
 import { recordingPorts } from "./recording-ports.ts";
+import { allStubPorts } from "./stub-ports.ts";
 
 const job = { id: "job-1", title: "Fix one thing", instructions: "Fix it." };
 const ALL_CALLS = ["claim", "worktree", "fix", "tests", "skeptic", "push", "babysit", "merge"];
@@ -20,7 +20,7 @@ async function setUp(overrides: Partial<Ports> = {}) {
   const root = await temporaryDirectory();
   const calls: string[] = [];
   const fixes: FixRequest[] = [];
-  const fixer = overrides.fixer ?? createStubPorts().fixer;
+  const fixer = overrides.fixer ?? allStubPorts().fixer;
   const ports = recordingPorts((call) => calls.push(call), {
     ...overrides,
     fixer: {
@@ -68,11 +68,44 @@ describe("a job", () => {
   });
 
   test("retries from the pushed commit when the PR checks fail", async () => {
-    const pullRequests = { ...createStubPorts().pullRequests, waitForChecks: verdicts(rejected("gate failed")) };
-    const { fixes, options } = await setUp({ pullRequests });
+    const next = verdicts(rejected("gate failed"));
+    const waitForChecks = async (): Promise<ChecksResult> => ({ ...(await next()), checks: {} });
+    const { fixes, options } = await setUp({ pullRequests: { ...allStubPorts().pullRequests, waitForChecks } });
 
     expect(await runJob(job, options)).toMatchObject({ state: { outcome: "merged", attempt: 2 } });
     expect(fixes[1]).toMatchObject({ attempt: 2, resetTo: "stub-fix-1", feedback: "gate failed" });
+  });
+
+  test("is parked without a second try when no change can help", async () => {
+    const described: string[] = [];
+    const pullRequests: Ports["pullRequests"] = {
+      ...allStubPorts().pullRequests,
+      waitForChecks: async () => ({ passed: false, isFinal: true, reason: "no gate result", checks: {} }),
+      describe: async (_change, _number, summary) => void described.push(summary),
+    };
+    const { fixes, options } = await setUp({ pullRequests });
+
+    expect(await runJob(job, options)).toMatchObject({
+      state: { outcome: "parked", attempt: 1, parkReason: "no gate result", prNumber: 1, prUrl: "stub-url" },
+    });
+    expect(fixes).toHaveLength(1);
+    expect(described.at(-1)).toContain("Waits for a person: no gate result");
+  });
+
+  test("a second fix that was never pushed does not change the pull request's text", async () => {
+    const described: string[] = [];
+    const next = verdicts(rejected("gate failed"));
+    const pullRequests: Ports["pullRequests"] = {
+      ...allStubPorts().pullRequests,
+      waitForChecks: async () => ({ ...(await next()), checks: {} }),
+      describe: async ({ commit }) => void described.push(commit),
+    };
+    const { options } = await setUp({ pullRequests, tests: { run: verdicts({ passed: true }, rejected("broken")) } });
+
+    expect(await runJob(job, options)).toMatchObject({
+      state: { outcome: "parked", commit: "stub-fix-2", summary: expect.stringContaining("stub-fix-2") },
+    });
+    expect(described).toEqual(["stub-fix-1"]);
   });
 
   test("is parked after a second rejection, whichever check made it", async () => {

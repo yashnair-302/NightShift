@@ -35,7 +35,7 @@ function next(source: StepName, target: StepName): AgentWorkflowEdge {
   return { id: `${source}-${target}`, source, target };
 }
 
-/** A fix or check that passed goes on to `target`; one that did not goes to the retry decision. */
+/** A step that went well goes on to `target`; one that did not goes to the retry decision. */
 function check(source: StepName, target: StepName): AgentWorkflowEdge[] {
   const path = "output.content.passed";
   return [
@@ -49,7 +49,7 @@ const GIVE_UP = { path: "output.content.canRetry", equals: false };
 export const jobWorkflow: AgentWorkflow = {
   id: "nightshift-job",
   name: "NightShift job",
-  version: "2",
+  version: "3",
   entryNodeIds: ["claim"],
   outputNodeId: "log",
   nodes: STEP_NAMES.map(node),
@@ -59,11 +59,11 @@ export const jobWorkflow: AgentWorkflow = {
     ...check("fix", "tests"),
     ...check("tests", "skeptic"),
     ...check("skeptic", "push"),
-    next("push", "babysit"),
+    ...check("push", "babysit"),
     ...check("babysit", "merge"),
     { ...next("retry", "fix"), loop: { until: GIVE_UP, maxPasses: MAX_ATTEMPTS } },
     { ...next("retry", "park"), condition: GIVE_UP },
-    next("merge", "log"),
+    ...check("merge", "log"),
     next("park", "log"),
   ],
 };

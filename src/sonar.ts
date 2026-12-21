@@ -1,4 +1,5 @@
 import { systemClock, type Clock } from "./clock.ts";
+import { createShapes, type Json } from "./json.ts";
 import { SetupError } from "./setup-error.ts";
 
 const SONAR_URL = "https://sonarcloud.io";
@@ -56,42 +57,7 @@ export interface SonarOptions {
   clock?: Clock;
 }
 
-type Json = Record<string, unknown>;
-
-function wrongShape(where: string, expected: string): Error {
-  return new Error(`SonarQube sent an unexpected answer: ${where} is not ${expected}.`);
-}
-
-function object(value: unknown, where: string): Json {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw wrongShape(where, "an object");
-  }
-  return value as Json;
-}
-
-function list(value: unknown, where: string): Json[] {
-  if (!Array.isArray(value)) {
-    throw wrongShape(where, "a list");
-  }
-  return value.map((item) => object(item, where));
-}
-
-function text(value: unknown, where: string): string {
-  if (typeof value !== "string" || value === "") {
-    throw wrongShape(where, "a text");
-  }
-  return value;
-}
-
-function wholeNumber(value: unknown, where: string): number {
-  if (!Number.isSafeInteger(value) || (value as number) < 0) {
-    throw wrongShape(where, "a whole number");
-  }
-  return value as number;
-}
-
-const optional = <T>(value: unknown, where: string, check: (value: unknown, where: string) => T): T | null =>
-  value === undefined || value === null ? null : check(value, where);
+const { object, list, text, wholeNumber, optional, wrongShape } = createShapes("SonarQube");
 
 /** The optional token. Its value is never part of a message. */
 export function readSonarToken(): string | undefined {

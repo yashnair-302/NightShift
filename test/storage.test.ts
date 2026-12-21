@@ -6,8 +6,8 @@ import { createFileCheckpointStore } from "../src/checkpoint-store.ts";
 import { initialState } from "../src/job.ts";
 import { createFileStepLog } from "../src/step-log.ts";
 import { createSteps } from "../src/steps.ts";
-import { createStubPorts } from "../src/stub-ports.ts";
 import { readLines, temporaryDirectory } from "./helpers.ts";
+import { allStubPorts } from "./stub-ports.ts";
 
 const job = { id: "job-1", title: "Fix one thing", instructions: "Fix it." };
 const fileError = (code: string) => Object.assign(new Error(code), { code });
@@ -87,5 +87,5 @@ test("a log line has the time, job id, step and attempt", async () => {
 });
 
 test("merge refuses a job without a pull request", async () => {
-  await expect(createSteps(createStubPorts()).merge(initialState(job))).rejects.toThrow("no pull request");
+  await expect(createSteps(allStubPorts()).merge(initialState(job))).rejects.toThrow("no pull request");
 });

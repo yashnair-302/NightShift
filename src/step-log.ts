@@ -33,6 +33,9 @@ function detailOf(step: StepName, state: JobState): { detail?: string } {
   if (step === "log" && state.outcome !== null) {
     return { detail: state.outcome };
   }
+  if ((step === "push" || step === "merge") && !state.passed) {
+    return { detail: `needs a person: ${state.feedback}` };
+  }
   const isCheck = step === "fix" || step === "tests" || step === "skeptic" || step === "babysit";
   return isCheck && !state.passed ? { detail: `rejected: ${state.feedback}` } : {};
 }

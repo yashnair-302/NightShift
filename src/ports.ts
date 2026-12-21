@@ -1,11 +1,12 @@
-import type { Job } from "./job.ts";
+import type { CheckResults, Job } from "./job.ts";
 
 /*
  * Everything the workflow does outside its own process. A step that was running when the process died runs
  * again, so every method here must be safe to repeat with the same arguments.
  */
 
-export type Verdict = { passed: true } | { passed: false; reason: string };
+/** `isFinal` marks a failure that no change to the code can put right, so there is no second try. */
+export type Verdict = { passed: true } | { passed: false; reason: string; isFinal?: boolean };
 
 export interface JobQueue {
   claim(job: Job): Promise<void>;
@@ -32,10 +33,13 @@ export interface Fixer {
   fix(request: FixRequest): Promise<FixResult>;
 }
 
+/** Everything the job changed: from `baseCommit` to `commit`, so both tries if there were two. */
 export interface Change {
   job: Job;
   worktreePath: string;
+  baseCommit: string;
   commit: string;
+  checks: CheckResults;
 }
 
 export interface TestRunner {
@@ -46,13 +50,39 @@ export interface Skeptic {
   review(change: Change): Promise<Verdict>;
 }
 
+/** Writes what a change does and what checked it. `note` is a last line, such as why a person must decide. */
+export interface Summaries {
+  write(change: Change, note?: string): Promise<string>;
+}
+
+export interface PullRequestPlace {
+  number: number;
+  url: string;
+}
+
+/** A person must decide: the reason, and the PR if there is one. */
+export interface Parked {
+  status: "parked";
+  reason: string;
+  pullRequest?: PullRequestPlace;
+}
+
+export type PublishResult = { status: "published"; pullRequest: PullRequestPlace } | Parked;
+export type MergeResult = { status: "merged"; mergeCommit: string; undo: string } | Parked;
+export type ChecksResult = Verdict & { checks: CheckResults };
+
 export interface PullRequests {
-  /** Pushes the job's branch and opens its PR, or reuses the one that exists. */
-  publish(change: Change): Promise<{ number: number }>;
+  /**
+   * Pushes the job's branch and opens its PR, or reuses the one that exists. `previousCommit` is what we pushed
+   * before, or null.
+   */
+  publish(change: Change, previousCommit: string | null, summary: string): Promise<PublishResult>;
   /** Waits for the checks on exactly this commit. */
-  waitForChecks(prNumber: number, commit: string): Promise<Verdict>;
-  /** Merges the PR, or does nothing if it is already merged. */
-  merge(prNumber: number, commit: string): Promise<void>;
+  waitForChecks(change: Change, prNumber: number): Promise<ChecksResult>;
+  /** Puts a new summary in the PR, if it is open and still holds this commit. */
+  describe(change: Change, prNumber: number, summary: string): Promise<void>;
+  /** Merges the PR if the crew may, and does nothing if it is already merged. */
+  merge(change: Change, prNumber: number): Promise<MergeResult>;
 }
 
 export interface Ports {
@@ -62,4 +92,5 @@ export interface Ports {
   tests: TestRunner;
   skeptic: Skeptic;
   pullRequests: PullRequests;
+  summaries: Summaries;
 }

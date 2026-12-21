@@ -50,7 +50,7 @@ export interface ScoutResult {
   skipped: Skipped[];
 }
 
-/** The local commit that the jobs will start from, and its files with their git modes. */
+/** The fetched commit that the jobs will start from, and its files with their git modes. */
 export interface Base {
   commit: string;
   files: ReadonlyMap<string, string>;
@@ -137,6 +137,9 @@ function jobFrom({ id, file, rule, issues }: Candidate): Job {
       "Do not add NOSONAR, do not disable or delete tests, and do not edit scan settings.",
     ].join("\n"),
     mayMergeAlone: TESTED_FILE.test(file ?? ""),
+    ...(file === null ? {} : { file }),
+    rule,
+    issues: issues.map(({ line, message }) => ({ line, message })),
   };
 }
 
@@ -208,7 +211,7 @@ async function readIssues(sonar: SonarClient, base: Base): Promise<SonarIssue[]>
   const analysis = await sonar.latestAnalysis();
   if (analysis?.commit !== base.commit) {
     throw new SetupError(`SonarQube last analysed ${analysis?.commit ?? "no known commit"}, but the base branch is at ${
-      base.commit}. Update the branch, or wait for the scan, then run the scout again.`);
+      base.commit}. Wait for the scan, then run the scout again.`);
   }
   const issues = await sonar.openIssues();
   if ((await sonar.latestAnalysis())?.key !== analysis.key) {

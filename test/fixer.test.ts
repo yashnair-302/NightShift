@@ -38,7 +38,7 @@ async function setUp(plan: FakeRun[], tirion: Partial<TirionOptions> = {}) {
     targetRepo: target.repo,
     worktreesFolder: target.worktreesFolder,
     recordsFolder: path.join(target.root, "state", "worktrees"),
-    baseBranch: "master",
+    fetchBase: async () => target.base,
     gitExecutable: GIT,
     ...AUTHOR,
   });

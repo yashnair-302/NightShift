@@ -73,7 +73,7 @@ test.each<[string, Analysis, string]>([
   ["a gate that stays NONE", { sha: WANTED }, "NONE"],
 ])("%s fails after the time limit, with a reason", async (_name, analysis, status) => {
   const { waitForGate, clock } = setUp([analysis], [status]);
-  expect(await waitForGate(7, WANTED)).toEqual({ passed: false, reason: expect.stringContaining("gave no result") });
+  expect(await waitForGate(7, WANTED)).toEqual({ passed: false, isFinal: true, reason: expect.stringContaining("gave no result") });
   expect(clock.slept.reduce((sum, ms) => sum + ms, 0)).toBe(100_000);
 });
 

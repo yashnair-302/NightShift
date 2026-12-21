@@ -17,9 +17,9 @@ export function gitIn(cwd: string, ...args: string[]): string {
   return execFileSync(GIT, [...config.flatMap((setting) => ["-c", setting]), ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
-const HOOKS = ["pre-commit", "commit-msg", "post-commit", "post-checkout", "post-index-change", "reference-transaction"];
+const HOOKS = ["pre-commit", "commit-msg", "post-commit", "post-checkout", "post-index-change", "reference-transaction", "pre-push"];
 
-/** A target repo with one commit, some uncommitted work, and hooks that leave a file behind if they ever run. */
+/** A target repo with a local bare repo as its `origin`, one commit, some uncommitted work, and hooks that leave a file behind if they ever run. */
 export async function createTarget() {
   const root = await realpath(await temporaryDirectory());
   const repo = path.join(root, "target");
@@ -31,6 +31,10 @@ export async function createTarget() {
   await writeFile(path.join(repo, ".gitignore"), "ignored/\n");
   gitIn(repo, "add", "--all");
   gitIn(repo, "commit", "--quiet", "-m", "Start");
+  const origin = path.join(root, "origin.git");
+  gitIn(root, "init", "--quiet", "--bare", "--initial-branch=master", origin);
+  gitIn(repo, "remote", "add", "origin", origin);
+  gitIn(repo, "push", "--quiet", "origin", "master");
   await writeFile(path.join(repo, "a.txt"), "the owner's unsaved work\n");
   const hookTrace = path.join(root, "hook-ran.txt");
   for (const hook of HOOKS) {
@@ -38,7 +42,7 @@ export async function createTarget() {
     await writeFile(path.join(repo, ".git", "hooks", hook), script, { mode: 0o755 });
   }
   const worktreesFolder = path.join(root, "worktrees");
-  return { root, repo, worktreesFolder, hookTrace, base: gitIn(repo, "rev-parse", "HEAD") };
+  return { root, repo, origin, worktreesFolder, hookTrace, base: gitIn(repo, "rev-parse", "HEAD") };
 }
 
 export function settingsFor(target: { repo: string; worktreesFolder: string }): Settings {
@@ -57,6 +61,16 @@ export function settingsFor(target: { repo: string; worktreesFolder: string }): 
     scoutModel: "claude-haiku-5-5",
     ...AUTHOR,
     gateTimeLimitSeconds: 600,
+    githubRepo: "owner/target",
+    ghExecutable: process.execPath,
+    dockerExecutable: process.execPath,
+    containerName: "test-container",
+    containerProjectFolder: "/work/project",
+    testCommands: [["check-types"], ["check-a", "--shard=1/1"]],
+    testTimeLimitSeconds: 60,
+    maxMergeFiles: 2,
+    maxMergeLines: 60,
+    autoMerge: true,
   };
 }
 

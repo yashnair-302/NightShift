@@ -73,6 +73,8 @@ export function createGateCheck({ sonar, timeLimitSeconds, clock = systemClock }
       if (left <= 0) {
         return {
           passed: false,
+          // Tirion cannot make SonarQube answer.
+          isFinal: true,
           reason: `The SonarQube quality gate gave no result for commit ${commit} within ${timeLimitSeconds} seconds.`,
         };
       }

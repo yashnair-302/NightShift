@@ -68,9 +68,9 @@ const matches = (patterns: readonly RegExp[], text: string): boolean => patterns
 export const isSetupTrouble = (text: string): boolean => matches(SETUP_TROUBLE, text.trim());
 export const isServiceTrouble = (text: string): boolean => matches(SERVICE_TROUBLE, text);
 
-export function lastLines(text: string): string {
+export function lastLines(text: string, mostLines = TAIL_LINES, mostCharacters = TAIL_CHARACTERS): string {
   const lines = stripVTControlCharacters(text).trim().split(/\r?\n/);
-  return lines.slice(-TAIL_LINES).join("\n").slice(-TAIL_CHARACTERS);
+  return lines.slice(-mostLines).join("\n").slice(-mostCharacters);
 }
 
 /** The result object Tirion prints, or an empty one if it printed none. */

@@ -2,16 +2,22 @@ import path from "node:path";
 import { createAgent } from "./agent.ts";
 import { createFileCheckpointStore } from "./checkpoint-store.ts";
 import { createClaudeProvider } from "./claude-provider.ts";
+import { createTestRunner } from "./container-tests.ts";
 import { startCrew, type JobResult } from "./crew.ts";
+import { createChangeReader } from "./diff.ts";
 import { createFixer } from "./fixer.ts";
-import { createGit, listFiles } from "./git.ts";
+import { createGateCheck } from "./gate.ts";
+import { listFiles } from "./git.ts";
 import type { Ports } from "./ports.ts";
+import { createPullRequests } from "./pull-requests.ts";
 import { scout, SCOUT_INSTRUCTIONS, writeScoutResult, type Base } from "./scout.ts";
-import { loadJob, loadSettings, type Settings } from "./settings.ts";
+import { checkServices, createServices, type TestSeams } from "./services.ts";
+import { loadJob, loadSettings, readAutoMerge, type Settings } from "./settings.ts";
 import { SetupError } from "./setup-error.ts";
 import { createSonarClient, readSonarToken } from "./sonar.ts";
 import { createFileStepLog, type StepLog } from "./step-log.ts";
 import { createStubPorts } from "./stub-ports.ts";
+import { createSummaries } from "./summary.ts";
 import { createTirionRunner } from "./tirion.ts";
 import { createWorktrees } from "./worktrees.ts";
 
@@ -20,53 +26,86 @@ const USAGE = `Usage: node dist/main.js <settings.json> [job.json]
 
 export interface RealPortOptions {
   settings: Settings;
+  /** Where the settings came from, to read `autoMerge` again before a merge. */
+  settingsFile: string;
   stateFolder: string;
   log: StepLog;
-  /** See TirionOptions; only tests set it. */
-  leadingArguments?: readonly string[];
+  seams?: TestSeams;
 }
 
-/** The real worktrees and fixer. The other steps are still stubs. */
-export function createPorts({ settings, stateFolder, log, leadingArguments = [] }: RealPortOptions): Ports {
-  const worktrees = createWorktrees({ ...settings, recordsFolder: path.join(stateFolder, "worktrees") });
+/** The real steps. Only the queue and the skeptic are still stubs. */
+export function createPorts({ settings, settingsFile, stateFolder, log, seams = {} }: RealPortOptions): Ports {
+  const { waitSeconds, targetRepo, gateTimeLimitSeconds, sonarProjectKey } = settings;
+  const { git, github, remote, container, patiently } = createServices(settings, seams);
+  const worktrees = createWorktrees({
+    ...settings, recordsFolder: path.join(stateFolder, "worktrees"), fetchBase: () => patiently(() => remote.fetchBase()),
+  });
+  const leadingArguments = seams.tirionArguments ?? [];
   const runTirion = createTirionRunner({ ...settings, executable: settings.tirionExecutable, leadingArguments });
-  const { waitSeconds } = settings;
+  const changes = createChangeReader(git, targetRepo);
+  const clock = seams.clock === undefined ? {} : { clock: seams.clock };
+  const sonar = createSonarClient({ projectKey: sonarProjectKey, token: readSonarToken(), ...clock });
   return {
     ...createStubPorts(),
     worktrees,
     fixer: createFixer({ worktrees, runTirion, log, stateFolder: path.join(stateFolder, "fixer"), waitSeconds }),
+    tests: createTestRunner({
+      container,
+      git,
+      targetRepo,
+      changes,
+      projectFolder: settings.containerProjectFolder,
+      commands: settings.testCommands,
+      timeLimitSeconds: settings.testTimeLimitSeconds,
+      temporaryFolder: path.join(stateFolder, "archives"),
+    }),
+    pullRequests: createPullRequests({
+      ...settings,
+      ...clock,
+      github,
+      remote,
+      changes,
+      patiently,
+      limits: settings,
+      waitForGate: createGateCheck({ sonar, timeLimitSeconds: gateTimeLimitSeconds, ...clock }),
+      readAutoMerge: () => readAutoMerge(settingsFile),
+    }),
+    // Set this to true together with the real skeptic.
+    summaries: createSummaries({ changes, limits: settings, hasRealSkeptic: false }),
   };
 }
 
 function describe(result: JobResult): string {
-  return result.finished
-    ? `${result.state.job.id}: ${result.state.outcome}`
-    : `${result.jobId}: unfinished (${result.error})`;
+  if (!result.finished) {
+    return `${result.jobId}: unfinished (${result.error})`;
+  }
+  const { job, outcome, parkReason, prUrl } = result.state;
+  const reason = parkReason === null ? "" : ` (${parkReason.split("\n")[0]})`;
+  return `${job.id}: ${outcome}${reason}${prUrl === null ? "" : ` ${prUrl}`}`;
 }
 
-async function readBase({ gitExecutable, targetRepo, baseBranch }: Settings): Promise<Base> {
-  const git = createGit(gitExecutable);
-  const output = await git(["rev-parse", "--verify", `refs/heads/${baseBranch}^{commit}`], { cwd: targetRepo });
-  const commit = output.trim();
-  return { commit, files: await listFiles(git, targetRepo, commit) };
+async function readBase(settings: Settings, seams: TestSeams): Promise<Base> {
+  const { git, remote, patiently } = createServices(settings, seams);
+  const commit = await patiently(() => remote.fetchBase());
+  return { commit, files: await listFiles(git, settings.targetRepo, commit) };
 }
 
 export interface ScoutCommandOptions {
   settings: Settings;
   outputFolder: string;
   log: StepLog;
-  /** See ClaudeOptions; only tests set it. */
-  leadingArguments?: readonly string[];
+  seams?: TestSeams;
 }
 
 /** Finds the jobs and writes them to the output folder. */
-export async function runScout({ settings, outputFolder, log, leadingArguments = [] }: ScoutCommandOptions): Promise<void> {
+export async function runScout({ settings, outputFolder, log, seams = {} }: ScoutCommandOptions): Promise<void> {
+  const leadingArguments = seams.claudeArguments ?? [];
   const { claudeExecutable, scoutModel, timeLimitSeconds, waitSeconds, sonarProjectKey } = settings;
   const provider = createClaudeProvider({ executable: claudeExecutable, leadingArguments, model: scoutModel, timeLimitSeconds });
   const agent = { id: "debt-scout", name: "Debt scout", instructions: SCOUT_INSTRUCTIONS };
   const result = await scout({
     sonar: createSonarClient({ projectKey: sonarProjectKey, token: readSonarToken() }),
-    base: await readBase(settings),
+    base: await readBase(settings, seams),
     ask: createAgent({ ...agent, provider, log, waitSeconds }),
     log,
   });
@@ -77,14 +116,14 @@ export async function runScout({ settings, outputFolder, log, leadingArguments =
   console.log(`${result.jobs.length} jobs written to ${outputFolder}, ${result.skipped.length} skipped`);
 }
 
-async function scoutCommand([settingsFile, outputFolder]: readonly string[], root: string): Promise<number> {
+async function scoutCommand([settingsFile, outputFolder]: readonly string[], root: string, seams: TestSeams): Promise<number> {
   if (settingsFile === undefined || outputFolder === undefined) {
     throw new SetupError(USAGE);
   }
   const settings = await loadSettings(settingsFile);
   const log = createFileStepLog(path.join(root, "runs"));
   try {
-    await runScout({ settings, outputFolder: path.resolve(root, outputFolder), log });
+    await runScout({ settings, outputFolder: path.resolve(root, outputFolder), log, seams });
     return 0;
   } catch (error) {
     const { message } = error as Error;
@@ -97,16 +136,17 @@ async function scoutCommand([settingsFile, outputFolder]: readonly string[], roo
   }
 }
 
-async function run([settingsFile, jobFile]: readonly string[], root: string): Promise<number> {
+async function run([settingsFile, jobFile]: readonly string[], root: string, seams: TestSeams): Promise<number> {
   if (settingsFile === undefined) {
     throw new SetupError(USAGE);
   }
   const settings = await loadSettings(settingsFile);
   const jobs = jobFile === undefined ? [] : [await loadJob(jobFile)];
+  await checkServices(settings, createServices(settings, seams));
   const stateFolder = path.join(root, "state");
   const log = createFileStepLog(path.join(root, "runs"));
   const results = await startCrew(jobs, {
-    ports: createPorts({ settings, stateFolder, log }),
+    ports: createPorts({ settings, settingsFile, stateFolder, log, seams }),
     checkpoints: createFileCheckpointStore(stateFolder),
     log,
   });
@@ -121,9 +161,9 @@ async function run([settingsFile, jobFile]: readonly string[], root: string): Pr
 }
 
 /** Returns the exit code: 0 for all done, 1 for an unfinished job, 2 for something only a person can fix. */
-export async function runCli(args: readonly string[], root: string = process.cwd()): Promise<number> {
+export async function runCli(args: readonly string[], root: string = process.cwd(), seams: TestSeams = {}): Promise<number> {
   try {
-    return args[0] === "scout" ? await scoutCommand(args.slice(1), root) : await run(args, root);
+    return args[0] === "scout" ? await scoutCommand(args.slice(1), root, seams) : await run(args, root, seams);
   } catch (error) {
     if (error instanceof SetupError) {
       console.error(error.message);

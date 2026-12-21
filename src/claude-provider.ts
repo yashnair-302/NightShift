@@ -5,26 +5,15 @@ import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { Message, ModelProvider, ModelUsage } from "@future-agi/omega-core";
 import { findUsageLimit, isServiceTrouble, isSetupTrouble, lastLines, parseReport } from "./outcome.ts";
+import { cleanEnvironment } from "./program.ts";
 import { SetupError } from "./setup-error.ts";
+import { TemporaryProblem } from "./temporary-problem.ts";
 
-/** With none of these, Claude Code can only use the signed-in plan, never an API key, and learns no other secret. */
-const REMOVED_VARIABLES = /^(ANTHROPIC|CLAUDE|GH_|GITHUB_|SONAR)/i;
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 
 /** Claude Code's own words, next to the ones that Tirion passes on. Not yet seen in a real failure. */
 const SETUP_WORDS = /\/login\b|not logged in|invalid api key|authentication_error|issue with the selected model/i;
 const SERVICE_WORDS = /overloaded|rate_limit_error|connection error|unable to connect|API Error: (429|5\d\d)/i;
-
-/** Not a failure: the same question can be asked again later. */
-export class TemporaryProblem extends Error {
-  override name = "TemporaryProblem";
-  readonly resumeAt: Date | undefined;
-
-  constructor(message: string, resumeAt?: Date) {
-    super(message);
-    this.resumeAt = resumeAt;
-  }
-}
 
 export interface ClaudeOptions {
   /** Full path of Claude Code itself, not of a script that starts it. */
@@ -58,7 +47,8 @@ function argumentsFor({ leadingArguments = [], model }: ClaudeOptions, instructi
 }
 
 function runClaude(options: ClaudeOptions, instructions: string, task: string, cwd: string): Promise<ClaudeRun> {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !REMOVED_VARIABLES.test(name)));
+  // With a clean environment, Claude Code can only use the signed-in plan, never an API key.
+  const env = cleanEnvironment();
   return new Promise((resolve) => {
     const settings = {
       cwd,
