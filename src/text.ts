@@ -20,6 +20,13 @@ export function codeBlock(text: string): string {
   return `${fence}text\n${text}\n${fence}`;
 }
 
+/** Some models put JSON in a Markdown code block even when told not to. */
+export function withoutCodeBlock(answer: string): string {
+  const lines = answer.trim().split("\n");
+  const isBlock = lines.length > 2 && lines[0]!.startsWith("```") && lines.at(-1)!.trim() === "```";
+  return isBlock ? lines.slice(1, -1).join("\n") : answer;
+}
+
 /** A title on one line. The invisible space after @ and # keeps GitHub from making a mention or a link. */
 export function safeTitle(title: string): string {
   const words = title.split(/\s/).filter((word) => word !== "").join(" ");

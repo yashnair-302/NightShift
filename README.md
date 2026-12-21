@@ -2,7 +2,7 @@
 
 An overnight maintenance crew for one repository. It will fix technical debt, update packages and look after its own pull requests.
 
-**Status:** jobs run from the scout to a pull request, with tests in a container, the quality gate and an optional merge. The skeptic is still a stub that always says yes, so **nobody reviews a change yet. Keep `autoMerge` at `false` until the skeptic is real.** The container and GitHub steps have only been tested with stand-ins for `docker` and `gh`.
+**Status:** jobs run from the scout to a pull request, with tests in a container, the quality gate and an optional merge. The skeptic is still a stub that always says yes, so **nobody reviews a change yet. Keep `autoMerge` at `false` until the skeptic is real.** On December 22 a real run opened its first pull request on the fork, with the tests in the container and the SonarQube gate passed. The merge itself has still only been tested with stand-ins.
 
 ## Use
 
@@ -15,9 +15,10 @@ npm test
 npm run coverage
 node dist/main.js scout settings.json jobs
 node dist/main.js settings.json jobs/<job id>.json
+node dist/main.js babysit settings.json
 ```
 
-The first `main.js` command finds jobs, and the second runs one.
+The first `main.js` command finds jobs, the second runs one, and the third looks at the pull requests that are waiting.
 
 Without a job file, it only resumes unfinished jobs. The exit code is 0 when every job finished, 1 when one did not, and 2 when something needs you, such as a wrong setting or a missing sign-in.
 
@@ -36,6 +37,7 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `sonarProjectKey` | Key of the target's project on SonarQube Cloud |
 | `claudeExecutable` | Full path of Claude Code. On Windows this must be `claude.exe` itself, in `node_modules\@anthropic-ai\claude-code\bin` of an npm install, not `claude.cmd` |
 | `scoutModel` | Model of the debt scout |
+| `babysitterModel` | Model of the pull request babysitter |
 | `authorName`, `authorEmail` | Author of the crew's commits |
 | `gateTimeLimitSeconds` | Longest wait for the quality gate and the other GitHub checks of one commit |
 | `githubRepo` | The fork, as `owner/name` |
@@ -75,6 +77,8 @@ The agent runs on the signed-in Claude plan, never on an API key. The wording of
 ## The quality gate
 
 `createGateCheck` in `src/gate.ts` waits for the gate of a pull request. It accepts a result only if SonarQube analysed exactly the wanted commit, and checks the commit again after reading. A missing pull request, an older commit or the status `NONE` means waiting. When the time is up, the job is parked without a second try; the check never passes without a result.
+
+A passed gate can still come with small new issues. They are read together with the gate, for the same commit, and listed in the change summary and the job's final state. They do not reject the change.
 
 ## How a job runs
 
@@ -127,6 +131,19 @@ Code, not a model, writes the text of the pull request: the changed lines, the s
 A failed GitHub check rejects the fix. SonarQube's own check is left out, because the gate check decides. The crew merges only if `autoMerge` and `mayMergeAlone` are true, the change is small and allowed, there is no conflict, and the pull request still holds exactly the checked commit. Otherwise it stays open for a person. After a merge, only the job's own branch on GitHub is deleted.
 
 Network errors and GitHub's rate limit are waited out up to four times without using up an attempt. After that the job stays unfinished and continues at the next start.
+
+## The babysitter
+
+When the tests, the quality gate or another GitHub check rejects the first try, a Claude agent without tools reads the job, the diff and the reason, and briefs Tirion for the second try. It is not asked after a failure of Tirion itself or a rejection by the skeptic.
+
+- Tirion gets the full reason from code first, then the brief, marked as advice. The second fix goes through the same checks as the first.
+- If the agent says that a person must decide, the job is parked with its cause as the reason.
+- After two unusable answers, or if Claude Code fails, the second try goes on with the reason from code alone, and `runs/steps.jsonl` says why. A usage limit or a lost connection is waited out.
+- The brief and the new attempt number are saved together, so a crash never gives an extra try.
+
+The job's final state holds the first failure, the brief and what the second try changed. The change summary shows them under "What went wrong first", with the agent's words marked as such.
+
+`babysit` looks at the pull request of every finished job: merged, closed or open, and for an open one whether it conflicts with the base branch, still holds the commit that the crew pushed last, and passes the gate. It reads the gate once, for the current head, and does not wait for a result. It only reads, and it changes no job. It prints one line for each and writes `state/pull-requests.json`. The exit code is 1 if one could not be read, and 2 if something needs you, such as a missing sign-in.
 
 ## Tests
 

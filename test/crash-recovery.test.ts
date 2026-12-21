@@ -13,19 +13,19 @@ const SCRIPT = fileURLToPath(new URL("./fixtures/crew-process.ts", import.meta.u
 
 interface CrewProcess {
   root: string;
-  hangInAttempt: number;
+  hangIn: number | "brief";
   tests: "pass" | "fail";
 }
 
-function startProcess({ root, hangInAttempt, tests }: CrewProcess) {
-  const child = spawn(process.execPath, [SCRIPT, root, String(hangInAttempt), tests], {
+function startProcess({ root, hangIn, tests }: CrewProcess) {
+  const child = spawn(process.execPath, [SCRIPT, root, String(hangIn), tests], {
     stdio: ["ignore", "pipe", "inherit"],
   });
   onTestFinished(() => void child.kill("SIGKILL"));
   return child;
 }
 
-async function killDuringFix(child: ChildProcess, calls: string): Promise<void> {
+async function killWhileHanging(child: ChildProcess, calls: string): Promise<void> {
   await vi.waitFor(async () => {
     expect(existsSync(calls)).toBe(true);
     expect(await readLines(calls)).toContain("hanging");
@@ -35,15 +35,15 @@ async function killDuringFix(child: ChildProcess, calls: string): Promise<void> 
   expect(await exited).toEqual([null, "SIGKILL"]);
 }
 
-/** Kills a first process in the given fix attempt, then lets a second one finish the job. */
-async function crashAndRestart(hangInAttempt: number, tests: "pass" | "fail") {
+/** Kills a first process in the given fix attempt or in the brief, then lets a second one finish the job. */
+async function crashAndRestart(hangIn: CrewProcess["hangIn"], tests: "pass" | "fail") {
   const root = await temporaryDirectory();
   const calls = path.join(root, "calls.txt");
-  await killDuringFix(startProcess({ root, hangInAttempt, tests }), calls);
+  await killWhileHanging(startProcess({ root, hangIn, tests }), calls);
   const before = await readLines(calls);
   const saved = await createFileCheckpointStore(path.join(root, "state")).load("crash-job");
 
-  const restarted = startProcess({ root, hangInAttempt: 0, tests });
+  const restarted = startProcess({ root, hangIn: 0, tests });
   const [output, [exitCode]] = await Promise.all([text(restarted.stdout), once(restarted, "exit")]);
   expect(exitCode).toBe(0);
   const after = (await readLines(calls)).slice(before.length);
@@ -65,10 +65,23 @@ test("a job killed during the fix step resumes there and does not repeat finishe
   ]);
 }, 60_000);
 
-test("a restart during the retry does not grant another try", async () => {
+const BRIEFED = [{
+  finished: true, state: { outcome: "parked", attempt: 2, firstFailure: { reason: "a test failed", brief: { cause: "a cause" } } },
+}];
+
+test("a restart right after the brief keeps it and does not grant another try", async () => {
   const { before, after, results } = await crashAndRestart(2, "fail");
 
-  expect(before).toEqual(["claim", "worktree", "fix", "tests", "fix", "hanging"]);
+  expect(before).toEqual(["claim", "worktree", "fix", "tests", "brief", "fix", "hanging"]);
   expect(after).toEqual(["fix", "tests"]);
-  expect(results).toMatchObject([{ finished: true, state: { outcome: "parked", attempt: 2 } }]);
+  expect(results).toMatchObject(BRIEFED);
+}, 60_000);
+
+test("a restart during the brief asks again and still gives only one more try", async () => {
+  const { before, after, saved, results } = await crashAndRestart("brief", "fail");
+
+  expect(before).toEqual(["claim", "worktree", "fix", "tests", "brief", "hanging"]);
+  expect(saved?.checkpoint?.nextNodeIds).toEqual(["retry"]);
+  expect(after).toEqual(["brief", "fix", "tests"]);
+  expect(results).toMatchObject(BRIEFED);
 }, 60_000);

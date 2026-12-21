@@ -36,7 +36,7 @@ export interface PullRequestOptions {
 
 function textFor(summary: string): string {
   return [
-    "NightShift, an automated maintenance crew, made this pull request. The text below comes from code, not from a model.",
+    "NightShift, an automated maintenance crew, made this pull request. Code wrote the text below, except for the words of the babysitter, an AI model, which are marked as such.",
     codeBlock(summary),
   ].join("\n\n");
 }
@@ -49,6 +49,42 @@ const describeCheck = ({ name, detail }: CommitCheck): string => `- ${name}: ${l
 
 const sameName = (one: string | null, other: string): boolean => one?.toLowerCase() === other.toLowerCase();
 
+export interface ExpectedPlace {
+  /** The fork, as `owner/name`. */
+  githubRepo: string;
+  baseBranch: string;
+}
+
+/** Why a pull request is not the one this job may use, or undefined if it is. */
+function strangenessOf(pr: PullRequest, jobId: string, { githubRepo, baseBranch }: ExpectedPlace): string | undefined {
+  const wrong = [
+    ...(sameName(pr.baseRepo, githubRepo) ? [] : [`it belongs to ${pr.baseRepo}`]),
+    ...(sameName(pr.headRepo, githubRepo) ? [] : [`its branch is in ${pr.headRepo ?? "a deleted repo"}`]),
+    ...(pr.baseBranch === baseBranch ? [] : [`it targets ${pr.baseBranch}`]),
+    ...(pr.headBranch === branchOf(jobId) ? [] : [`it comes from ${pr.headBranch}`]),
+  ];
+  return wrong.length === 0 ? undefined : `pull request ${pr.url} was left alone, because ${wrong.join(" and ")}`;
+}
+
+/** Reads the pull request of a job, or says why it is not the job's own. */
+export async function readOwn(
+  github: Pick<GitHub, "read">, number: number, jobId: string, place: ExpectedPlace,
+): Promise<PullRequest | string> {
+  const pr = await github.read(number);
+  return strangenessOf(pr, jobId, place) ?? pr;
+}
+
+/** Gives GitHub some time to work out whether there is a conflict. If it needs longer, `mergeable` stays null. */
+export async function readMergeable(read: () => Promise<PullRequest | string>, clock: Clock): Promise<PullRequest | string> {
+  for (let attempt = 1; ; attempt += 1) {
+    const pr = await read();
+    if (typeof pr === "string" || !pr.isOpen || pr.mergeable !== null || attempt >= MERGEABLE_TRIES) {
+      return pr;
+    }
+    await clock.sleep(MERGEABLE_POLL_MS);
+  }
+}
+
 export function createPullRequests(options: PullRequestOptions): PullRequests {
   const { github, remote, changes, waitForGate, readAutoMerge, patiently, githubRepo, baseBranch, limits } = options;
   const { gateTimeLimitSeconds, authorEmail, clock = systemClock } = options;
@@ -59,22 +95,11 @@ export function createPullRequests(options: PullRequestOptions): PullRequests {
     ...(pullRequest === undefined ? {} : { pullRequest: { number: pullRequest.number, url: pullRequest.url } }),
   });
 
-  /** Why a pull request is not the one this job may use, or undefined if it is. */
-  const strangeness = (pr: PullRequest, job: Job): string | undefined => {
-    const wrong = [
-      ...(sameName(pr.baseRepo, githubRepo) ? [] : [`it belongs to ${pr.baseRepo}`]),
-      ...(sameName(pr.headRepo, githubRepo) ? [] : [`its branch is in ${pr.headRepo ?? "a deleted repo"}`]),
-      ...(pr.baseBranch === baseBranch ? [] : [`it targets ${pr.baseBranch}`]),
-      ...(pr.headBranch === branchOf(job.id) ? [] : [`it comes from ${pr.headBranch}`]),
-    ];
-    return wrong.length === 0 ? undefined : `pull request ${pr.url} was left alone, because ${wrong.join(" and ")}`;
-  };
+  const place: ExpectedPlace = { githubRepo, baseBranch };
+  const strangeness = (pr: PullRequest, job: Job): string | undefined => strangenessOf(pr, job.id, place);
 
   /** Never returns a pull request of another repo or branch, so nothing can be done to one. */
-  const read = async (number: number, job: Job): Promise<PullRequest | string> => {
-    const pr = await github.read(number);
-    return strangeness(pr, job) ?? pr;
-  };
+  const read = (number: number, job: Job): Promise<PullRequest | string> => readOwn(github, number, job.id, place);
 
   const pushAndOpen = async (
     { job, commit }: Change, previousCommit: string | null, summary: string, existing: PullRequest | undefined,
@@ -154,19 +179,6 @@ export function createPullRequests(options: PullRequestOptions): PullRequests {
     return { status: "merged", mergeCommit, undo };
   };
 
-  const readMergeable = async (number: number, job: Job): Promise<PullRequest | string> => {
-    for (let attempt = 1; ; attempt += 1) {
-      const pr = await read(number, job);
-      if (typeof pr === "string" || !pr.isOpen || pr.mergeable !== null) {
-        return pr;
-      }
-      if (attempt >= MERGEABLE_TRIES) {
-        throw new TemporaryProblem("GitHub does not say yet whether the pull request has a conflict.");
-      }
-      await clock.sleep(MERGEABLE_POLL_MS);
-    }
-  };
-
   /** Why the crew may not merge an open pull request, or undefined if it may. The setting is read last. */
   const whyNot = async ({ job, baseCommit, commit }: Change, pr: PullRequest): Promise<string | undefined> => {
     if (pr.headCommit !== commit) {
@@ -194,9 +206,12 @@ export function createPullRequests(options: PullRequestOptions): PullRequests {
 
   const mergeOnce = async (change: Change, number: number): Promise<MergeResult> => {
     const { job, commit } = change;
-    const pr = await readMergeable(number, job);
+    const pr = await readMergeable(() => read(number, job), clock);
     if (typeof pr === "string") {
       return parked(pr);
+    }
+    if (pr.isOpen && pr.mergeable === null) {
+      throw new TemporaryProblem("GitHub does not say yet whether the pull request has a conflict.");
     }
     if (pr.isMerged) {
       return finishMerged(change, pr);
@@ -266,7 +281,7 @@ export function createPullRequests(options: PullRequestOptions): PullRequests {
         return (await decidedByPerson(job, number)) ?? { ...gate, checks };
       }
       const others = await waitForOthers(commit, deadline);
-      return { ...others, checks: { gate: "passed", ...others.checks } };
+      return { ...others, checks: { gate: "passed", ...others.checks }, newIssues: gate.newIssues };
     },
 
     describe: ({ job, commit }, number, summary) => patiently(async () => {

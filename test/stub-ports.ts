@@ -14,6 +14,10 @@ export function allStubPorts(): Ports {
       describe: async () => {},
       merge: async () => ({ status: "merged", mergeCommit: "stub-merge", undo: "stub-undo" }),
     },
-    summaries: { write: async ({ commit }, note) => `summary of ${commit}: ${note ?? ""}` },
+    summaries: {
+      write: async ({ commit }, note) => `summary of ${commit}: ${note ?? ""}`,
+      compare: async (from, to) => `${from} became ${to}`,
+    },
+    babysitter: { brief: async () => null },
   };
 }

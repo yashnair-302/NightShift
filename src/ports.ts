@@ -1,4 +1,4 @@
-import type { CheckResults, Job } from "./job.ts";
+import type { Brief, CheckResults, FirstFailure, Job, NewIssues } from "./job.ts";
 
 /*
  * Everything the workflow does outside its own process. A step that was running when the process died runs
@@ -24,6 +24,8 @@ export interface FixRequest {
   resetTo: string;
   /** Why the previous attempt was rejected; null on the first attempt. */
   feedback: string | null;
+  /** The babysitter's advice about that. */
+  brief?: Brief | null;
 }
 
 /** A rejected fix uses up the attempt. A problem that should not is waited out, or thrown. */
@@ -40,6 +42,8 @@ export interface Change {
   baseCommit: string;
   commit: string;
   checks: CheckResults;
+  newIssues?: NewIssues | null;
+  firstFailure?: FirstFailure | null;
 }
 
 export interface TestRunner {
@@ -53,6 +57,20 @@ export interface Skeptic {
 /** Writes what a change does and what checked it. `note` is a last line, such as why a person must decide. */
 export interface Summaries {
   write(change: Change, note?: string): Promise<string>;
+  /** Says in a few lines what differs between two commits. */
+  compare(from: string, to: string): Promise<string>;
+}
+
+export interface BriefRequest {
+  change: Change;
+  /** Why code rejected the change. */
+  reason: string;
+  attempt: number;
+}
+
+export interface Babysitter {
+  /** Reads why a check failed. Null means that there is no usable advice, which must not stop the job. */
+  brief(request: BriefRequest): Promise<Brief | null>;
 }
 
 export interface PullRequestPlace {
@@ -69,7 +87,7 @@ export interface Parked {
 
 export type PublishResult = { status: "published"; pullRequest: PullRequestPlace } | Parked;
 export type MergeResult = { status: "merged"; mergeCommit: string; undo: string } | Parked;
-export type ChecksResult = Verdict & { checks: CheckResults };
+export type ChecksResult = Verdict & { checks: CheckResults; newIssues?: NewIssues };
 
 export interface PullRequests {
   /**
@@ -93,4 +111,5 @@ export interface Ports {
   skeptic: Skeptic;
   pullRequests: PullRequests;
   summaries: Summaries;
+  babysitter: Babysitter;
 }

@@ -16,6 +16,7 @@ export function recordingPorts(record: (call: string) => void, overrides: Partia
     tests: { run: recorded("tests", ports.tests.run) },
     skeptic: { review: recorded("skeptic", ports.skeptic.review) },
     summaries: ports.summaries,
+    babysitter: ports.babysitter,
     pullRequests: {
       ...ports.pullRequests,
       publish: recorded("push", ports.pullRequests.publish),

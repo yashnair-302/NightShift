@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { runJob, startCrew } from "../src/crew.ts";
-import type { ChecksResult, FixRequest, FixResult, Ports, Verdict } from "../src/ports.ts";
+import type { Brief } from "../src/job.ts";
+import type { BriefRequest, ChecksResult, FixRequest, FixResult, Ports, Verdict } from "../src/ports.ts";
 import { SetupError } from "../src/setup-error.ts";
 import { crewOptions, readStepLog, temporaryDirectory } from "./helpers.ts";
 import { recordingPorts } from "./recording-ports.ts";
@@ -133,6 +134,65 @@ describe("a job", () => {
     expect((await readStepLog(root)).flatMap(({ detail }) => detail ?? [])).toEqual([
       "rejected: no files were changed", "rejected: no files were changed", "parked",
     ]);
+  });
+
+  describe("and its babysitter:", () => {
+    const brief: Brief = { cause: "A wrong name", advice: "Use the right name", needsPerson: false };
+
+    async function withBrief(answer: Brief | null, overrides: Partial<Ports>) {
+      const requests: BriefRequest[] = [];
+      const babysitter: Ports["babysitter"] = {
+        brief: async (request) => {
+          requests.push(request);
+          return answer;
+        },
+      };
+      return { requests, ...(await setUp({ ...overrides, babysitter })) };
+    }
+
+    test("the brief goes to the second try next to the reason, and all of it is kept", async () => {
+      const { requests, fixes, options } = await withBrief(brief, { tests: { run: verdicts(rejected("2 tests failed")) } });
+      expect(await runJob(job, options)).toMatchObject({
+        state: {
+          outcome: "merged", attempt: 2,
+          firstFailure: { reason: "2 tests failed", commit: "stub-fix-1", brief, secondTry: "stub-fix-1 became stub-fix-2" },
+        },
+      });
+      expect(requests).toMatchObject([{ reason: "2 tests failed", attempt: 1, change: { commit: "stub-fix-1" } }]);
+      expect(fixes).toMatchObject([{ brief: null }, { feedback: "2 tests failed", brief }]);
+    });
+
+    test("it is not asked after a failure of Tirion or the skeptic, but that failure is kept", async () => {
+      const answers: FixResult[] = [{ status: "rejected", reason: "no files were changed" }];
+      const fix = async (): Promise<FixResult> => answers.shift() ?? { status: "committed", commit: "fixed" };
+      const tirion = await withBrief(brief, { fixer: { fix } });
+      expect(await runJob(job, tirion.options)).toMatchObject({
+        state: { attempt: 2, firstFailure: { reason: "no files were changed", commit: "", brief: null, secondTry: "stub-base became fixed" } },
+      });
+      const skeptic = await withBrief(brief, { skeptic: { review: verdicts(rejected("too large")) } });
+      expect(await runJob(job, skeptic.options)).toMatchObject({ state: { attempt: 2, firstFailure: { reason: "too large", brief: null } } });
+      expect([...tirion.requests, ...skeptic.requests]).toEqual([]);
+    });
+
+    test("it is not asked again after the second failure, which parks the job", async () => {
+      const run = verdicts(rejected("first"), rejected("second"));
+      const { requests, options } = await withBrief(brief, { tests: { run } });
+      expect(await runJob(job, options)).toMatchObject({
+        state: { outcome: "parked", attempt: 2, parkReason: "second", firstFailure: { reason: "first", brief } },
+      });
+      expect(requests).toHaveLength(1);
+    });
+
+    test("when it says that a person must decide, the job is parked with that cause", async () => {
+      const { fixes, options } = await withBrief({ ...brief, needsPerson: true }, { tests: { run: verdicts(rejected("failed")) } });
+      expect(await runJob(job, options)).toMatchObject({
+        state: {
+          outcome: "parked", attempt: 1, parkReason: expect.stringContaining("a person must decide: A wrong name"),
+          firstFailure: { reason: "failed", secondTry: null },
+        },
+      });
+      expect(fixes).toHaveLength(1);
+    });
   });
 
   test("does nothing when it already finished", async () => {

@@ -59,6 +59,7 @@ export function settingsFor(target: { repo: string; worktreesFolder: string }): 
     sonarProjectKey: "owner_target",
     claudeExecutable: process.execPath,
     scoutModel: "claude-haiku-5-5",
+    babysitterModel: "claude-haiku-5-5",
     ...AUTHOR,
     gateTimeLimitSeconds: 600,
     githubRepo: "owner/target",

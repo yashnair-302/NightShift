@@ -1,10 +1,10 @@
-import { MAX_ATTEMPTS, type JobState, type StepName } from "./job.ts";
+import { MAX_ATTEMPTS, type FirstFailure, type JobState, type StepName } from "./job.ts";
 import type { Change, Parked, Ports, Verdict } from "./ports.ts";
 
 export type Step = (state: JobState) => Promise<JobState>;
 
-function changeOf({ job, worktreePath, baseCommit, commit, checks }: JobState): Change {
-  return { job, worktreePath, baseCommit, commit, checks };
+function changeOf({ job, worktreePath, baseCommit, commit, checks, newIssues = null, firstFailure = null }: JobState): Change {
+  return { job, worktreePath, baseCommit, commit, checks, newIssues, firstFailure };
 }
 
 function withVerdict(state: JobState, verdict: Verdict): JobState {
@@ -31,10 +31,9 @@ function prNumberOf(state: JobState): number {
   return state.prNumber;
 }
 
-/** Allows one more try, or gives up. The new attempt number is checkpointed before the fix starts. */
-function decideRetry(state: JobState): JobState {
-  const canRetry = !state.isFinal && state.attempt < MAX_ATTEMPTS;
-  return { ...state, canRetry, attempt: canRetry ? state.attempt + 1 : state.attempt };
+/** The babysitter only reads failures of these checks, not those of Tirion itself or the skeptic. */
+function hasFailedCheck({ checks: { tests, gate, others } }: JobState): boolean {
+  return [tests, gate, others].includes("failed");
 }
 
 export function createSteps(ports: Ports): Record<StepName, Step> {
@@ -55,6 +54,27 @@ export function createSteps(ports: Ports): Record<StepName, Step> {
     return { ...parked, summary };
   };
 
+  /**
+   * Allows one more try, or gives up. The brief and the new attempt number are checkpointed together, so a restart
+   * during the brief still gives only one more try.
+   */
+  const retry: Step = async (state) => {
+    if (state.isFinal || state.attempt >= MAX_ATTEMPTS) {
+      return { ...state, canRetry: false };
+    }
+    const { attempt, commit } = state;
+    const reason = state.feedback ?? "";
+    const brief = hasFailedCheck(state)
+      ? await ports.babysitter.brief({ change: changeOf(state), reason, attempt })
+      : null;
+    const firstFailure: FirstFailure = { reason, commit, brief, secondTry: null };
+    if (brief?.needsPerson) {
+      const parkReason = `the babysitter, an AI model, says that a person must decide: ${brief.cause}`;
+      return { ...withVerdict(state, { passed: false, reason: parkReason, isFinal: true }), canRetry: false, firstFailure };
+    }
+    return { ...state, canRetry: true, attempt: attempt + 1, firstFailure };
+  };
+
   return {
     claim: async (state) => {
       await ports.queue.claim(state.job);
@@ -65,11 +85,20 @@ export function createSteps(ports: Ports): Record<StepName, Step> {
       return { ...state, worktreePath: path, baseCommit, resetTo: baseCommit };
     },
     fix: async (state) => {
-      const { job, attempt, worktreePath, resetTo, feedback } = state;
-      const result = await ports.fixer.fix({ job, attempt, worktreePath, resetTo, feedback });
-      return result.status === "committed"
-        ? { ...withVerdict(state, { passed: true }), commit: result.commit, checks: {} }
+      const { job, attempt, worktreePath, baseCommit, resetTo, feedback, firstFailure } = state;
+      const brief = firstFailure?.brief ?? null;
+      const result = await ports.fixer.fix({ job, attempt, worktreePath, resetTo, feedback, brief });
+      const isCommitted = result.status === "committed";
+      const next: JobState = isCommitted
+        ? { ...withVerdict(state, { passed: true }), commit: result.commit, checks: {}, newIssues: null }
         : withVerdict(state, { passed: false, reason: result.reason });
+      if (!firstFailure) {
+        return next;
+      }
+      const secondTry = isCommitted
+        ? await summaries.compare(firstFailure.commit || baseCommit, result.commit)
+        : `Nothing, because it was rejected: ${result.reason}`;
+      return { ...next, firstFailure: { ...firstFailure, secondTry } };
     },
     tests: async (state) => withCheck(state, "tests", await ports.tests.run(changeOf(state))),
     skeptic: async (state) => withCheck(state, "skeptic", await ports.skeptic.review(changeOf(state))),
@@ -85,13 +114,13 @@ export function createSteps(ports: Ports): Record<StepName, Step> {
     },
     babysit: async (state) => {
       const number = prNumberOf(state);
-      const { checks, ...verdict } = await pullRequests.waitForChecks(changeOf(state), number);
-      const checked = { ...withVerdict(state, verdict), checks: { ...state.checks, ...checks } };
+      const { checks, newIssues = null, ...verdict } = await pullRequests.waitForChecks(changeOf(state), number);
+      const checked = { ...withVerdict(state, verdict), checks: { ...state.checks, ...checks }, newIssues };
       const change = changeOf(checked);
       await pullRequests.describe(change, number, await summaries.write(change));
       return checked;
     },
-    retry: async (state) => decideRetry(state),
+    retry,
     merge: async (state) => {
       const change = changeOf(state);
       const result = await pullRequests.merge(change, prNumberOf(state));

@@ -34,15 +34,29 @@ function setUp(analyses: Analysis[], statuses: string[] = ["OK"], issues: unknow
   return { requests, clock, waitForGate };
 }
 
+const PASSED = { passed: true, newIssues: { total: 0, issues: [] } };
+
 test("a passed gate on the right commit passes, and can be asked again", async () => {
   const { waitForGate, clock, requests } = setUp([{ sha: WANTED }]);
-  expect(await waitForGate(7, WANTED)).toEqual({ passed: true });
-  expect(await waitForGate(7, WANTED)).toEqual({ passed: true });
+  expect(await waitForGate(7, WANTED)).toEqual(PASSED);
+  expect(await waitForGate(7, WANTED)).toEqual(PASSED);
   expect(clock.slept).toEqual([]);
-  expect(requests.map(({ path }) => path.split("/")[1])).toEqual([
-    "project_pull_requests", "qualitygates", "project_pull_requests",
-    "project_pull_requests", "qualitygates", "project_pull_requests",
-  ]);
+  // The issues are read between the two looks at the commit, so they belong to it.
+  const once = ["project_pull_requests", "qualitygates", "issues", "project_pull_requests"];
+  expect(requests.map(({ path }) => path.split("/")[1])).toEqual([...once, ...once]);
+});
+
+test("a passed gate names the new issues, at most 20 of them", async () => {
+  const issues = Array.from({ length: 25 }, (_, index) => issue(`i${index}`, "src/a.ts", { message: "m".repeat(400) }));
+  const { waitForGate, requests } = setUp([{ sha: WANTED }], ["OK"], issues);
+  const verdict = await waitForGate(7, WANTED);
+  expect(verdict).toMatchObject({ passed: true, newIssues: { total: 25 } });
+  const found = verdict.passed ? verdict.newIssues.issues : [];
+  expect(found).toHaveLength(20);
+  expect(found[0]).toEqual({
+    rule: "typescript:S7773", file: "src/a.ts", line: 1, message: `${"m".repeat(300)} [100 more characters]`,
+  });
+  expect(requests.find(({ path }) => path === "api/issues/search")!.query["pullRequest"]).toBe("7");
 });
 
 test("a failed gate names its conditions and the pull request's new issues", async () => {
@@ -63,7 +77,7 @@ test("a very long list of issues is cut short", async () => {
 test("it waits while the pull request is missing, has no commit, is on an old commit, or has no gate yet", async () => {
   const { waitForGate, clock } = setUp([null, {}, { sha: OLD }, { sha: WANTED }], ["NONE", "OK"]);
   // The clock allows 100 seconds, so the four waits end exactly at the last chance.
-  expect(await waitForGate(7, WANTED)).toEqual({ passed: true });
+  expect(await waitForGate(7, WANTED)).toEqual(PASSED);
   expect(clock.slept).toEqual([30_000, 30_000, 30_000, 10_000]);
 });
 

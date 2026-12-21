@@ -8,6 +8,7 @@ import { assertJobId, type Job } from "./job.ts";
 import { SetupError } from "./setup-error.ts";
 import type { SonarClient, SonarIssue } from "./sonar.ts";
 import type { StepLog } from "./step-log.ts";
+import { withoutCodeBlock } from "./text.ts";
 
 const ID_PREFIX = "debt-";
 const HASH_LENGTH = 16;
@@ -144,13 +145,6 @@ function jobFrom({ id, file, rule, issues }: Candidate): Job {
 }
 
 type Decisions = Map<string, { keep: boolean; reason: string }>;
-
-/** Some models put JSON in a Markdown code block even when told not to. */
-function withoutCodeBlock(answer: string): string {
-  const lines = answer.trim().split("\n");
-  const isBlock = lines.length > 2 && lines[0]!.startsWith("```") && lines.at(-1)!.trim() === "```";
-  return isBlock ? lines.slice(1, -1).join("\n") : answer;
-}
 
 /** Reads the agent's answer, or returns what is wrong with it. */
 export function readDecisions(answer: string): Decisions | string {

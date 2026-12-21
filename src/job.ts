@@ -32,6 +32,25 @@ export type Job = {
 /** What became of each check of the latest commit, in words. A check that did not run yet is absent. */
 export type CheckResults = { tests?: string; skeptic?: string; gate?: string; others?: string };
 
+export type FoundIssue = JobIssue & { rule: string; file: string | null };
+
+/** What a pull request adds. Only the first issues are kept, so that a checkpoint stays small. */
+export type NewIssues = { total: number; issues: FoundIssue[] };
+
+/** What the babysitter, an AI model, makes of a failed check. It is advice and never a fact. */
+export type Brief = { cause: string; advice: string; needsPerson: boolean };
+
+export type FirstFailure = {
+  /** The full reason from code. */
+  reason: string;
+  /** The rejected commit, or "" if there was none. */
+  commit: string;
+  /** Null if the babysitter was not asked or gave no usable answer. */
+  brief: Brief | null;
+  /** In words, and null if there was no second try. */
+  secondTry: string | null;
+};
+
 export type Outcome = "merged" | "parked";
 
 /** Everything a step may need from earlier steps. It is saved in the checkpoint, so it must stay plain JSON. */
@@ -46,6 +65,10 @@ export type JobState = {
   /** The commit the latest fix produced. */
   commit: string;
   checks: CheckResults;
+  /** What the latest commit adds although the gate passed. Absent in older checkpoints. */
+  newIssues?: NewIssues | null;
+  /** Why the first try was rejected. Absent in older checkpoints. */
+  firstFailure?: FirstFailure | null;
   prNumber: number | null;
   prUrl: string | null;
   /** Whether the latest fix, check, push or merge went well. */
@@ -87,6 +110,8 @@ export function initialState(job: Job): JobState {
     resetTo: "",
     commit: "",
     checks: {},
+    newIssues: null,
+    firstFailure: null,
     prNumber: null,
     prUrl: null,
     passed: false,

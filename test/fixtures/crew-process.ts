@@ -1,33 +1,44 @@
 /*
  * Runs one job in its own process, for the crash test:
- *   node crew-process.ts <root> <attempt to hang in, or 0> <pass|fail tests>
+ *   node crew-process.ts <root> <fix attempt to hang in, "brief", or 0> <pass|fail tests>
  */
 import { appendFileSync } from "node:fs";
 import path from "node:path";
 import { createFileCheckpointStore } from "../../src/checkpoint-store.ts";
 import { startCrew } from "../../src/crew.ts";
-import type { Fixer, TestRunner } from "../../src/ports.ts";
+import type { Babysitter, Fixer, TestRunner } from "../../src/ports.ts";
 import { createFileStepLog } from "../../src/step-log.ts";
 import { recordingPorts } from "../recording-ports.ts";
 
-const [root = "", hangInAttempt, testResult] = process.argv.slice(2);
+const [root = "", hangIn, testResult] = process.argv.slice(2);
 const record = (line: string): void => appendFileSync(path.join(root, "calls.txt"), `${line}\n`);
+
+async function hangAt(moment: string): Promise<void> {
+  if (moment === hangIn) {
+    record("hanging");
+    await new Promise((resolve) => setTimeout(resolve, 600_000));
+  }
+}
 
 const fixer: Fixer = {
   async fix({ attempt }) {
-    if (attempt === Number(hangInAttempt)) {
-      record("hanging");
-      await new Promise((resolve) => setTimeout(resolve, 600_000));
-    }
+    await hangAt(String(attempt));
     return { status: "committed", commit: `fix-${attempt}` };
   },
 };
 const tests: TestRunner = {
   run: async () => (testResult === "fail" ? { passed: false, reason: "a test failed" } : { passed: true }),
 };
+const babysitter: Babysitter = {
+  async brief() {
+    record("brief");
+    await hangAt("brief");
+    return { cause: "a cause", advice: "some advice", needsPerson: false };
+  },
+};
 
 const results = await startCrew([{ id: "crash-job", title: "Survive a crash", instructions: "Fix it." }], {
-  ports: recordingPorts(record, { fixer, tests }),
+  ports: recordingPorts(record, { fixer, tests, babysitter }),
   checkpoints: createFileCheckpointStore(path.join(root, "state")),
   log: createFileStepLog(path.join(root, "runs")),
 });

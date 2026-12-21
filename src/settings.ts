@@ -21,6 +21,7 @@ export interface Settings {
   /** Claude Code runs the Omega agents. */
   claudeExecutable: string;
   scoutModel: string;
+  babysitterModel: string;
   /** Who the crew's commits are by. */
   authorName: string;
   authorEmail: string;
@@ -105,6 +106,7 @@ const CHECKS: Record<keyof Settings, Check> = {
   sonarProjectKey: projectKey,
   claudeExecutable: absolutePath,
   scoutModel: word,
+  babysitterModel: word,
   authorName: personName,
   authorEmail: emailAddress,
   gateTimeLimitSeconds: seconds,

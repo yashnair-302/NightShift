@@ -1,11 +1,17 @@
 import { isSmall, type ChangeReader, type ChangeSize, type FileChange, type SizeLimits } from "./diff.ts";
-import type { CheckResults, Job } from "./job.ts";
+import { describeIssue } from "./gate.ts";
+import type { CheckResults, FirstFailure, Job, NewIssues } from "./job.ts";
 import type { Summaries } from "./ports.ts";
 import { plainLine } from "./text.ts";
 
 const MOST_CHANGED_LINES = 60;
 const MOST_ISSUES = 20;
 const MOST_NOTE_LINES = 15;
+const MOST_COMPARED_LINES = 20;
+/** A failure starts with what failed, and test output ends with why. */
+const REASON_START_LINES = 3;
+const REASON_END_LINES = 5;
+const LONGEST_ADVICE = 2_000;
 const NONE = "000000";
 /** Every number is limited, so the pattern cannot become slow. */
 const HUNK = /^@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@/;
@@ -91,10 +97,39 @@ function describeChecks({ tests, skeptic, gate, others }: CheckResults, hasRealS
   ];
 }
 
+function describeNewIssues({ total, issues }: NewIssues): string[] {
+  const left = total - issues.length;
+  return total === 0 ? [] : [
+    "",
+    `New SonarQube issues, although the gate passed: ${total}`,
+    ...issues.map((issue) => plainLine(describeIssue(issue), 600)),
+    ...(left > 0 ? [`- and ${left} more`] : []),
+  ];
+}
+
+function shortReason(reason: string): string[] {
+  const lines = reason.split("\n");
+  const left = lines.length - REASON_START_LINES - REASON_END_LINES;
+  return left <= 0
+    ? lines
+    : [...lines.slice(0, REASON_START_LINES), `(${count(left, "line")} left out)`, ...lines.slice(-REASON_END_LINES)];
+}
+
+function describeFirstFailure({ reason, brief, secondTry }: FirstFailure): string[] {
+  const said = brief === null ? [] : [["likely cause", brief.cause], ["advice", brief.advice]];
+  return [
+    "",
+    "What went wrong first:",
+    ...shortReason(reason).map((line) => plainLine(line)),
+    ...said.filter(([, text]) => text !== "").map(([name, text]) => `Babysitter (an AI model), ${name}: ${plainLine(text!, LONGEST_ADVICE)}`),
+    ...(secondTry === null ? [] : ["What the second try changed:", ...secondTry.split("\n").map((line) => plainLine(line, 500))]),
+  ];
+}
+
 export function createSummaries({ changes, limits, hasRealSkeptic }: SummaryOptions): Summaries {
-  const describeLines = async (from: string, to: string, size: ChangeSize): Promise<string[]> => {
+  const describeLines = async (from: string, to: string, size: ChangeSize, most: number): Promise<string[]> => {
     const shown: string[] = [];
-    let room = MOST_CHANGED_LINES;
+    let room = most;
     const files = await changes.files(from, to);
     for (const [index, file] of files.entries()) {
       if (room <= 0) {
@@ -110,20 +145,26 @@ export function createSummaries({ changes, limits, hasRealSkeptic }: SummaryOpti
         }
       }
     }
-    const left = size.added + size.removed - MOST_CHANGED_LINES;
+    const left = size.added + size.removed - most;
     return left > 0 ? [...shown, `(${count(left, "more changed line")} left out)`] : shown;
   };
 
   return {
-    async write({ job, baseCommit, commit, checks }, note) {
+    async compare(from, to) {
+      const lines = await describeLines(from, to, await changes.size(from, to), MOST_COMPARED_LINES);
+      return lines.length === 0 ? "Nothing: it made the same change again." : lines.slice(1).join("\n");
+    },
+    async write({ job, baseCommit, commit, checks, newIssues, firstFailure }, note) {
       const size = await changes.size(baseCommit, commit);
       return [
         ...describeJob(job),
         `Commit: ${commit}`,
         describeSize(size, limits),
-        ...(await describeLines(baseCommit, commit, size)),
+        ...(await describeLines(baseCommit, commit, size, MOST_CHANGED_LINES)),
         "",
         ...describeChecks(checks, hasRealSkeptic),
+        ...(newIssues ? describeNewIssues(newIssues) : []),
+        ...(firstFailure ? describeFirstFailure(firstFailure) : []),
         ...(note === undefined ? [] : ["", ...note.split("\n").slice(0, MOST_NOTE_LINES).map((line) => plainLine(line, 500))]),
       ].join("\n");
     },

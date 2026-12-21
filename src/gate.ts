@@ -1,10 +1,14 @@
 import { systemClock, type Clock } from "./clock.ts";
+import type { FoundIssue, NewIssues } from "./job.ts";
 import type { Verdict } from "./ports.ts";
 import type { Gate, SonarClient, SonarIssue } from "./sonar.ts";
+import { shorten } from "./text.ts";
 
 const POLL_MS = 30_000;
 /** The reason becomes part of Tirion's task, so it must not grow without limit. */
 const MOST_ISSUES_IN_REASON = 50;
+const MOST_NEW_ISSUES = 20;
+const LONGEST_MESSAGE = 300;
 
 export interface GateCheckOptions {
   sonar: SonarClient;
@@ -12,9 +16,20 @@ export interface GateCheckOptions {
   clock?: Clock;
 }
 
-export type WaitForGate = (pullRequest: number, commit: string) => Promise<Verdict>;
+/** A passed gate can still come with new issues. They do not reject the change. */
+export type GateResult = { passed: true; newIssues: NewIssues } | Extract<Verdict, { passed: false }>;
 
-function describeIssue({ rule, file, line, message }: SonarIssue): string {
+export type WaitForGate = (pullRequest: number, commit: string) => Promise<GateResult>;
+
+function newIssuesFrom(issues: readonly SonarIssue[]): NewIssues {
+  const first = issues.slice(0, MOST_NEW_ISSUES);
+  return {
+    total: issues.length,
+    issues: first.map(({ rule, file, line, message }) => ({ rule, file, line, message: shorten(message, LONGEST_MESSAGE) })),
+  };
+}
+
+export function describeIssue({ rule, file, line, message }: FoundIssue): string {
   const place = line === null ? "" : `, line ${line}`;
   return `- ${rule} in ${file ?? "the project"}${place}: ${message}`;
 }
@@ -41,7 +56,7 @@ export function createGateCheck({ sonar, timeLimitSeconds, clock = systemClock }
     (await sonar.pullRequests()).find(({ number }) => number === String(pullRequest));
 
   /** Undefined means that there is no result for this commit yet. */
-  const readOnce = async (pullRequest: number, commit: string): Promise<Verdict | undefined> => {
+  const readOnce = async (pullRequest: number, commit: string): Promise<GateResult | undefined> => {
     const before = await analysisOf(pullRequest);
     if (before?.commit !== commit) {
       return undefined;
@@ -50,13 +65,15 @@ export function createGateCheck({ sonar, timeLimitSeconds, clock = systemClock }
     if (gate.status === "NONE") {
       return undefined;
     }
-    const issues = gate.status === "ERROR" ? await sonar.openIssues(pullRequest) : [];
+    const issues = await sonar.openIssues(pullRequest);
     // A scan that finished in between may have changed the gate or the issues, so what was read may not belong together.
     const after = await analysisOf(pullRequest);
     if (after?.commit !== commit || after.date !== before.date) {
       return undefined;
     }
-    return gate.status === "OK" ? { passed: true } : { passed: false, reason: failureReason(gate, issues) };
+    return gate.status === "OK"
+      ? { passed: true, newIssues: newIssuesFrom(issues) }
+      : { passed: false, reason: failureReason(gate, issues) };
   };
 
   return async (pullRequest, commit) => {
