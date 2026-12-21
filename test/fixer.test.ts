@@ -4,7 +4,8 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
-import { createFixer, type Clock } from "../src/fixer.ts";
+import type { Clock } from "../src/clock.ts";
+import { createFixer } from "../src/fixer.ts";
 import type { FixRequest } from "../src/ports.ts";
 import { endRun } from "../src/process-guard.ts";
 import { SetupError } from "../src/setup-error.ts";
@@ -14,7 +15,7 @@ import { createWorktrees } from "../src/worktrees.ts";
 import { GIT } from "./find-git.ts";
 import type { FakeRun } from "./fixtures/fake-tirion.ts";
 import { readStepLog } from "./helpers.ts";
-import { createTarget, FAKE_TIRION, gitIn, isAlive, planRuns } from "./target-repo.ts";
+import { AUTHOR, createTarget, FAKE_TIRION, gitIn, isAlive, planRuns } from "./target-repo.ts";
 
 const job = { id: "job-1", title: "Fix one thing", instructions: "Fix rule S7773 in a.txt." };
 const START = Date.parse("2026-12-21T18:00:00Z");
@@ -39,6 +40,7 @@ async function setUp(plan: FakeRun[], tirion: Partial<TirionOptions> = {}) {
     recordsFolder: path.join(target.root, "state", "worktrees"),
     baseBranch: "master",
     gitExecutable: GIT,
+    ...AUTHOR,
   });
   const { path: worktreePath } = await worktrees.prepare(job);
   const clock = fastClock();
@@ -127,7 +129,7 @@ test.each<[string, FakeRun, string]>([
   expect(await fixer.fix(request)).toEqual({ status: "rejected", reason: expect.stringContaining(reason) });
   expect(await recorded()).toHaveLength(1);
   expect(existsSync(activityFile)).toBe(false);
-  expect(gitIn(repo, "log", "--format=%an", "nightshift/job-1")).not.toContain("NightShift");
+  expect(gitIn(repo, "log", "--format=%an", "nightshift/job-1")).not.toContain(AUTHOR.authorName);
 });
 
 test("a retry starts from a clean worktree and gives the reason", async () => {

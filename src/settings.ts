@@ -1,6 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { createGit } from "./git.ts";
+import type { Job } from "./job.ts";
 import { isInside, isSamePath, realLocation, unlessMissing } from "./paths.ts";
 import { SetupError } from "./setup-error.ts";
 
@@ -16,6 +17,15 @@ export interface Settings {
   timeLimitSeconds: number;
   /** How long to wait after a temporary problem that names no reset time. */
   waitSeconds: number;
+  sonarProjectKey: string;
+  /** Claude Code runs the Omega agents. */
+  claudeExecutable: string;
+  scoutModel: string;
+  /** Who the crew's commits are by. */
+  authorName: string;
+  authorEmail: string;
+  /** How long to wait for the quality gate of one commit. */
+  gateTimeLimitSeconds: number;
 }
 
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -36,6 +46,16 @@ const seconds: Check = (value) =>
     ? undefined
     : `must be a whole number of seconds from 1 to ${WEEK_SECONDS}`;
 
+const projectKey: Check = (value) =>
+  typeof value === "string" && /^[\w.:-]+$/.test(value) ? undefined : "must be a SonarQube project key";
+/** Git drops angle brackets and line breaks from a name, and refuses one without a letter or digit. */
+const personName: Check = (value) =>
+  typeof value === "string" && /[\p{L}\p{N}]/u.test(value) && !/[<>\p{Cc}]/u.test(value)
+    ? undefined
+    : "must be a name on one line, without < or >";
+const emailAddress: Check = (value) =>
+  typeof value === "string" && /^[^\s<>@]+@[^\s<>@]+$/.test(value) ? undefined : "must be an email address";
+
 const CHECKS: Record<keyof Settings, Check> = {
   targetRepo: absolutePath,
   worktreesFolder: absolutePath,
@@ -46,6 +66,12 @@ const CHECKS: Record<keyof Settings, Check> = {
   effort,
   timeLimitSeconds: seconds,
   waitSeconds: seconds,
+  sonarProjectKey: projectKey,
+  claudeExecutable: absolutePath,
+  scoutModel: word,
+  authorName: personName,
+  authorEmail: emailAddress,
+  gateTimeLimitSeconds: seconds,
 };
 
 function problemsInFields(values: Record<string, unknown>): string[] {
@@ -103,6 +129,17 @@ async function tirionProblem({ tirionExecutable }: Settings): Promise<string | u
   return found?.isFile() ? undefined : `"tirionExecutable" was not found: ${tirionExecutable}`;
 }
 
+async function claudeProblem({ claudeExecutable }: Settings): Promise<string | undefined> {
+  const found = await unlessMissing(stat(claudeExecutable));
+  if (!found?.isFile()) {
+    return `"claudeExecutable" was not found: ${claudeExecutable}`;
+  }
+  // npm puts a claude.cmd on the PATH, which Windows can only start through a shell.
+  return process.platform === "win32" && path.extname(claudeExecutable).toLowerCase() !== ".exe"
+    ? `"claudeExecutable" must be claude.exe itself, not a script that starts it: ${claudeExecutable}`
+    : undefined;
+}
+
 async function readObject(file: string): Promise<Record<string, unknown>> {
   let value: unknown;
   try {
@@ -134,18 +171,22 @@ export async function loadSettings(file: string): Promise<Settings> {
     gitTrouble === undefined ? repoProblem(settings) : undefined,
     folderProblem(settings),
     tirionProblem(settings),
+    claudeProblem(settings),
   ]);
   refuse(file, problems.filter((problem) => problem !== undefined));
   return settings;
 }
 
-/** Reads a job file: an object with an id, a title and instructions. */
-export async function loadJob(file: string): Promise<{ id: string; title: string; instructions: string }> {
-  const { id, title, instructions } = await readObject(file);
+/** Reads a job file: an object with an id, a title, instructions and perhaps `mayMergeAlone`. */
+export async function loadJob(file: string): Promise<Job> {
+  const { id, title, instructions, mayMergeAlone } = await readObject(file);
   for (const [name, value] of Object.entries({ id, title, instructions })) {
     if (typeof value !== "string" || value.trim() === "") {
       throw new SetupError(`Job file ${file} needs a "${name}" text.`);
     }
   }
-  return { id, title, instructions } as { id: string; title: string; instructions: string };
+  if (mayMergeAlone !== undefined && typeof mayMergeAlone !== "boolean") {
+    throw new SetupError(`Job file ${file} needs true or false for "mayMergeAlone".`);
+  }
+  return { id, title, instructions, ...(mayMergeAlone === undefined ? {} : { mayMergeAlone }) } as Job;
 }

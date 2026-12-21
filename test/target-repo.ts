@@ -9,6 +9,9 @@ import { readLines, temporaryDirectory } from "./helpers.ts";
 
 export const FAKE_TIRION = fileURLToPath(new URL("./fixtures/fake-tirion.ts", import.meta.url));
 
+/** Who the crew's commits are by in the tests. */
+export const AUTHOR = { authorName: "Test Author", authorEmail: "author@example.com" };
+
 export function gitIn(cwd: string, ...args: string[]): string {
   const config = ["user.name=Owner", "user.email=owner@localhost", "core.hooksPath=none"];
   return execFileSync(GIT, [...config.flatMap((setting) => ["-c", setting]), ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -49,6 +52,11 @@ export function settingsFor(target: { repo: string; worktreesFolder: string }): 
     effort: "medium",
     timeLimitSeconds: 60,
     waitSeconds: 1800,
+    sonarProjectKey: "owner_target",
+    claudeExecutable: process.execPath,
+    scoutModel: "claude-haiku-5-5",
+    ...AUTHOR,
+    gateTimeLimitSeconds: 600,
   };
 }
 

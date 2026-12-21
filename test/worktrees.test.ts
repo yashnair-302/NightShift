@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { createWorktrees } from "../src/worktrees.ts";
 import { GIT } from "./find-git.ts";
-import { createTarget, gitIn } from "./target-repo.ts";
+import { AUTHOR, createTarget, gitIn } from "./target-repo.ts";
 
 const job = { id: "job-1", title: "Fix one thing", instructions: "Fix it." };
 
@@ -16,6 +16,7 @@ async function setUp() {
     recordsFolder: path.join(target.root, "state", "worktrees"),
     baseBranch: "master",
     gitExecutable: GIT,
+    ...AUTHOR,
   });
   const folder = path.join(target.worktreesFolder, job.id);
   const write = async (file: string, contents: string): Promise<void> => {
@@ -136,7 +137,7 @@ describe("an open worktree", () => {
     expect(await readFile(path.join(repo, "a.txt"), "utf8")).toBe("the owner's unsaved work\n");
   });
 
-  test("commit records added, changed and deleted files with a fixed author and no hooks", async () => {
+  test("commit records added, changed and deleted files by the author from the settings, without hooks", async () => {
     const { worktree, write, folder, base, hookTrace } = await prepared();
     await write("a.txt", "fixed\n");
     await write("src/new.ts", "export {};\n");
@@ -145,8 +146,8 @@ describe("an open worktree", () => {
     const result = await worktree.commit(base, "Fix one thing\n");
     expect(result).toMatchObject({ status: "committed", files: ["a.txt", "package.json", "src/new.ts"] });
     expect(existsSync(hookTrace)).toBe(false);
-    expect(gitIn(folder, "log", "-1", "--format=%an <%ae> %cn %s %P")).toBe(
-      `NightShift <nightshift@localhost> NightShift Fix one thing ${base}`,
+    expect(gitIn(folder, "log", "-1", "--format=%an <%ae> %cn <%ce> %B%P")).toBe(
+      `Test Author <author@example.com> Test Author <author@example.com> Fix one thing\n${base}`,
     );
     expect(result).toMatchObject({ commit: gitIn(folder, "rev-parse", "HEAD") });
     expect(gitIn(folder, "status", "--porcelain")).toBe("");

@@ -7,8 +7,6 @@ import { assertJobId, type Job } from "./job.ts";
 import { exists, isInside, isSamePath, unlessMissing } from "./paths.ts";
 import type { Worktrees } from "./ports.ts";
 
-const AUTHOR = { name: "NightShift", email: "nightshift@localhost" };
-
 export interface WorktreeOptions {
   targetRepo: string;
   worktreesFolder: string;
@@ -16,6 +14,9 @@ export interface WorktreeOptions {
   recordsFolder: string;
   baseBranch: string;
   gitExecutable: string;
+  /** The author and committer of every commit. */
+  authorName: string;
+  authorEmail: string;
 }
 
 export type CommitResult =
@@ -121,7 +122,9 @@ function parseRawDiff(output: string): ChangedFile[] {
   return files;
 }
 
-function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: string): JobWorktree {
+type Author = Pick<WorktreeOptions, "authorName" | "authorEmail">;
+
+function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: string, author: Author): JobWorktree {
   // The .git file in the worktree can be edited by whoever works there, so git is never asked to read it.
   const env = { GIT_DIR: gitDir, GIT_WORK_TREE: worktree };
   const run = (args: string[], extra: { input?: string; env?: Record<string, string> } = {}) =>
@@ -142,10 +145,10 @@ function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: strin
   };
   const commitTree = async (tree: string, parent: string, input: string): Promise<string> => {
     const identity = {
-      GIT_AUTHOR_NAME: AUTHOR.name,
-      GIT_AUTHOR_EMAIL: AUTHOR.email,
-      GIT_COMMITTER_NAME: AUTHOR.name,
-      GIT_COMMITTER_EMAIL: AUTHOR.email,
+      GIT_AUTHOR_NAME: author.authorName,
+      GIT_AUTHOR_EMAIL: author.authorEmail,
+      GIT_COMMITTER_NAME: author.authorName,
+      GIT_COMMITTER_EMAIL: author.authorEmail,
     };
     const commit = (await run(["commit-tree", tree, "-p", parent, "-F", "-"], { input, env: identity })).trim();
     await run(["update-ref", ref, commit, parent]);
@@ -230,7 +233,7 @@ export function createWorktrees(options: WorktreeOptions): JobWorktrees {
       if (gitDir === undefined || !(await exists(place.path)) || !(await isOurs(place, targetRepo))) {
         throw new Error(`Job ${jobId} has no worktree of its own at ${place.path}.`);
       }
-      return openWorktree(git, place, gitDir);
+      return openWorktree(git, place, gitDir, options);
     },
   };
 }

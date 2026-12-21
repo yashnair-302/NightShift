@@ -7,5 +7,11 @@
   "model": "claude-sonnet-5-5",
   "effort": "medium",
   "timeLimitSeconds": 900,
-  "waitSeconds": 1800
+  "waitSeconds": 1800,
+  "sonarProjectKey": "your-organization_your-project",
+  "claudeExecutable": "C:\\path\\to\\claude.exe",
+  "scoutModel": "claude-haiku-5-5",
+  "authorName": "Your Name",
+  "authorEmail": "you@example.com",
+  "gateTimeLimitSeconds": 1800
 }

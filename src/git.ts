@@ -19,14 +19,23 @@ export interface GitOptions {
   input?: string;
 }
 
-/** A GIT_DIR or similar left in our own environment would point git at another repo. */
+/** A GIT_DIR or similar in our own environment would point git at another repo, and git needs no SonarQube token. */
 function gitEnvironment(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const inherited = Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_"));
+  const inherited = Object.entries(process.env).filter(([name]) => !/^(GIT_|SONAR)/i.test(name));
   return { ...Object.fromEntries(inherited), GIT_TERMINAL_PROMPT: "0", ...extra };
 }
 
 /** Runs one git command with hooks off and returns what it printed. */
 export type Git = (args: readonly string[], options: GitOptions) => Promise<string>;
+
+/** Every file in a commit, by path, with git's file mode. */
+export async function listFiles(git: Git, repo: string, commit: string): Promise<Map<string, string>> {
+  const output = await git(["ls-tree", "-r", "-z", commit], { cwd: repo });
+  return new Map(output.split("\0").filter((entry) => entry !== "").map((entry) => {
+    const tab = entry.indexOf("\t");
+    return [entry.slice(tab + 1), entry.slice(0, entry.indexOf(" "))];
+  }));
+}
 
 /** `executable` is a full path, so that nothing else called git on the PATH can be started by mistake. */
 export function createGit(executable: string): Git {

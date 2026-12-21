@@ -2,19 +2,22 @@
 
 An overnight maintenance crew for one repository. It will fix technical debt, update packages and look after its own pull requests.
 
-**Status:** the job workflow, crash recovery, git worktrees and the Tirion fixer work. Tests, review and GitHub are still stubs that always say yes, so a job that ends as `merged` has only a local commit on its branch. Nothing is pushed.
+**Status:** the job workflow, crash recovery, git worktrees, the Tirion fixer and the debt scout work. The quality gate check is built, but no step calls it yet. Tests, review and GitHub are still stubs that always say yes, so a job that ends as `merged` has only a local commit on its branch. Nothing is pushed.
 
 ## Use
 
-Needs Node 22.18 or later, git, and Tirion signed in to a Claude plan.
+Needs Node 22.18 or later, git, and Tirion and Claude Code, both signed in to a Claude plan.
 
 ```
 npm ci --ignore-scripts
 npm run build
 npm test
 npm run coverage
-node dist/main.js settings.json job.json
+node dist/main.js scout settings.json jobs
+node dist/main.js settings.json jobs/<job id>.json
 ```
+
+The first `main.js` command finds jobs, and the second runs one.
 
 Without a job file, it only resumes unfinished jobs. The exit code is 0 when every job finished, 1 when one did not, and 2 when something needs you, such as a wrong setting or a missing sign-in.
 
@@ -30,12 +33,36 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `model`, `effort` | What Tirion runs on |
 | `timeLimitSeconds` | Longest time for one Tirion run |
 | `waitSeconds` | Wait after a temporary problem that names no reset time |
+| `sonarProjectKey` | Key of the target's project on SonarQube Cloud |
+| `claudeExecutable` | Full path of Claude Code. On Windows this must be `claude.exe` itself, in `node_modules\@anthropic-ai\claude-code\bin` of an npm install, not `claude.cmd` |
+| `scoutModel` | Model of the debt scout |
+| `authorName`, `authorEmail` | Author of the crew's commits |
+| `gateTimeLimitSeconds` | Longest wait for the quality gate of one commit |
 
-A job file holds an `id` (lowercase letters, digits and dashes), a `title` for the commit, and `instructions`, the full task text for Tirion:
+A public SonarQube project needs no token. For a private one, set the environment variable `SONAR_TOKEN`. NightShift does not read `.env` by itself; `node --env-file=.env dist/main.js ...` does. The token is only sent to `https://sonarcloud.io`, in a header. It is never logged or saved, and git, Tirion and Claude Code do not get it.
+
+The scout writes job files, and you can write your own. A job file holds an `id` (lowercase letters, digits and dashes), a `title` for the commit, and `instructions`, the full task text for Tirion:
 
 ```json
 { "id": "my-job", "title": "Fix one thing", "instructions": "What to fix, and where" }
 ```
+
+## How the scout finds jobs
+
+`scout` reads the open issues of the main branch and makes one job per file and rule: bugs and vulnerabilities first, then code smells. It drops files that the fixer may not change or that are not in the base branch. A Claude agent without tools then decides which of the rest are safe to fix unattended. It can only leave jobs out; code checks its answer.
+
+The output folder gets one `<job id>.json` per job, and `skipped.json` with the order of the jobs and the reason for each one left out. A repeat replaces only the scout's own files.
+
+- SonarQube's last scan must be of the commit that the local base branch is at, or the line numbers could be wrong. If not, the scout stops with exit code 2.
+- A job for a file that is not JavaScript or TypeScript gets `"mayMergeAlone": false`, because the target's tests do not cover it. The merge step will use this.
+- The same file and rule always get the same job id. If an issue comes back after its job finished, the crew sees the job as done.
+- An invalid answer gets one more try, then the scout fails with exit code 1. A usage limit is waited out.
+
+The agent runs on the signed-in Claude plan, never on an API key. The wording of Claude Code's own errors has not been checked against a real failure; correct it in `src/claude-provider.ts` or `src/outcome.ts` if a logged message differs.
+
+## The quality gate
+
+`createGateCheck` in `src/gate.ts` waits for the gate of a pull request. It accepts a result only if SonarQube analysed exactly the wanted commit, and checks the commit again after reading. A missing pull request, an older commit or the status `NONE` means waiting. When the time is up, the check fails; it never passes without a result.
 
 ## How a job runs
 
@@ -70,7 +97,7 @@ Every Tirion run has a unique id in its command line, saved in `state/` before i
 
 ## Tests
 
-The tests use a fake Tirion and temporary git repos, and never call an AI model. On Windows, some tests list processes and create a folder junction, so they fail in a sandbox that blocks either.
+The tests use a fake Tirion, a fake Claude Code, a fake SonarQube and temporary git repos. They never call an AI model or SonarQube. On Windows, some tests list processes and create a folder junction, so they fail in a sandbox that blocks either.
 
 ## Built with
 

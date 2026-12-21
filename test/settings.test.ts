@@ -25,12 +25,15 @@ test("the example file has exactly the known settings", async () => {
 test("every wrong value is reported at once", async () => {
   const { file } = await setUp({
     targetRepo: "relative", baseBranch: "--force", gitExecutable: "git", model: undefined, effort: "huge", timeLimitSeconds: 0, typo: 1,
+    sonarProjectKey: "a b", authorName: "A <a@b>", authorEmail: "nobody", claudeExecutable: "claude", gateTimeLimitSeconds: 1.5,
   });
   const error = await loadSettings(file).catch((reason: Error) => reason.message);
   for (const text of [
     '"targetRepo" must be a full path', '"baseBranch" must be a name', '"model" is missing',
     '"gitExecutable" must be a full path',
     '"effort" must be one of', '"timeLimitSeconds" must be a whole number', '"typo" is not a setting',
+    '"sonarProjectKey" must be', '"authorName" must be', '"authorEmail" must be', '"claudeExecutable" must be a full path',
+    '"gateTimeLimitSeconds" must be',
   ]) {
     expect(error).toContain(text);
   }
@@ -47,6 +50,10 @@ test("a missing branch, folder clash and missing Tirion are explained", async ()
   const both = await attempt({ baseBranch: "nope", tirionExecutable: none });
   expect(both).toContain('"baseBranch" does not exist');
   expect(both).toContain('"tirionExecutable" was not found');
+  expect(await attempt({ claudeExecutable: none })).toContain('"claudeExecutable" was not found');
+  if (process.platform === "win32") {
+    expect(await attempt({ claudeExecutable: file })).toContain("must be claude.exe itself");
+  }
   expect(await attempt({ worktreesFolder: path.join(repo, "inside") })).toContain("must not contain each other");
   expect(await attempt({ worktreesFolder: root })).toContain("must not contain each other");
   expect(await attempt({ worktreesFolder: file })).toContain("is not a folder");
@@ -78,6 +85,8 @@ test("unreadable settings and incomplete jobs are refused", async () => {
   await expect(loadSettings(file)).rejects.toThrow("one JSON object");
   await writeFile(file, JSON.stringify({ id: "job-1", title: "Fix" }));
   await expect(loadJob(file)).rejects.toThrow('needs a "instructions" text');
+  await writeFile(file, JSON.stringify({ id: "job-1", title: "Fix", instructions: "Fix it.", mayMergeAlone: "no" }));
+  await expect(loadJob(file)).rejects.toThrow('"mayMergeAlone"');
 });
 
 test("the command line explains a setup problem and exits with 2", async () => {

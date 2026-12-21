@@ -19,6 +19,8 @@ export type Job = {
   title: string;
   /** The full task text for the fixer. */
   instructions: string;
+  /** False if a person must merge it, whatever the checks say. Absent in a job written by hand. */
+  mayMergeAlone?: boolean;
 };
 
 export type Outcome = "merged" | "parked";
@@ -48,9 +50,9 @@ export function assertJobId(id: string): void {
   }
 }
 
-export function initialState(job: Job): JobState {
+export function initialState({ id, title, instructions, mayMergeAlone }: Job): JobState {
   return {
-    job: { id: job.id, title: job.title, instructions: job.instructions },
+    job: { id, title, instructions, ...(mayMergeAlone === undefined ? {} : { mayMergeAlone }) },
     attempt: 1,
     worktreePath: "",
     resetTo: "",

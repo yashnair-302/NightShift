@@ -4,11 +4,12 @@ import type { JobState, StepName } from "./job.ts";
 import type { Step } from "./steps.ts";
 
 export interface StepLogEntry {
+  /** The debt scout runs before there are jobs, so it uses `scout` as its job id and step. */
   jobId: string;
-  step: StepName;
+  step: StepName | "scout";
   attempt: number;
-  /** `tirion` and `changed` report a fixer run; `paused` and `resumed` surround a wait. */
-  event: "started" | "finished" | "failed" | "tirion" | "changed" | "paused" | "resumed";
+  /** `tirion` and `changed` report a fixer run, `agent` an agent's answer; `paused` and `resumed` surround a wait. */
+  event: "started" | "finished" | "failed" | "tirion" | "changed" | "agent" | "paused" | "resumed";
   detail?: string;
   data?: Record<string, unknown>;
 }

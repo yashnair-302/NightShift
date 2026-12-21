@@ -49,6 +49,13 @@ describe("a job", () => {
     expect(log.at(-1)).toMatchObject({ jobId: "job-1", attempt: 1, detail: "merged" });
   });
 
+  test("keeps the mark that a person must merge it", async () => {
+    const { options } = await setUp();
+    const marked = { ...job, mayMergeAlone: false };
+    expect(await runJob(marked, options)).toMatchObject({ state: { job: marked } });
+    expect((await options.checkpoints.load(job.id))!.job).toEqual(marked);
+  });
+
   test("retries once from main, with the reason, when tests reject the first fix", async () => {
     const { calls, fixes, options } = await setUp({ tests: { run: verdicts(rejected("2 tests failed")) } });
 

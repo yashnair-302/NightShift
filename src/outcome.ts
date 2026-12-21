@@ -65,6 +65,9 @@ const CONFIGURATION_TROUBLE = [
 
 const matches = (patterns: readonly RegExp[], text: string): boolean => patterns.some((pattern) => pattern.test(text));
 
+export const isSetupTrouble = (text: string): boolean => matches(SETUP_TROUBLE, text.trim());
+export const isServiceTrouble = (text: string): boolean => matches(SERVICE_TROUBLE, text);
+
 export function lastLines(text: string): string {
   const lines = stripVTControlCharacters(text).trim().split(/\r?\n/);
   return lines.slice(-TAIL_LINES).join("\n").slice(-TAIL_CHARACTERS);
@@ -172,10 +175,10 @@ export function classify(run: TirionRun, report: TirionReport, now: Date): Outco
   if (run.exitCode === 143) {
     return { kind: "bad", reason: "Tirion reached its time limit" };
   }
-  if (matches(SETUP_TROUBLE, errorText.trim())) {
+  if (isSetupTrouble(errorText)) {
     return { kind: "setup", reason };
   }
-  if (matches(SERVICE_TROUBLE, errorText)) {
+  if (isServiceTrouble(errorText)) {
     return { kind: "temporary", reason };
   }
   return { kind: isConfigurationTrouble(report, errorText) ? "setup" : "bad", reason };

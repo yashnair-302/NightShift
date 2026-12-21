@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { writeFileAtomic } from "./atomic-file.ts";
+import { resumeTime, sleepUntil, systemClock, type Clock } from "./clock.ts";
 import { classify, lastLines, parseReport, type Outcome, type TirionReport, type TirionRun } from "./outcome.ts";
 import { unlessMissing } from "./paths.ts";
 import type { Fixer, FixRequest, FixResult } from "./ports.ts";
@@ -11,13 +11,6 @@ import { SetupError } from "./setup-error.ts";
 import type { StepLog, StepLogEntry } from "./step-log.ts";
 import type { RunTirion } from "./tirion.ts";
 import type { JobWorktree, JobWorktrees } from "./worktrees.ts";
-
-const LONGEST_SLEEP_MS = 60_000;
-
-export interface Clock {
-  now(): Date;
-  sleep(ms: number): Promise<void>;
-}
 
 export interface FixerOptions {
   worktrees: JobWorktrees;
@@ -31,8 +24,6 @@ export interface FixerOptions {
 
 /** What is going on for a job right now. No file means nothing is. */
 type Activity = { kind: "running"; runId: string } | { kind: "paused"; until: string; reason: string };
-
-const systemClock: Clock = { now: () => new Date(), sleep: (ms) => delay(ms) };
 
 function taskText({ job, feedback }: FixRequest): string {
   return [
@@ -83,10 +74,7 @@ export function createFixer(options: FixerOptions): Fixer {
     } else if (activity?.kind === "paused") {
       const { until, reason } = activity;
       await report(request, { event: "paused", detail: reason, data: { until } });
-      for (let left = Infinity; left > 0; ) {
-        left = Date.parse(until) - clock.now().getTime();
-        await clock.sleep(Math.max(0, Math.min(left, LONGEST_SLEEP_MS)));
-      }
+      await sleepUntil(new Date(until), clock);
       await report(request, { event: "resumed" });
     }
   };
@@ -109,7 +97,7 @@ export function createFixer(options: FixerOptions): Fixer {
   };
 
   const pause = async (jobId: string, { reason, resumeAt }: Extract<Outcome, { kind: "temporary" }>) => {
-    const until = resumeAt ?? new Date(clock.now().getTime() + waitSeconds * 1_000);
+    const until = resumeTime(resumeAt, waitSeconds, clock);
     await remember(jobId, { kind: "paused", until: until.toISOString(), reason });
   };
 
