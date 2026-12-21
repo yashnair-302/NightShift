@@ -1,11 +1,12 @@
 import { describe, expect, test } from "vitest";
 import { runJob, startCrew } from "../src/crew.ts";
-import type { FixRequest, Ports, Verdict } from "../src/ports.ts";
+import type { FixRequest, FixResult, Ports, Verdict } from "../src/ports.ts";
+import { SetupError } from "../src/setup-error.ts";
 import { createStubPorts } from "../src/stub-ports.ts";
 import { crewOptions, readStepLog, temporaryDirectory } from "./helpers.ts";
 import { recordingPorts } from "./recording-ports.ts";
 
-const job = { id: "job-1", title: "Fix one thing" };
+const job = { id: "job-1", title: "Fix one thing", instructions: "Fix it." };
 const ALL_CALLS = ["claim", "worktree", "fix", "tests", "skeptic", "push", "babysit", "merge"];
 
 /** Answers with each verdict in turn, then passes. */
@@ -82,6 +83,18 @@ describe("a job", () => {
     expect(details).toEqual(["rejected: a test failed", "rejected: adds NOSONAR", "parked"]);
   });
 
+  test("is parked, without running tests, when both fixes are rejected", async () => {
+    const reject = async (): Promise<FixResult> => ({ status: "rejected", reason: "no files were changed" });
+    const { root, calls, fixes, options } = await setUp({ fixer: { fix: reject } });
+
+    expect(await runJob(job, options)).toMatchObject({ state: { outcome: "parked", attempt: 2 } });
+    expect(calls).toEqual(["claim", "worktree", "fix", "fix"]);
+    expect(fixes[1]).toMatchObject({ attempt: 2, resetTo: "stub-base", feedback: "no files were changed" });
+    expect((await readStepLog(root)).flatMap(({ detail }) => detail ?? [])).toEqual([
+      "rejected: no files were changed", "rejected: no files were changed", "parked",
+    ]);
+  });
+
   test("does nothing when it already finished", async () => {
     const { calls, options } = await setUp();
     const first = await runJob(job, options);
@@ -112,9 +125,27 @@ describe("starting the crew", () => {
     broken = false;
     calls.length = 0;
 
-    const results = await startCrew([{ id: "job-0", title: "New" }, job], options);
+    const results = await startCrew([{ ...job, id: "job-0" }, job], options);
     expect(results).toMatchObject([{ state: { job } }, { state: { job: { id: "job-0" } } }]);
     expect(calls).toEqual([...ALL_CALLS.slice(3), ...ALL_CALLS]);
+  });
+
+  test("stops at a setup problem and leaves the job to be resumed", async () => {
+    let ready = false;
+    const fix = async (): Promise<FixResult> => {
+      if (!ready) {
+        throw new SetupError("Tirion is not signed in");
+      }
+      return { status: "committed", commit: "fixed" };
+    };
+    const { calls, options } = await setUp({ fixer: { fix } });
+
+    expect(await startCrew([job, { ...job, id: "job-2" }], options)).toEqual([
+      { finished: false, jobId: "job-1", error: "Tirion is not signed in", stopsCrew: true },
+    ]);
+    expect(calls).toEqual(["claim", "worktree", "fix"]);
+    ready = true;
+    expect(await startCrew([], options)).toMatchObject([{ state: { outcome: "merged", attempt: 1 } }]);
   });
 
   test("runs a job that was saved but had not finished any step", async () => {

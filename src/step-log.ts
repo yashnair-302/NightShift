@@ -7,8 +7,10 @@ export interface StepLogEntry {
   jobId: string;
   step: StepName;
   attempt: number;
-  event: "started" | "finished" | "failed";
+  /** `tirion` and `changed` report a fixer run; `paused` and `resumed` surround a wait. */
+  event: "started" | "finished" | "failed" | "tirion" | "changed" | "paused" | "resumed";
   detail?: string;
+  data?: Record<string, unknown>;
 }
 
 export interface StepLog {
@@ -30,8 +32,8 @@ function detailOf(step: StepName, state: JobState): { detail?: string } {
   if (step === "log" && state.outcome !== null) {
     return { detail: state.outcome };
   }
-  const rejected = (step === "tests" || step === "skeptic" || step === "babysit") && !state.passed;
-  return rejected ? { detail: `rejected: ${state.feedback}` } : {};
+  const isCheck = step === "fix" || step === "tests" || step === "skeptic" || step === "babysit";
+  return isCheck && !state.passed ? { detail: `rejected: ${state.feedback}` } : {};
 }
 
 /** Wraps a step so that its start and its end, or its failure, are logged. */

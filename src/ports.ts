@@ -25,8 +25,11 @@ export interface FixRequest {
   feedback: string | null;
 }
 
+/** A rejected fix uses up the attempt. A problem that should not is waited out, or thrown. */
+export type FixResult = { status: "committed"; commit: string } | { status: "rejected"; reason: string };
+
 export interface Fixer {
-  fix(request: FixRequest): Promise<{ commit: string }>;
+  fix(request: FixRequest): Promise<FixResult>;
 }
 
 export interface Change {

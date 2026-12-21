@@ -36,8 +36,10 @@ export function createSteps(ports: Ports): Record<StepName, Step> {
     },
     fix: async (state) => {
       const { job, attempt, worktreePath, resetTo, feedback } = state;
-      const { commit } = await ports.fixer.fix({ job, attempt, worktreePath, resetTo, feedback });
-      return { ...state, commit };
+      const result = await ports.fixer.fix({ job, attempt, worktreePath, resetTo, feedback });
+      return result.status === "committed"
+        ? { ...withVerdict(state, { passed: true }), commit: result.commit }
+        : withVerdict(state, { passed: false, reason: result.reason });
     },
     tests: async (state) => withVerdict(state, await ports.tests.run(changeOf(state))),
     skeptic: async (state) => withVerdict(state, await ports.skeptic.review(changeOf(state))),

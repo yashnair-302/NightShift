@@ -5,7 +5,7 @@ export function createStubPorts(): Ports {
   return {
     queue: { claim: async () => {} },
     worktrees: { prepare: async (job) => ({ path: `stub-worktrees/${job.id}`, baseCommit: "stub-base" }) },
-    fixer: { fix: async ({ attempt }) => ({ commit: `stub-fix-${attempt}` }) },
+    fixer: { fix: async ({ attempt }) => ({ status: "committed", commit: `stub-fix-${attempt}` }) },
     tests: { run: async () => ({ passed: true }) },
     skeptic: { review: async () => ({ passed: true }) },
     pullRequests: {

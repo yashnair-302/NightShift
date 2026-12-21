@@ -3,6 +3,7 @@ import path from "node:path";
 import type { AgentWorkflowCheckpoint } from "@future-agi/omega-core";
 import { writeFileAtomic } from "./atomic-file.ts";
 import { assertJobId, type Job } from "./job.ts";
+import { unlessMissing } from "./paths.ts";
 
 export interface JobRecord {
   version: 1;
@@ -19,21 +20,6 @@ export interface CheckpointStore {
 
 const FILE_NAME = /^job-(.+)\.json$/;
 
-function isMissing(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "ENOENT";
-}
-
-async function unlessMissing<T>(read: Promise<T>): Promise<T | undefined> {
-  try {
-    return await read;
-  } catch (error) {
-    if (isMissing(error)) {
-      return undefined;
-    }
-    throw error;
-  }
-}
-
 function parseRecord(text: string, file: string, jobId: string): JobRecord {
   let record: Partial<JobRecord> | null;
   try {
@@ -41,7 +27,8 @@ function parseRecord(text: string, file: string, jobId: string): JobRecord {
   } catch (cause) {
     throw new Error(`Checkpoint file ${file} is not valid JSON.`, { cause });
   }
-  if (record?.version !== 1 || record.job?.id !== jobId || record.checkpoint === undefined) {
+  if (record?.version !== 1 || record.job?.id !== jobId || record.checkpoint === undefined
+    || typeof record.job.instructions !== "string") {
     throw new Error(`Checkpoint file ${file} is not a version 1 record of job ${jobId}.`);
   }
   return record as JobRecord;

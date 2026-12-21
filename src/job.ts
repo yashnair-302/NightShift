@@ -17,6 +17,8 @@ export type StepName =
 export type Job = {
   id: string;
   title: string;
+  /** The full task text for the fixer. */
+  instructions: string;
 };
 
 export type Outcome = "merged" | "parked";
@@ -31,9 +33,9 @@ export type JobState = {
   /** The commit the latest fix produced. */
   commit: string;
   prNumber: number | null;
-  /** Whether the latest check (tests, skeptic or PR checks) passed. */
+  /** Whether the latest fix or check (tests, skeptic or PR checks) passed. */
   passed: boolean;
-  /** Why the latest check rejected the change. */
+  /** Why the latest fix or check was rejected. */
   feedback: string | null;
   canRetry: boolean;
   outcome: Outcome | null;
@@ -48,7 +50,7 @@ export function assertJobId(id: string): void {
 
 export function initialState(job: Job): JobState {
   return {
-    job: { id: job.id, title: job.title },
+    job: { id: job.id, title: job.title, instructions: job.instructions },
     attempt: 1,
     worktreePath: "",
     resetTo: "",

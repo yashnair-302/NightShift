@@ -19,14 +19,14 @@ const fixer: Fixer = {
       record("hanging");
       await new Promise((resolve) => setTimeout(resolve, 600_000));
     }
-    return { commit: `fix-${attempt}` };
+    return { status: "committed", commit: `fix-${attempt}` };
   },
 };
 const tests: TestRunner = {
   run: async () => (testResult === "fail" ? { passed: false, reason: "a test failed" } : { passed: true }),
 };
 
-const results = await startCrew([{ id: "crash-job", title: "Survive a crash" }], {
+const results = await startCrew([{ id: "crash-job", title: "Survive a crash", instructions: "Fix it." }], {
   ports: recordingPorts(record, { fixer, tests }),
   checkpoints: createFileCheckpointStore(path.join(root, "state")),
   log: createFileStepLog(path.join(root, "runs")),

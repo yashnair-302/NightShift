@@ -2,35 +2,74 @@
 
 An overnight maintenance crew for one repository. It will fix technical debt, update packages and look after its own pull requests.
 
-**Status:** the job workflow and crash recovery work. Every outside action (git, Tirion, tests, review, GitHub) is still a stub.
+**Status:** the job workflow, crash recovery, git worktrees and the Tirion fixer work. Tests, review and GitHub are still stubs that always say yes, so a job that ends as `merged` has only a local commit on its branch. Nothing is pushed.
 
 ## Use
 
-Needs Node 22.18 or later.
+Needs Node 22.18 or later, git, and Tirion signed in to a Claude plan.
 
 ```
 npm ci --ignore-scripts
 npm run build
 npm test
 npm run coverage
-node dist/main.js my-job "What the job does"
+node dist/main.js settings.json job.json
 ```
 
-Running `node dist/main.js` without a job only resumes unfinished ones.
+Without a job file, it only resumes unfinished jobs. The exit code is 0 when every job finished, 1 when one did not, and 2 when something needs you, such as a wrong setting or a missing sign-in.
+
+Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
+
+| Setting | Meaning |
+|---|---|
+| `targetRepo` | Full path of the repo to work on |
+| `worktreesFolder` | Full path of a folder for the job worktrees, outside the target repo |
+| `baseBranch` | Local branch that each job starts from. It is not fetched first |
+| `tirionExecutable` | Full path of Tirion |
+| `model`, `effort` | What Tirion runs on |
+| `timeLimitSeconds` | Longest time for one Tirion run |
+| `waitSeconds` | Wait after a temporary problem that names no reset time |
+
+A job file holds an `id` (lowercase letters, digits and dashes), a `title` for the commit, and `instructions`, the full task text for Tirion:
+
+```json
+{ "id": "my-job", "title": "Fix one thing", "instructions": "What to fix, and where" }
+```
 
 ## How a job runs
 
 ```
 claim -> worktree -> fix -> tests -> skeptic -> push -> babysit -> merge -> log
-                      ^       |         |                 |
-                      |       +---------+--- rejected ----+
-                      |                     |
-                      +---- once ------- retry ---- then ---> park -> log
+                     ^ |       |         |                 |
+                     | +-------+---------+--- rejected ----+
+                     |                      |
+                     +----- once ------- retry ---- then ---> park -> log
 ```
 
 - Each job is one Omega workflow. Its checkpoint is saved in `state/` after every step.
 - After a crash, only the step that was running runs again, so every step must be safe to repeat.
 - Each step adds timestamped JSON lines to `runs/steps.jsonl`, with the job id, step and attempt.
+
+## How a fix is made
+
+Each job has one worktree, `<worktreesFolder>/<job id>`, and one branch, `nightshift/<job id>`. NightShift records which worktrees it made and refuses to touch any other folder or branch. Git hooks are off for every git command.
+
+Tirion always runs on its built-in Claude plan provider: NightShift sets `TIRION_BUILD_PROVIDER_PROFILE=claude_code` for it. Tirion only edits files. NightShift then checks the change and makes the commit itself. It never commits a change to `.github/`, a SonarQube settings file, a `sonar.*` or quality gate setting, a symbolic link or a nested repo.
+
+| What happened | What NightShift does |
+|---|---|
+| Allowed changes | Commits them and goes on |
+| No changes, a forbidden change, a timeout, or exit code 1 for any other reason | Uses up the attempt and gives Tirion the reason in the next one |
+| Exit code 75, a usage limit, or a busy service | Logs a pause, waits until the reset time or for `waitSeconds`, then repeats the same attempt |
+| Tirion missing, not signed in or wrongly configured, exit code 2 or 3 | Stops the crew with a message; the job resumes at the next start |
+
+`runs/steps.jsonl` also gets each run's exit code, tokens, time, last lines of stderr and changed files. The usage limit wording comes from Tirion's documentation, not from a real case; correct it in `findUsageLimit` in `src/outcome.ts` if a logged message differs.
+
+Every Tirion run has a unique id in its command line, saved in `state/` before it starts. After a crash, NightShift ends the process that carries that id, and the processes below it, before it resets the worktree. If it cannot check, it leaves the worktree alone and the job stays unfinished.
+
+## Tests
+
+The tests use a fake Tirion and temporary git repos, and never call an AI model. On Windows, some tests list processes and create a folder junction, so they fail in a sandbox that blocks either.
 
 ## Built with
 

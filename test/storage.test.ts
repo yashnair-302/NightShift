@@ -9,7 +9,7 @@ import { createSteps } from "../src/steps.ts";
 import { createStubPorts } from "../src/stub-ports.ts";
 import { readLines, temporaryDirectory } from "./helpers.ts";
 
-const job = { id: "job-1", title: "Fix one thing" };
+const job = { id: "job-1", title: "Fix one thing", instructions: "Fix it." };
 const fileError = (code: string) => Object.assign(new Error(code), { code });
 
 test("an atomic write replaces the file and leaves no temporary file", async () => {
@@ -57,6 +57,7 @@ test("the store is empty before the first save", async () => {
 test.each([
   ["broken JSON", "{", "not valid JSON"],
   ["null", "null", "not a version 1 record"],
+  ["a job without instructions", '{"version":1,"job":{"id":"job-1"},"checkpoint":null}', "not a version 1 record"],
   ["another job", '{"version":1,"job":{"id":"other"},"checkpoint":null}', "not a version 1 record"],
 ])("the store refuses a file with %s", async (_name, contents, message) => {
   const directory = await temporaryDirectory();

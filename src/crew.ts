@@ -1,6 +1,7 @@
 import type { CheckpointStore, JobRecord } from "./checkpoint-store.ts";
 import type { Job, JobState, StepName } from "./job.ts";
 import type { Ports } from "./ports.ts";
+import { SetupError } from "./setup-error.ts";
 import { withStepLog, type StepLog } from "./step-log.ts";
 import { createSteps, type Step } from "./steps.ts";
 import { finalStateOf, runWorkflow } from "./workflow.ts";
@@ -14,12 +15,27 @@ export interface CrewOptions {
 /** An unfinished job keeps its checkpoint and continues at the next start. */
 export type JobResult =
   | { finished: true; state: JobState }
-  | { finished: false; jobId: string; error: string };
+  /** `stopsCrew` marks a setup problem that every other job would hit too. */
+  | { finished: false; jobId: string; error: string; stopsCrew: boolean };
 
-function loggedSteps({ ports, log }: CrewOptions): Record<StepName, Step> {
+/** Omega reports a failed step only as text, so a setup problem is passed to `onSetupError` on the way. */
+function noticeSetupError(step: Step, onSetupError: (error: SetupError) => void): Step {
+  return async (state) => {
+    try {
+      return await step(state);
+    } catch (error) {
+      if (error instanceof SetupError) {
+        onSetupError(error);
+      }
+      throw error;
+    }
+  };
+}
+
+function loggedSteps({ ports, log }: CrewOptions, onSetupError: (error: SetupError) => void): Record<StepName, Step> {
   const steps = Object.entries(createSteps(ports)) as [StepName, Step][];
   return Object.fromEntries(
-    steps.map(([name, step]) => [name, withStepLog(log, name, step)]),
+    steps.map(([name, step]) => [name, withStepLog(log, name, noticeSetupError(step, onSetupError))]),
   ) as Record<StepName, Step>;
 }
 
@@ -27,16 +43,26 @@ async function continueJob(record: JobRecord, options: CrewOptions): Promise<Job
   const { job } = record;
   let { checkpoint } = record;
   let error: string | undefined;
+  let setupError: string | undefined;
   if (finalStateOf(checkpoint) === undefined) {
-    error = await runWorkflow(job, checkpoint, loggedSteps(options), async (latest) => {
+    const steps = loggedSteps(options, ({ message }) => {
+      setupError = message;
+    });
+    error = await runWorkflow(job, checkpoint, steps, async (latest) => {
       await options.checkpoints.save({ version: 1, job, checkpoint: latest });
       checkpoint = latest;
     });
   }
   const state = finalStateOf(checkpoint);
-  return state === undefined
-    ? { finished: false, jobId: job.id, error: error ?? "The job stopped before its last step." }
-    : { finished: true, state };
+  if (state !== undefined) {
+    return { finished: true, state };
+  }
+  return {
+    finished: false,
+    jobId: job.id,
+    error: setupError ?? error ?? "The job stopped before its last step.",
+    stopsCrew: setupError !== undefined,
+  };
 }
 
 /** Starts a job, continues it from its checkpoint, or returns its result if it already finished. */
@@ -50,17 +76,22 @@ export async function runJob(job: Job, options: CrewOptions): Promise<JobResult>
   return continueJob(record, options);
 }
 
-/** Continues unfinished jobs first, then runs the new ones, one at a time. */
+/** Continues unfinished jobs first, then runs the new ones, one at a time. A setup problem ends the run. */
 export async function startCrew(jobs: readonly Job[], options: CrewOptions): Promise<JobResult[]> {
   const saved = await options.checkpoints.list();
   const unfinished = saved.filter((record) => finalStateOf(record.checkpoint) === undefined);
   const resumedIds = new Set(unfinished.map((record) => record.job.id));
+  const runs = [
+    ...unfinished.map((record) => () => continueJob(record, options)),
+    ...jobs.filter(({ id }) => !resumedIds.has(id)).map((job) => () => runJob(job, options)),
+  ];
   const results: JobResult[] = [];
-  for (const record of unfinished) {
-    results.push(await continueJob(record, options));
-  }
-  for (const job of jobs.filter(({ id }) => !resumedIds.has(id))) {
-    results.push(await runJob(job, options));
+  for (const run of runs) {
+    const result = await run();
+    results.push(result);
+    if (!result.finished && result.stopsCrew) {
+      break;
+    }
   }
   return results;
 }
