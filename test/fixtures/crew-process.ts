@@ -1,14 +1,15 @@
 /*
  * Runs one job in its own process, for the crash test:
- *   node crew-process.ts <root> <fix attempt to hang in, "brief", or 0> <pass|fail tests>
+ *   node crew-process.ts <root> <fix attempt to hang in, "brief", "review", "push", or 0> <pass|fail tests>
  */
 import { appendFileSync } from "node:fs";
 import path from "node:path";
 import { createFileCheckpointStore } from "../../src/checkpoint-store.ts";
 import { startCrew } from "../../src/crew.ts";
-import type { Babysitter, Fixer, TestRunner } from "../../src/ports.ts";
+import type { Babysitter, Fixer, PullRequests, Skeptic, TestRunner } from "../../src/ports.ts";
 import { createFileStepLog } from "../../src/step-log.ts";
 import { recordingPorts } from "../recording-ports.ts";
+import { allStubPorts } from "../stub-ports.ts";
 
 const [root = "", hangIn, testResult] = process.argv.slice(2);
 const record = (line: string): void => appendFileSync(path.join(root, "calls.txt"), `${line}\n`);
@@ -36,9 +37,23 @@ const babysitter: Babysitter = {
     return { cause: "a cause", advice: "some advice", needsPerson: false };
   },
 };
+const skeptic: Skeptic = {
+  async review({ commit }, attempt) {
+    await hangAt("review");
+    return { passed: true, review: { attempt, commit, verdict: "approve", reason: "Nothing is wrong.", advice: "", facts: [] } };
+  },
+};
+const stubs = allStubPorts().pullRequests;
+const pullRequests: PullRequests = {
+  ...stubs,
+  async publish(...args) {
+    await hangAt("push");
+    return stubs.publish(...args);
+  },
+};
 
 const results = await startCrew([{ id: "crash-job", title: "Survive a crash", instructions: "Fix it." }], {
-  ports: recordingPorts(record, { fixer, tests, babysitter }),
+  ports: recordingPorts(record, { fixer, tests, babysitter, skeptic, pullRequests }),
   checkpoints: createFileCheckpointStore(path.join(root, "state")),
   log: createFileStepLog(path.join(root, "runs")),
 });

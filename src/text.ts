@@ -16,6 +16,11 @@ export function plainLine(text: string, longest = 300): string {
   return showHidden(shorten(text, longest));
 }
 
+/** Puts an agent's words on one line. */
+export function oneLine(text: string, longest: number): string {
+  return plainLine(text.split(/\s/).filter((word) => word !== "").join(" "), longest);
+}
+
 /** A Markdown code block that its contents cannot close, because its marks are longer than any inside. */
 export function codeBlock(text: string): string {
   const longest = Math.max(2, ...(text.match(/`+/g) ?? []).map((marks) => marks.length));

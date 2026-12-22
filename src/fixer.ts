@@ -47,7 +47,7 @@ function taskText({ job, feedback, brief }: FixRequest): string {
     "Rules:",
     "- Only edit files in this folder. Do not install packages, do not run tests and do not commit; that is done for you.",
     "- Do not change anything in .github, any SonarQube settings or any quality gate setting.",
-    "- Fix the problem itself. Do not hide it with NOSONAR or by disabling or deleting tests.",
+    "- Fix the problem itself. Do not hide it with NOSONAR or a similar comment, or by disabling, deleting or weakening tests.",
     ...(feedback === null
       ? []
       : ["", "Your last attempt was rejected for the reason below. Avoid it this time.", feedback]),

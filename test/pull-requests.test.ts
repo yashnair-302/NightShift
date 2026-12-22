@@ -42,12 +42,14 @@ interface Plan {
   issues?: unknown[];
   /** What the babysitter's Claude Code answers. */
   answers?: FakeAnswer[];
+  /** What the Skeptic's Claude Code answers; it approves by default. */
+  reviews?: FakeAnswer[];
 }
 
-async function setUp({ runs = [GOOD], settings: changes = {}, autoMergeNow, github, docker, gate = "OK", issues, answers }: Plan = {}) {
+async function setUp({ runs = [GOOD], settings: changes = {}, autoMergeNow, github, docker, gate = "OK", issues, answers, reviews }: Plan = {}) {
   const target = await createTarget();
   const { folder: planFolder, recorded } = await planRuns(target.root, runs);
-  const services = await writeFakes(target.root, target.origin, github, docker, answers);
+  const services = await writeFakes(target.root, target.origin, github, docker, answers, reviews);
   const settings = { ...settingsFor(target), ...changes };
   const settingsFile = path.join(target.root, "settings.json");
   await writeFile(settingsFile, JSON.stringify({ ...settings, autoMerge: autoMergeNow ?? settings.autoMerge }));
@@ -83,6 +85,7 @@ async function setUp({ runs = [GOOD], settings: changes = {}, autoMergeNow, gith
     ...target, services, recorded, clock, run, finish, ghCalls, writes, branches,
     dockerCalls: () => callsIn<RecordedDocker>("docker.jsonl"),
     briefs: () => callsIn<RecordedAnswer>(path.join("claude", "runs.jsonl")),
+    questions: () => callsIn<RecordedAnswer>(path.join("claude", "skeptic.jsonl")),
     pulls: async () => (await readGitHub(services)).pulls,
   };
 }
@@ -118,7 +121,7 @@ test("a small fix that passes everything is merged, and the next job starts from
   expect((await ghCalls()).every(({ args }) => args.join(" ").includes("owner/target"))).toBe(true);
   for (const part of [
     "File: a.txt", "Rule: typescript:S1", "- line 1: Ask @someone", "a.txt\n  line 1, now line 1\n  - original\n  + fixed",
-    "Small: within", "Tests in the container: passed", "SonarQube quality gate: passed", "not built yet", `Merged as ${merged}`,
+    "Small: within", "Tests in the container: passed", "SonarQube quality gate: passed", "- Skeptic (an AI model): approved", `Merged as ${merged}`,
   ]) {
     expect(state.summary).toContain(part);
   }
@@ -250,6 +253,66 @@ test("a failed gate gives a second try", async () => {
   expect(await finish()).toMatchObject({ outcome: "parked", attempt: 2, checks: { gate: "failed" }, summary: expect.stringContaining("quality gate: failed") });
   expect(await recorded()).toHaveLength(2);
 }, LIMIT);
+
+describe("the Skeptic", () => {
+  const AGAIN: FakeRun = { write: { "a.txt": "fixed better\n" } };
+  const says = (fields: object): FakeAnswer => ({ result: JSON.stringify(fields) });
+  const REJECT = says({ verdict: "reject", reason: "a.txt hides the cause", change: "Remove the cause in a.txt" });
+
+  test.each<[string, FakeAnswer[], string]>([
+    ["it asks for a person", [says({ verdict: "person", reason: "a.txt may break callers" })], "asks a person to look: a.txt may break callers"],
+    ["extra fields try to allow the merge", [says({ verdict: "person", reason: "Look", approved: true, mayMergeAlone: true, autoMerge: true })], "asks a person to look: Look"],
+    ["two answers are unusable", [{ result: "I approve!" }, says({ verdict: "APPROVE", reason: "Fine" })], "invalid answer 2 times"],
+    ["Claude Code crashes", [{ exitCode: 1, stderr: "strange\n" }], "nobody has reviewed this change"],
+  ])("keeps the work but nothing merges, even with autoMerge, when %s", async (_name, reviews, reason) => {
+    const { finish, pulls, questions, origin, base, recorded } = await setUp({ settings: { autoMerge: true }, reviews });
+    const state = await finish();
+    expect(state).toMatchObject({ outcome: "parked", attempt: 1, prNumber: 1, mergeCommit: null, parkReason: expect.stringContaining(reason) });
+    expect((await pulls())[0]).toMatchObject({ state: "open", body: expect.stringContaining("- Skeptic (an AI model): asks a person to look: ") });
+    expect(await questions()).toHaveLength(reviews.length);
+    expect(await recorded()).toHaveLength(1);
+    expect(gitIn(origin, "rev-parse", "master")).toBe(base);
+  }, LIMIT);
+
+  test("sends its reason to the second try, which passes, and both reviews are shown", async () => {
+    const { finish, recorded, questions, briefs, pulls } = await setUp({ runs: [GOOD, AGAIN], reviews: [REJECT] });
+    expect(await finish()).toMatchObject({ outcome: "merged", attempt: 2, reviews: [{ attempt: 1, verdict: "reject" }, { attempt: 2, verdict: "approve" }] });
+    const task = (await recorded())[1]!.stdin;
+    expect(task).toContain("a.txt hides the cause");
+    expect(task).toContain("Remove the cause in a.txt");
+    const [first, second] = await questions();
+    expect(first!.args).toContain("claude-sonnet-5-5");
+    expect(JSON.parse(first!.stdin)).not.toHaveProperty("firstFailure");
+    expect(JSON.parse(second!.stdin)).toMatchObject({
+      diff: expect.stringContaining("-original\n+fixed better"), firstFailure: expect.stringContaining("a.txt hides the cause"),
+    });
+    expect(await briefs()).toEqual([]);
+    expect((await pulls())[0]!.body).toContain("Skeptic (an AI model) on try 1: rejected: a.txt hides the cause");
+  }, LIMIT);
+
+  test("parks the job after a second rejection, without a pull request", async () => {
+    const { finish, pulls } = await setUp({ runs: [GOOD, AGAIN], reviews: [REJECT, REJECT] });
+    expect(await finish()).toMatchObject({ outcome: "parked", attempt: 2, prNumber: null, parkReason: expect.stringContaining("a.txt hides the cause") });
+    expect(await pulls()).toEqual([]);
+  }, LIMIT);
+
+  test("is never asked about a change that a rule in code refuses, and the tests do not run", async () => {
+    const hiding: FakeRun = { write: { "a.txt": "fixed // NOSONAR\n" } };
+    const { finish, questions, recorded, dockerCalls } = await setUp({ runs: [hiding, hiding] });
+    expect(await finish()).toMatchObject({ outcome: "parked", attempt: 2, parkReason: expect.stringContaining('a.txt adds "NOSONAR"') });
+    expect((await recorded())[1]!.stdin).toContain('a.txt adds "NOSONAR"');
+    expect(await questions()).toEqual([]);
+    expect((await dockerCalls()).filter(({ args }) => args.includes("check-a"))).toEqual([]);
+  }, LIMIT);
+
+  test("waits out a usage limit without using up an attempt", async () => {
+    const limit = { exitCode: 1, isError: true, result: "Claude usage limit reached. Resets in 2h 5m" };
+    const { finish, clock, questions } = await setUp({ reviews: [limit] });
+    expect(await finish()).toMatchObject({ outcome: "merged", attempt: 1, reviews: [{ verdict: "approve" }] });
+    expect(await questions()).toHaveLength(2);
+    expect(clock.slept.reduce((sum, ms) => sum + ms, 0)).toBe(126 * 60_000);
+  }, LIMIT);
+});
 
 describe("the babysitter", () => {
   const AGAIN: FakeRun = { write: { "a.txt": "fixed better\n" } };

@@ -27,10 +27,10 @@ globalThis.fetch = async (url) => {
 
 const settings = await loadSettings(settingsFile);
 const ports = createPorts({ settings, settingsFile, stateFolder, log, seams: seamsFor(services, planFolder) });
-const { tests, pullRequests, summaries } = allStubPorts();
+const { tests, skeptic, pullRequests, summaries } = allStubPorts();
 const job = { id: "crash-job", title: "Survive a crash", instructions: "Fix it.", mayMergeAlone: true };
 const results = await startCrew([job], {
-  ports: realSteps === "all" ? ports : { ...ports, tests, pullRequests, summaries },
+  ports: realSteps === "all" ? ports : { ...ports, tests, skeptic, pullRequests, summaries },
   checkpoints: createFileCheckpointStore(stateFolder),
   log,
 });

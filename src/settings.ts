@@ -22,6 +22,7 @@ export interface Settings {
   claudeExecutable: string;
   scoutModel: string;
   babysitterModel: string;
+  skepticModel: string;
   /** Who the crew's commits are by. */
   authorName: string;
   authorEmail: string;
@@ -111,6 +112,7 @@ const CHECKS: Record<keyof Settings, Check> = {
   claudeExecutable: absolutePath,
   scoutModel: word,
   babysitterModel: word,
+  skepticModel: word,
   authorName: personName,
   authorEmail: emailAddress,
   gateTimeLimitSeconds: seconds,

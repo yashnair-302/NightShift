@@ -1,11 +1,12 @@
 import type { AskAgent } from "./agent.ts";
+import { diffForAgent } from "./agent-diff.ts";
 import type { ChangeReader } from "./diff.ts";
 import type { Brief } from "./job.ts";
-import type { Babysitter, BriefRequest, Change } from "./ports.ts";
+import type { Babysitter, BriefRequest } from "./ports.ts";
 import type { StepLog } from "./step-log.ts";
-import { plainLine, shorten, withoutCodeBlock } from "./text.ts";
+import { oneLine, shorten } from "./text.ts";
+import { askUntilUsable, fieldsOf } from "./usable-answer.ts";
 
-const ANSWER_TRIES = 2;
 const LONGEST_JOB = 4_000;
 const LONGEST_DIFF = 20_000;
 const LONGEST_REASON = 12_000;
@@ -25,18 +26,13 @@ Say that a person must decide only if no change to the code can solve it, or if 
 Answer with JSON only, without any other text:
 {"cause":"<one or two short sentences>","advice":"<what to change, in a few short sentences>","personMustDecide":true or false}`;
 
-const oneLine = (text: string, longest: number): string =>
-  plainLine(text.split(/\s/).filter((word) => word !== "").join(" "), longest);
-
 /** Reads the agent's answer, or returns what is wrong with it. */
 export function readBrief(answer: string): Brief | string {
-  let value: unknown;
-  try {
-    value = JSON.parse(withoutCodeBlock(answer));
-  } catch {
+  const fields = fieldsOf(answer);
+  if (fields === undefined) {
     return "it was not JSON";
   }
-  const { cause, advice, personMustDecide } = (value ?? {}) as Record<string, unknown>;
+  const { cause, advice, personMustDecide } = fields;
   if (typeof cause !== "string" || cause.trim() === "") {
     return 'it needs a text as "cause"';
   }
@@ -50,41 +46,21 @@ export function readBrief(answer: string): Brief | string {
 }
 
 export interface BabysitterOptions {
-  changes: Pick<ChangeReader, "files" | "patch">;
+  changes: Pick<ChangeReader, "files" | "patch" | "size">;
   ask: AskAgent;
   log: StepLog;
 }
 
 export function createBabysitter({ changes, ask, log }: BabysitterOptions): Babysitter {
-  const diffOf = async ({ baseCommit, commit }: Change): Promise<string> => {
-    let diff = "";
-    for (const { path } of await changes.files(baseCommit, commit)) {
-      if (diff.length > LONGEST_DIFF) {
-        break;
-      }
-      diff += await changes.patch(baseCommit, commit, path);
-    }
-    return shorten(diff, LONGEST_DIFF);
-  };
-
   const askForBrief = async ({ change, reason, attempt }: BriefRequest): Promise<Brief> => {
     const { id, title, instructions } = change.job;
     const logged = { jobId: id, step: "retry", attempt } as const;
     const data = JSON.stringify({
       job: shorten(`${title}\n\n${instructions}`, LONGEST_JOB),
-      diff: await diffOf(change),
+      diff: (await diffForAgent(changes, change.baseCommit, change.commit, LONGEST_DIFF)).text,
       reason: shorten(reason, LONGEST_REASON),
     });
-    let problem = "";
-    for (let answers = 1; answers <= ANSWER_TRIES; answers += 1) {
-      const input = problem === "" ? data : `${data}\n\nYour last answer was refused: ${problem}. Answer with the JSON only.`;
-      const brief = readBrief(await ask(input, logged));
-      if (typeof brief !== "string") {
-        return brief;
-      }
-      problem = brief;
-    }
-    throw new Error(`the agent gave an invalid answer ${ANSWER_TRIES} times: ${problem}`);
+    return askUntilUsable(ask, data, logged, readBrief);
   };
 
   return {

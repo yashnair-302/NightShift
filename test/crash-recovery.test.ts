@@ -13,7 +13,7 @@ const SCRIPT = fileURLToPath(new URL("./fixtures/crew-process.ts", import.meta.u
 
 interface CrewProcess {
   root: string;
-  hangIn: number | "brief";
+  hangIn: number | "brief" | "review" | "push";
   tests: "pass" | "fail";
 }
 
@@ -62,6 +62,18 @@ test("a job killed during the fix step resumes there and does not repeat finishe
   const started = log.filter(({ event }) => event === "started").map(({ step }) => step);
   expect(started).toEqual([
     "claim", "worktree", "fix", "fix", "tests", "skeptic", "push", "babysit", "merge", "log",
+  ]);
+}, 60_000);
+
+test.each([
+  ["during the review asks again", "review", "skeptic", ["skeptic", "push", "babysit", "merge"]],
+  ["right after the review does not ask again", "push", "push", ["push", "babysit", "merge"]],
+] as const)("a restart %s, and the job keeps one review", async (_name, hangIn, next, expected) => {
+  const { after, saved, results } = await crashAndRestart(hangIn, "pass");
+  expect(saved?.checkpoint?.nextNodeIds).toEqual([next]);
+  expect(after).toEqual(expected);
+  expect(results).toMatchObject([
+    { finished: true, state: { outcome: "merged", attempt: 1, reviews: [{ attempt: 1, commit: "fix-1", verdict: "approve" }] } },
   ]);
 }, 60_000);
 

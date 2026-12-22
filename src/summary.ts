@@ -1,7 +1,8 @@
 import { isSmall, type ChangeReader, type ChangeSize, type FileChange, type SizeLimits } from "./diff.ts";
 import { describeIssue } from "./gate.ts";
-import type { CheckResults, FirstFailure, Job, NewIssues } from "./job.ts";
-import type { Summaries } from "./ports.ts";
+import type { FirstFailure, Job, NewIssues } from "./job.ts";
+import type { Change, Summaries } from "./ports.ts";
+import { describeReview, reviewOf } from "./review.ts";
 import { plainLine } from "./text.ts";
 
 const MOST_CHANGED_LINES = 60;
@@ -12,6 +13,7 @@ const MOST_COMPARED_LINES = 20;
 const REASON_START_LINES = 3;
 const REASON_END_LINES = 5;
 const LONGEST_ADVICE = 2_000;
+const LONGEST_REVIEW = 1_000;
 const NONE = "000000";
 /** Every number is limited, so the pattern cannot become slow. */
 const HUNK = /^@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@/;
@@ -19,8 +21,6 @@ const HUNK = /^@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@/;
 export interface SummaryOptions {
   changes: ChangeReader;
   limits: SizeLimits;
-  /** False while the skeptic is a stand-in, so that the summary does not claim a review. */
-  hasRealSkeptic: boolean;
 }
 
 const count = (number: number, word: string): string => `${number} ${word}${number === 1 ? "" : "s"}`;
@@ -107,12 +107,36 @@ function describeSize(size: ChangeSize, limits: SizeLimits): string {
   return `Size: ${count(files, "file")}, ${count(removed, "line")} removed, ${count(added, "line")} added. ${verdict}`;
 }
 
-function describeChecks({ tests, skeptic, gate, others }: CheckResults, hasRealSkeptic: boolean): string[] {
+function describeSkeptic(change: Change): string {
+  const review = reviewOf(change);
+  if (review !== undefined) {
+    return plainLine(describeReview(review), LONGEST_REVIEW);
+  }
+  return change.checks.skeptic === "failed" ? "not asked, because a rule in code rejected the change" : "no review of this commit";
+}
+
+/** What code found about this commit, and what the Skeptic said about an earlier one. */
+function describeReviews(change: Change): string[] {
+  const { commit, reviews = [] } = change;
+  const facts = reviewOf(change)?.facts ?? [];
+  const earlier = reviews.filter((review) => review.commit !== commit);
+  return [
+    ...(facts.length === 0 ? [] : ["", "Facts from code, so a person must merge:", ...facts.map((fact) => `- ${plainLine(fact, 600)}`)]),
+    ...earlier.flatMap((review) => [
+      "",
+      `Skeptic (an AI model) on try ${review.attempt}: ${plainLine(describeReview(review), LONGEST_REVIEW)}`,
+      ...review.facts.map((fact) => `- ${plainLine(fact, 600)}`),
+    ]),
+  ];
+}
+
+function describeChecks(change: Change): string[] {
+  const { tests, gate, others } = change.checks;
   const waiting = "no result yet";
   return [
     "Checks:",
     `- Tests in the container: ${tests ?? waiting}`,
-    `- Skeptic: ${hasRealSkeptic ? skeptic ?? waiting : "not built yet, so nobody reviewed this change"}`,
+    `- Skeptic (an AI model): ${describeSkeptic(change)}`,
     `- SonarQube quality gate: ${gate ?? waiting}`,
     `- Other GitHub checks: ${others ?? waiting}`,
   ];
@@ -147,7 +171,7 @@ function describeFirstFailure({ reason, brief, secondTry }: FirstFailure): strin
   ];
 }
 
-export function createSummaries({ changes, limits, hasRealSkeptic }: SummaryOptions): Summaries {
+export function createSummaries({ changes, limits }: SummaryOptions): Summaries {
   const describeLines = async (from: string, to: string, size: ChangeSize, most: number): Promise<string[]> => {
     const shown: string[] = [];
     let room = most;
@@ -175,7 +199,8 @@ export function createSummaries({ changes, limits, hasRealSkeptic }: SummaryOpti
       const lines = await describeLines(from, to, await changes.size(from, to), MOST_COMPARED_LINES);
       return lines.length === 0 ? "Nothing: it made the same change again." : lines.slice(1).join("\n");
     },
-    async write({ job, baseCommit, commit, checks, newIssues, firstFailure }, note) {
+    async write(change, note) {
+      const { job, baseCommit, commit, newIssues, firstFailure } = change;
       const size = await changes.size(baseCommit, commit);
       return [
         ...describeJob(job),
@@ -183,7 +208,8 @@ export function createSummaries({ changes, limits, hasRealSkeptic }: SummaryOpti
         describeSize(size, limits),
         ...(await describeLines(baseCommit, commit, size, MOST_CHANGED_LINES)),
         "",
-        ...describeChecks(checks, hasRealSkeptic),
+        ...describeChecks(change),
+        ...describeReviews(change),
         ...(newIssues ? describeNewIssues(newIssues) : []),
         ...(firstFailure ? describeFirstFailure(firstFailure) : []),
         ...(note === undefined ? [] : ["", ...note.split("\n").slice(0, MOST_NOTE_LINES).map((line) => plainLine(line, 500))]),

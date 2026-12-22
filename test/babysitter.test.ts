@@ -36,6 +36,7 @@ function setUp(ask: (input: string) => Promise<string>, patch = async () => "p".
         patched.push(path);
         return patch();
       },
+      size: async () => ({ files: 1, added: 1, removed: 1, binaryFiles: [] }),
     },
     ask: (input) => {
       inputs.push(input);
@@ -53,9 +54,12 @@ test("the job, the diff and the reason are each cut", async () => {
   expect(await brief()).toEqual({ cause: "A typo", advice: "Correct it", needsPerson: false });
   const { job, diff, reason } = JSON.parse(inputs[0]!) as Record<string, string>;
   expect(job).toHaveLength(4_000 + " [6005 more characters]".length);
-  expect(diff).toHaveLength(20_000 + " [10000 more characters]".length);
+  // The files share the room equally, so each one is there.
+  expect(diff!.match(/^File [abc]:$/gm)).toHaveLength(3);
+  expect(diff!.match(/p{6600,6700} \[\d{4} more characters\]\n/g)).toHaveLength(3);
+  expect(diff!.length).toBeLessThan(20_100);
   expect(reason).toHaveLength(12_000 + " [38000 more characters]".length);
-  expect(patched).toEqual(["a", "b"]);
+  expect(patched).toEqual(["a", "b", "c"]);
 });
 
 test("an unusable answer is asked for once more, with what was wrong", async () => {

@@ -8,6 +8,15 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileS
 import path from "node:path";
 import { buffer } from "node:stream/consumers";
 
+export interface FakeCommand {
+  exitCode?: number;
+  stdout?: string;
+  stderr?: string;
+  hang?: boolean;
+  /** Does the above only while this file holds this text, and passes otherwise. */
+  onlyIf?: { file: string; holds: string };
+}
+
 export interface FakeDocker {
   running: boolean;
   /** Stops the container as soon as this command runs. */
@@ -16,7 +25,7 @@ export interface FakeDocker {
   restartOn?: string;
   startedAt: string;
   /** What a test command does; by default it passes. `check-a` also fails if a.txt says "broken". */
-  commands: Record<string, { exitCode?: number; stdout?: string; stderr?: string; hang?: boolean }>;
+  commands: Record<string, FakeCommand>;
   /** What npm does. It never reaches a registry. */
   npm?: FakeNpm;
 }
@@ -66,7 +75,10 @@ function unpack(archive: Buffer, target: string): void {
 }
 
 function runCommand(command: string, workdir: string): void {
-  const { exitCode = 0, stdout = "", stderr = "", hang = false } = state.commands[command] ?? {};
+  const planned = state.commands[command] ?? {};
+  const { onlyIf } = planned;
+  const applies = onlyIf === undefined || readFileSync(path.join(onDisk(workdir), onlyIf.file), "utf8").includes(onlyIf.holds);
+  const { exitCode = 0, stdout = "", stderr = "", hang = false } = applies ? planned : {};
   if (hang) {
     setTimeout(() => {}, 600_000);
     return;

@@ -17,13 +17,14 @@ import { createChangeReader, type ChangeReader } from "./diff.ts";
 import { createFixer } from "./fixer.ts";
 import { createGateCheck } from "./gate.ts";
 import { listFiles } from "./git.ts";
-import type { Babysitter, JobQueue, Ports } from "./ports.ts";
+import type { JobQueue, Ports } from "./ports.ts";
 import { describeReport, watchPullRequests, type PullRequestReport } from "./pull-request-watch.ts";
 import { createPullRequests } from "./pull-requests.ts";
 import { scout, SCOUT_INSTRUCTIONS, writeScoutResult, type Base } from "./scout.ts";
 import { checkServices, createServices, type TestSeams } from "./services.ts";
 import { loadJob, loadSettings, readAutoMerge, type Settings } from "./settings.ts";
 import { SetupError } from "./setup-error.ts";
+import { createSkeptic, SKEPTIC_INSTRUCTIONS } from "./skeptic.ts";
 import { createSonarClient, readSonarToken } from "./sonar.ts";
 import { createFileStepLog, type StepLog } from "./step-log.ts";
 import { createStubPorts } from "./stub-ports.ts";
@@ -47,17 +48,21 @@ export interface RealPortOptions {
   queue?: JobQueue;
 }
 
-function createRealBabysitter({ settings, log, seams = {} }: RealPortOptions, changes: ChangeReader): Babysitter {
-  const { claudeExecutable, babysitterModel, timeLimitSeconds, waitSeconds } = settings;
+/** The two agents that look at a change, each with its own model. */
+function createReviewers({ settings, log, seams = {} }: RealPortOptions, changes: ChangeReader): Pick<Ports, "babysitter" | "skeptic"> {
+  const { claudeExecutable, babysitterModel, skepticModel, timeLimitSeconds, waitSeconds } = settings;
   const { claudeArguments: leadingArguments = [], clock = systemClock } = seams;
-  const provider = createClaudeProvider({
-    executable: claudeExecutable, leadingArguments, model: babysitterModel, timeLimitSeconds, now: () => clock.now(),
-  });
-  const agent = { id: "babysitter", name: "Pull request babysitter", instructions: BABYSITTER_INSTRUCTIONS };
-  return createBabysitter({ changes, log, ask: createAgent({ ...agent, provider, log, waitSeconds, clock }) });
+  const agent = (id: string, name: string, instructions: string, model: string) => {
+    const provider = createClaudeProvider({ executable: claudeExecutable, leadingArguments, model, timeLimitSeconds, now: () => clock.now() });
+    return createAgent({ id, name, instructions, provider, log, waitSeconds, clock });
+  };
+  return {
+    babysitter: createBabysitter({ changes, log, ask: agent("babysitter", "Pull request babysitter", BABYSITTER_INSTRUCTIONS, babysitterModel) }),
+    skeptic: createSkeptic({ changes, log, ask: agent("skeptic", "Skeptic", SKEPTIC_INSTRUCTIONS, skepticModel) }),
+  };
 }
 
-/** The real steps. Only the skeptic is still a stub, and the queue too outside a shift. */
+/** The real steps. Only the queue is a stand-in outside a shift. */
 export function createPorts(options: RealPortOptions): Ports {
   const { settings, settingsFile, stateFolder, log, seams = {}, queue } = options;
   const { waitSeconds, targetRepo, gateTimeLimitSeconds, sonarProjectKey, installTimeLimitSeconds } = settings;
@@ -99,9 +104,8 @@ export function createPorts(options: RealPortOptions): Ports {
       waitForGate: createGateCheck({ sonar, timeLimitSeconds: gateTimeLimitSeconds, ...clock }),
       readAutoMerge: () => readAutoMerge(settingsFile),
     }),
-    // Set this to true together with the real skeptic.
-    summaries: createSummaries({ changes, limits: settings, hasRealSkeptic: false }),
-    babysitter: createRealBabysitter(options, changes),
+    summaries: createSummaries({ changes, limits: settings }),
+    ...createReviewers(options, changes),
   };
 }
 

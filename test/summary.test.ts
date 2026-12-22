@@ -3,6 +3,7 @@ import path from "node:path";
 import { expect, test } from "vitest";
 import { createChangeReader } from "../src/diff.ts";
 import { createGit } from "../src/git.ts";
+import type { Review } from "../src/job.ts";
 import { isGitHubAddress } from "../src/remote.ts";
 import { createSummaries } from "../src/summary.ts";
 import { codeBlock, safeTitle } from "../src/text.ts";
@@ -12,7 +13,7 @@ import { createTarget, gitIn } from "./target-repo.ts";
 const job = { id: "job-1", title: "Fix one thing", instructions: "Fix it." };
 
 /** The summary of a commit with these files; null removes one. */
-async function summaryOf(files: Record<string, string | Buffer | null>, extra: { skeptic?: boolean; note?: string } = {}) {
+async function summaryOf(files: Record<string, string | Buffer | null>, extra: { reviews?: Partial<Review>[]; note?: string } = {}) {
   const { repo, base } = await createTarget();
   for (const [name, contents] of Object.entries(files)) {
     const file = path.join(repo, name);
@@ -22,21 +23,38 @@ async function summaryOf(files: Record<string, string | Buffer | null>, extra: {
   gitIn(repo, "commit", "--quiet", "-m", "Change");
   const changes = createChangeReader(createGit(GIT), repo);
   const limits = { maxMergeFiles: 2, maxMergeLines: 60 };
-  const summaries = createSummaries({ changes, limits, hasRealSkeptic: extra.skeptic ?? false });
-  const change = { job, worktreePath: "", baseCommit: base, commit: gitIn(repo, "rev-parse", "HEAD"), checks: { skeptic: "passed" } };
+  const summaries = createSummaries({ changes, limits });
+  const commit = gitIn(repo, "rev-parse", "HEAD");
+  const reviews = (extra.reviews ?? []).map((review): Review => ({
+    attempt: 1, commit, verdict: "approve", reason: "Nothing is wrong.", advice: "", facts: [], ...review,
+  }));
+  const change = { job, worktreePath: "", baseCommit: base, commit, checks: { skeptic: "passed" }, reviews };
   return summaries.write(change, extra.note);
 }
 
 test("changed lines that hold a code block mark, a heading or hidden characters are shown as they are", async () => {
-  const text = await summaryOf({ "a.txt": "````\n@@ -1 +1 @@\n++ x\n\u202eevil\n" }, { skeptic: true, note: "One\nTwo" });
+  const text = await summaryOf({ "a.txt": "````\n@@ -1 +1 @@\n++ x\n\u202eevil\n" }, { reviews: [{}], note: "One\nTwo" });
   expect(text).toContain("a.txt\n  line 1, now lines 1-4\n  - original\n  + ````\n  + @@ -1 +1 @@\n  + ++ x\n  + \\u{202e}evil\n");
   expect(text).toContain("Size: 1 file, 1 line removed, 4 lines added. Small: within the limit of 2 files and 60 changed lines.");
-  expect(text).toContain("- Skeptic: passed");
+  expect(text).toContain("- Skeptic (an AI model): approved\n");
   expect(text).toContain("- Tests in the container: no result yet");
   expect(text.endsWith("\n\nOne\nTwo")).toBe(true);
   const block = codeBlock(text);
   expect(block.startsWith("`````text\n")).toBe(true);
   expect(block.split("\n").filter((line) => line.trim() === "`````")).toHaveLength(1);
+});
+
+test("the summary shows the Skeptic's concern, the facts and the review of the first try", async () => {
+  const text = await summaryOf({ "a.txt": "fixed\n" }, {
+    reviews: [
+      { commit: "f".repeat(40), verdict: "reject", reason: "a.txt hides the cause", facts: ["an old fact"] },
+      { attempt: 2, verdict: "person", reason: "a.txt may break callers", facts: ["a test changed"] },
+    ],
+  });
+  expect(text).toContain("- Skeptic (an AI model): asks a person to look: a.txt may break callers\n");
+  expect(text).toContain("Facts from code, so a person must merge:\n- a test changed\n");
+  expect(text).toContain("Skeptic (an AI model) on try 1: rejected: a.txt hides the cause\n- an old fact");
+  expect(await summaryOf({ "a.txt": "fixed\n" })).toContain("- Skeptic (an AI model): no review of this commit");
 });
 
 test("a large change shows its first lines and says how many are left out", async () => {

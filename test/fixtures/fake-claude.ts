@@ -2,6 +2,7 @@
  * Stands in for Claude Code, so no test calls an AI model:
  *   node fake-claude.ts <plan folder> <Claude Code's own arguments>
  * The n-th run does what the n-th entry of plan.json says. Every run is recorded in runs.jsonl.
+ * The Skeptic has its own skeptic.json and skeptic.jsonl, and approves when its plan has no more entries.
  */
 import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -27,9 +28,13 @@ export interface RecordedAnswer {
 
 const [folder = "", ...args] = process.argv.slice(2);
 const stdin = await text(process.stdin);
-const runs = path.join(folder, "runs.jsonl");
+const isSkeptic = args.at(-1)?.startsWith("You are the Skeptic") ?? false;
+const planFile = path.join(folder, isSkeptic ? "skeptic.json" : "plan.json");
+const usual: FakeAnswer = isSkeptic ? { result: JSON.stringify({ verdict: "approve", reason: "Nothing is wrong." }) } : {};
+const runs = path.join(folder, isSkeptic ? "skeptic.jsonl" : "runs.jsonl");
 const count = existsSync(runs) ? readFileSync(runs, "utf8").trim().split("\n").length : 0;
-const plan = (JSON.parse(readFileSync(path.join(folder, "plan.json"), "utf8")) as FakeAnswer[])[count] ?? {};
+const answers = existsSync(planFile) ? JSON.parse(readFileSync(planFile, "utf8")) as FakeAnswer[] : [];
+const plan = answers[count] ?? usual;
 const entry: RecordedAnswer = { args, env: process.env as Record<string, string>, stdin, filesInFolder: readdirSync(".") };
 appendFileSync(runs, `${JSON.stringify(entry)}\n`);
 

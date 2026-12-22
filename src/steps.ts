@@ -3,8 +3,8 @@ import type { Change, Parked, Ports, Verdict } from "./ports.ts";
 
 export type Step = (state: JobState) => Promise<JobState>;
 
-function changeOf({ job, worktreePath, baseCommit, commit, checks, newIssues = null, firstFailure = null }: JobState): Change {
-  return { job, worktreePath, baseCommit, commit, checks, newIssues, firstFailure };
+function changeOf({ job, worktreePath, baseCommit, commit, checks, newIssues = null, firstFailure = null, reviews = [] }: JobState): Change {
+  return { job, worktreePath, baseCommit, commit, checks, newIssues, firstFailure, reviews };
 }
 
 function withVerdict(state: JobState, verdict: Verdict): JobState {
@@ -106,7 +106,11 @@ export function createSteps(ports: Ports): Record<StepName, Step> {
       return { ...next, firstFailure: { ...firstFailure, secondTry } };
     },
     tests: async (state) => withCheck(state, "tests", await ports.tests.run(changeOf(state))),
-    skeptic: async (state) => withCheck(state, "skeptic", await ports.skeptic.review(changeOf(state))),
+    skeptic: async (state) => {
+      const { review, ...verdict } = await ports.skeptic.review(changeOf(state), state.attempt);
+      const earlier = (state.reviews ?? []).filter(({ attempt }) => attempt !== state.attempt);
+      return { ...withCheck(state, "skeptic", verdict), reviews: review === undefined ? earlier : [...earlier, review] };
+    },
     push: async (state) => {
       const change = changeOf(state);
       const previousCommit = state.prNumber === null ? null : state.resetTo;

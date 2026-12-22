@@ -60,6 +60,7 @@ export function settingsFor(target: { repo: string; worktreesFolder: string }): 
     claudeExecutable: process.execPath,
     scoutModel: "claude-haiku-5-5",
     babysitterModel: "claude-haiku-5-5",
+    skepticModel: "claude-sonnet-5-5",
     ...AUTHOR,
     gateTimeLimitSeconds: 600,
     githubRepo: "owner/target",

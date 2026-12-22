@@ -1,9 +1,6 @@
 import type { Ports } from "./ports.ts";
 
-/** Stand-ins that change nothing and always succeed, until the real steps are built. */
-export function createStubPorts(): Pick<Ports, "queue" | "skeptic"> {
-  return {
-    queue: { claim: async () => {} },
-    skeptic: { review: async () => ({ passed: true }) },
-  };
+/** Stands in for the shift's queue when a single job runs, which has nothing to claim. */
+export function createStubPorts(): Pick<Ports, "queue"> {
+  return { queue: { claim: async () => {} } };
 }

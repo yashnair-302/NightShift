@@ -8,8 +8,8 @@ export interface StepLogEntry {
   jobId: string;
   step: StepName | "scout" | "dependency-scout" | "foreman" | "queue" | "shift";
   attempt: number;
-  /** `tirion` and `changed` report a fixer run, `agent` an agent's answer; `paused` and `resumed` surround a wait. */
-  event: "started" | "finished" | "failed" | "tirion" | "changed" | "npm" | "agent" | "paused" | "resumed" | "waiting" | "changed-order";
+  /** `tirion` and `changed` report a fixer run, `agent` an agent's answer, `reviewed` the Skeptic's verdict; `paused` and `resumed` surround a wait. */
+  event: "started" | "finished" | "failed" | "tirion" | "changed" | "npm" | "agent" | "reviewed" | "paused" | "resumed" | "waiting" | "changed-order";
   detail?: string;
   data?: Record<string, unknown>;
 }

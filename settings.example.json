@@ -12,6 +12,7 @@
   "claudeExecutable": "C:\\path\\to\\claude.exe",
   "scoutModel": "claude-haiku-5-5",
   "babysitterModel": "claude-haiku-5-5",
+  "skepticModel": "claude-sonnet-5-5",
   "authorName": "Your Name",
   "authorEmail": "you@example.com",
   "gateTimeLimitSeconds": 1800,

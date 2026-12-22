@@ -6,6 +6,7 @@ import type { Job } from "./job.ts";
 import { lastLines } from "./outcome.ts";
 import type { Change, ChecksResult, MergeResult, Parked, PublishResult, PullRequests } from "./ports.ts";
 import type { Remote } from "./remote.ts";
+import { whyReviewStops } from "./review.ts";
 import { TemporaryProblem, type Patiently } from "./temporary-problem.ts";
 import { codeBlock, safeTitle } from "./text.ts";
 import { branchOf } from "./worktrees.ts";
@@ -36,7 +37,7 @@ export interface PullRequestOptions {
 
 function textFor(summary: string): string {
   return [
-    "NightShift, an automated maintenance crew, made this pull request. Code wrote the text below, except for the words of the babysitter, an AI model, which are marked as such.",
+    "NightShift, an automated maintenance crew, made this pull request. Code wrote the text below, except for the words of the babysitter and the Skeptic, which are AI models and marked as such.",
     codeBlock(summary),
   ].join("\n\n");
 }
@@ -180,7 +181,8 @@ export function createPullRequests(options: PullRequestOptions): PullRequests {
   };
 
   /** Why the crew may not merge an open pull request, or undefined if it may. The setting is read last. */
-  const whyNot = async ({ job, baseCommit, commit }: Change, pr: PullRequest): Promise<string | undefined> => {
+  const whyNot = async (change: Change, pr: PullRequest): Promise<string | undefined> => {
+    const { job, baseCommit, commit } = change;
     if (pr.headCommit !== commit) {
       return `the pull request now holds commit ${pr.headCommit}, not ${commit}, which was checked`;
     }
@@ -193,6 +195,10 @@ export function createPullRequests(options: PullRequestOptions): PullRequests {
     const forbidden = await changes.forbidden(baseCommit, commit, job);
     if (forbidden !== undefined) {
       return `the change is not allowed: ${forbidden}`;
+    }
+    const stop = whyReviewStops(change);
+    if (stop !== undefined) {
+      return stop;
     }
     const small = isSmall(await changes.size(baseCommit, commit), limits);
     if (!(await readAutoMerge())) {

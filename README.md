@@ -2,7 +2,7 @@
 
 An overnight maintenance crew for one repository. It will fix technical debt, update packages and look after its own pull requests.
 
-**Status:** a shift runs a whole night: two scouts find SonarQube issues and package updates, the foreman orders them, and the jobs run one at a time from a queue on disk, each to a pull request, with tests in a container, the quality gate and an optional merge. The dependency scout, the foreman and the shift have only been tested with stand-ins so far. The skeptic is still a stub that always says yes, so **nobody reviews a change yet. Keep `autoMerge` at `false` until the skeptic is real.** On December 22 a real run opened its first pull request on the fork, with the tests in the container and the SonarQube gate passed. The merge itself has still only been tested with stand-ins.
+**Status:** a shift runs a whole night: two scouts find SonarQube issues and package updates, the foreman orders them, and the jobs run one at a time from a queue on disk, each to a pull request, with tests in a container, the quality gate and an optional merge. The Skeptic, an AI model, reviews each change, but it has only been tested with stand-ins so far, and so has the merge itself. **Keep `autoMerge` at `false` for now.** On December 22 a real shift of 38 minutes ran 17 jobs with the dependency scout, the foreman and the queue: 16 pull requests with passed tests and gate, one update refused by the change policy, nothing merged. This was before the Skeptic existed.
 
 ## Use
 
@@ -39,6 +39,7 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `claudeExecutable` | Full path of Claude Code. On Windows this must be `claude.exe` itself, in `node_modules\@anthropic-ai\claude-code\bin` of an npm install, not `claude.cmd` |
 | `scoutModel` | Model of the debt scout, the dependency scout and the foreman |
 | `babysitterModel` | Model of the pull request babysitter |
+| `skepticModel` | Model of the Skeptic |
 | `authorName`, `authorEmail` | Author of the crew's commits |
 | `gateTimeLimitSeconds` | Longest wait for the quality gate and the other GitHub checks of one commit |
 | `githubRepo` | The fork, as `owner/name` |
@@ -164,7 +165,7 @@ A push or merge that needs a person, and any failure that no code change can fix
 
 Each job has one worktree, `<worktreesFolder>/<job id>`, and one branch, `nightshift/<job id>`. NightShift records which worktrees it made and refuses to touch any other folder or branch. Git hooks are off for every git command.
 
-Tirion always runs on its built-in Claude plan provider: NightShift sets `TIRION_BUILD_PROVIDER_PROFILE=claude_code` for it. Tirion only edits files. NightShift then checks the change and makes the commit itself. It never commits a change to `.github/`, a SonarQube settings file, a `sonar.*` or quality gate setting, a symbolic link or a nested repo.
+Tirion always runs on its built-in Claude plan provider: NightShift sets `TIRION_BUILD_PROVIDER_PROFILE=claude_code` for it. Tirion only edits files. NightShift then checks the change and makes the commit itself. It never commits a change to `.github/`, a SonarQube settings file, a `sonar.*` or quality gate setting, a symbolic link or a nested repo, nor one that hides an issue or weakens the tests (see [The Skeptic](#the-skeptic)).
 
 | What happened | What NightShift does |
 |---|---|
@@ -186,13 +187,38 @@ The target's code never runs on this machine. NightShift sends the files of exac
 - If Docker or the container does not answer, the crew stops and the job resumes at the next start.
 - Before and after each run, NightShift ends the processes that carry this job's marker and removes this job's folder. It never starts or stops a container.
 
+## The Skeptic
+
+Two parts look for a reason to refuse a change: rules in code, which no model can overrule, and a Claude agent without tools.
+
+The rules are part of the change policy, so they hold before the commit, again before the agent is asked, and again before a merge. They count words in each changed file before and after, without a parser, and refuse a change that:
+
+- adds `NOSONAR`, `@ts-ignore`, `@ts-nocheck`, `@ts-expect-error`, `eslint-disable`, `istanbul ignore`, `c8 ignore`, `v8 ignore`, `# noqa` or `# type: ignore`. Moving or removing one is fine;
+- deletes a test file, unless a new test file has the same content;
+- disables tests, for example with `.skip`, `.only`, `xit` or `pytest.mark.skip`;
+- leaves fewer tests in a test file than before.
+
+Code also collects facts. They do not refuse the change, but a person must merge it: a changed test, compiler or lint configuration, fewer assertions, a changed test file that the job is not about, an updated package that is no longer imported anywhere, and a diff that was too long to show in full.
+
+After the tests passed, the agent gets the job, the whole diff since the base commit, the facts, the result of the tests and, on a second try, the first failure. Lockfiles are left out of the diff, with a note of how many lines changed.
+
+| Verdict | What happens |
+|---|---|
+| `approve` | The job goes on |
+| `person` | The job goes on to the pull request, which says why, and never merges by itself |
+| `reject` | Tirion gets the reason and its second try. A second rejection parks the job |
+
+- After two unusable answers, or if Claude Code fails, nobody has reviewed the change, so it counts as `person`. A usage limit or a lost connection is waited out.
+- The verdict, the reason and the facts of both tries are in the job's final state, in the change summary and in `runs/steps.jsonl`.
+- The crew merges only with an approval of exactly the commit in the pull request, and without facts. An approval never overrules the tests, the gate, a rule in code or `mayMergeAlone`.
+
 ## Pull requests and merging
 
 Every `gh` call names the fork, and a pull request is used only if its repos and branches are the expected ones. NightShift pushes one commit to `nightshift/<job id>`, never by force. It parks the job if that branch holds someone else's commit or if a person closed the pull request.
 
 Code, not a model, writes the text of the pull request: the changed lines, the size and the result of each check, in a code block. The job's final state in `state/` holds the same summary, the reason if it was parked, the pull request's address, and the merge commit with how to undo it.
 
-A failed GitHub check rejects the fix. SonarQube's own check is left out, because the gate check decides. The crew merges only if `autoMerge` and `mayMergeAlone` are true, the change is small and allowed, there is no conflict, and the pull request still holds exactly the checked commit. Otherwise it stays open for a person. After a merge, only the job's own branch on GitHub is deleted.
+A failed GitHub check rejects the fix. SonarQube's own check is left out, because the gate check decides. The crew merges only if `autoMerge` and `mayMergeAlone` are true, the Skeptic approved the commit and code found no fact for a person, the change is small and allowed, there is no conflict, and the pull request still holds exactly the checked commit. Otherwise it stays open for a person. After a merge, only the job's own branch on GitHub is deleted.
 
 Network errors and GitHub's rate limit are waited out up to four times without using up an attempt. After that the job stays unfinished and continues at the next start.
 

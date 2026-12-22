@@ -1,4 +1,4 @@
-import type { Brief, CheckResults, FirstFailure, Job, NewIssues } from "./job.ts";
+import type { Brief, CheckResults, FirstFailure, Job, NewIssues, Review } from "./job.ts";
 
 /*
  * Everything the workflow does outside its own process. A step that was running when the process died runs
@@ -44,14 +44,19 @@ export interface Change {
   checks: CheckResults;
   newIssues?: NewIssues | null;
   firstFailure?: FirstFailure | null;
+  /** The Skeptic's reviews of both tries. */
+  reviews?: Review[];
 }
 
 export interface TestRunner {
   run(change: Change): Promise<Verdict>;
 }
 
+/** Without a review, a rule in code rejected the change and the agent was not asked. */
+export type ReviewResult = Verdict & { review?: Review };
+
 export interface Skeptic {
-  review(change: Change): Promise<Verdict>;
+  review(change: Change, attempt: number): Promise<ReviewResult>;
 }
 
 /** Writes what a change does and what checked it. `note` is a last line, such as why a person must decide. */

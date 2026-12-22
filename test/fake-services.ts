@@ -9,13 +9,15 @@ import type { FakeGitHub } from "./fixtures/fake-gh.ts";
 
 const scriptOf = (name: string): string => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
 
-/** Without `answers`, the babysitter's answers are empty and so never usable. */
+/** Without `answers`, the babysitter's answers are empty and so never usable. Without `reviews`, the Skeptic approves. */
 export async function writeFakes(
   root: string, origin: string, github: Partial<FakeGitHub> = {}, docker: Partial<FakeDocker> = {}, answers: FakeAnswer[] = [],
+  reviews: FakeAnswer[] = [],
 ) {
   const folder = path.join(root, "services");
   await mkdir(path.join(folder, "claude"), { recursive: true });
   await writeFile(path.join(folder, "claude", "plan.json"), JSON.stringify(answers));
+  await writeFile(path.join(folder, "claude", "skeptic.json"), JSON.stringify(reviews));
   const state: FakeGitHub = {
     origin,
     login: "owner",

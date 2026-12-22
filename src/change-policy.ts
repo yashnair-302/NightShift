@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Job, PackageUpdate } from "./job.ts";
+import { countDisabledTests, countTests, findNewHiding, isInstalled, isTestFile } from "./test-words.ts";
 
 export interface ChangedFile {
   path: string;
@@ -7,15 +8,21 @@ export interface ChangedFile {
   mode: string;
 }
 
-/** What a check of package files needs to know. Without it, no package file may change. */
+/** Without a job, no package file may change. */
 export interface PolicyContext {
   job?: Job;
-  /** A file before ("old") or after ("new") the change, or undefined if it does not exist there. */
+  /**
+   * A file before ("old") or after ("new") the change, or undefined if it does not exist there. Leave it out only
+   * when there is no change yet, because the rules about the text of a file then check nothing.
+   */
   readFile?: (path: string, side: "old" | "new") => Promise<string | undefined>;
 }
 
 /** Files of npm and other package managers, anywhere in the repo. */
 export const PACKAGE_FILE = /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/i;
+/** Files that a package manager writes, so nobody reads or writes them by hand. */
+export const LOCKFILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/i;
+const DELETED = "000000";
 const MANIFEST = "package.json";
 const LOCKFILE = "package-lock.json";
 const DEPENDENCY_LISTS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
@@ -128,13 +135,62 @@ async function packageProblem(files: readonly ChangedFile[], { job, readFile }: 
       : `this job may only change ${allowed.join(" and ")} in the top folder`;
     return `${outside.path} was changed, but ${rule}`;
   }
-  const deleted = changed.find(({ mode }) => mode === "000000");
+  const deleted = changed.find(({ mode }) => mode === DELETED);
   if (deleted !== undefined) {
     return `${deleted.path} was deleted`;
   }
   return change?.kind === "update" && changed.some(({ path }) => path === MANIFEST)
     ? manifestProblem(change, readFile)
     : undefined;
+}
+
+interface ChangedText {
+  path: string;
+  before: string | undefined;
+  /** Undefined for a deleted file. */
+  after: string | undefined;
+}
+
+function testProblem({ path, before = "", after = "" }: ChangedText): string | undefined {
+  const disabled = [countDisabledTests(before), countDisabledTests(after)] as const;
+  if (disabled[1] > disabled[0]) {
+    return `${path} disables tests with skip, only, todo or similar: ${disabled[0]} before, ${disabled[1]} now`;
+  }
+  const tests = [countTests(before), countTests(after)] as const;
+  return tests[1] < tests[0] ? `${path} has fewer tests than before: ${tests[0]} before, ${tests[1]} now` : undefined;
+}
+
+/** Hidden issues and weaker tests. These rules hold for every job. */
+async function textProblem(files: readonly ChangedFile[], readFile: NonNullable<PolicyContext["readFile"]>): Promise<string | undefined> {
+  const texts: ChangedText[] = [];
+  for (const { path, mode } of files.filter((file) => !LOCKFILES.test(file.path) && !isInstalled(file.path))) {
+    const before = await readFile(path, "old");
+    const after = mode === DELETED ? undefined : await readFile(path, "new");
+    if (mode !== DELETED && after === undefined) {
+      return `${path} cannot be read after the change`;
+    }
+    texts.push({ path, before, after });
+  }
+  const added = texts.filter(({ before }) => before === undefined);
+  const removed = texts.filter(({ after }) => after === undefined);
+  const lost = removed.find(({ path, before }) =>
+    isTestFile(path) && !added.some((file) => isTestFile(file.path) && file.after === before));
+  if (lost !== undefined) {
+    return `the test file ${lost.path} was deleted`;
+  }
+  // A file that only got another name adds nothing.
+  const isRenamed = (file: ChangedText): boolean => added.includes(file) && removed.some(({ before }) => before === file.after);
+  for (const file of texts.filter((one) => one.after !== undefined && !isRenamed(one))) {
+    const hiding = findNewHiding(file.before ?? "", file.after ?? "");
+    if (hiding !== undefined) {
+      return `${file.path} adds "${hiding}", which hides a problem instead of solving it`;
+    }
+    const problem = isTestFile(file.path) ? testProblem(file) : undefined;
+    if (problem !== undefined) {
+      return problem;
+    }
+  }
+  return undefined;
 }
 
 /** Says why a change may never be committed, or returns undefined if it may. */
@@ -156,5 +212,6 @@ export async function findForbiddenChange(
   if (await changesSonarSetting(configFiles, diffOf)) {
     return "a SonarQube or quality gate setting was changed";
   }
-  return packageProblem(files, context);
+  const problem = await packageProblem(files, context);
+  return problem ?? (context.readFile === undefined ? undefined : textProblem(files, context.readFile));
 }

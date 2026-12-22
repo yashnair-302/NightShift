@@ -8,7 +8,7 @@ import type { Job, JobState, PackageUpdate } from "../src/job.ts";
 import type { Settings } from "../src/settings.ts";
 import { fastClock, stubSonar } from "./fake-sonar.ts";
 import { readGitHub, seamsFor, sonarAnswer, writeFakes } from "./fake-services.ts";
-import type { FakeAnswer } from "./fixtures/fake-claude.ts";
+import type { FakeAnswer, RecordedAnswer } from "./fixtures/fake-claude.ts";
 import type { FakeDocker, FakeNpm, RecordedDocker } from "./fixtures/fake-docker.ts";
 import type { FakeRun } from "./fixtures/fake-tirion.ts";
 import { crewOptions, readLines, readStepLog } from "./helpers.ts";
@@ -37,13 +37,18 @@ interface Plan {
   npm?: FakeNpm;
   answers?: FakeAnswer[];
   settings?: Partial<Settings>;
+  /** More files of the base commit, or other contents for the usual ones. */
+  base?: Record<string, string>;
 }
 
-async function setUp({ runs = [UPDATED], docker = {}, npm = {}, answers = [], settings: changes = {} }: Plan = {}) {
+async function setUp({ runs = [UPDATED], docker = {}, npm = {}, answers = [], settings: changes = {}, base: baseFiles = {} }: Plan = {}) {
   const target = await createTarget();
   await writeFile(path.join(target.repo, "package.json"), manifest({ "left-pad": "^1.2.0" }));
   await writeFile(path.join(target.repo, "package-lock.json"), BASE_LOCKFILE);
   await writeFile(path.join(target.repo, "a.txt"), "original\n");
+  for (const [name, contents] of Object.entries(baseFiles)) {
+    await writeFile(path.join(target.repo, name), contents);
+  }
   gitIn(target.repo, "add", "--all");
   gitIn(target.repo, "commit", "--quiet", "-m", "Packages");
   gitIn(target.repo, "push", "--quiet", "origin", "master");
@@ -75,7 +80,8 @@ async function setUp({ runs = [UPDATED], docker = {}, npm = {}, answers = [], se
       .filter(([name]) => name === "exec").map((args) => args.slice(args.indexOf("test-container") + 1))
     : []);
   const filesOf = (commit: string) => gitIn(target.repo, "diff-tree", "-r", "--name-only", "--no-commit-id", base, commit).split("\n").toSorted();
-  return { ...target, base, recorded, finish, execs, filesOf, pulls: async () => (await readGitHub(services)).pulls };
+  const questions = async () => (await readLines(path.join(services, "claude", "skeptic.jsonl"))).map((line) => JSON.parse(line) as RecordedAnswer);
+  return { ...target, base, recorded, questions, finish, execs, filesOf, pulls: async () => (await readGitHub(services)).pulls };
 }
 
 test("a package job: Tirion changes package.json and code, npm makes the lockfile, and only the lockfile comes back", async () => {
@@ -124,6 +130,38 @@ test("a failing test after an update gets the second try from the babysitter and
   const task = (await recorded())[1]!.stdin;
   expect(task).toContain("a.txt is broken");
   expect(task).toContain("Use the new call");
+}, LIMIT);
+
+test("an ethers update breaks a test with a short fake key; the second try puts in a valid one, and a person must merge", async () => {
+  const SHORT = "0x1234";
+  const walletTest = (key: string) => `import { Wallet } from "ethers";\ntest("a wallet", () => {\n  expect(new Wallet("${key}").address).toBeTruthy();\n});\n`;
+  const packageFile = manifest({ ethers: "^6.14.0" });
+  const fixed = walletTest(`0x${"11".repeat(32)}`);
+  const ethersJob: Job = {
+    ...packageJob, id: "deps-ethers", title: "Update ethers from 6.13.0 to 6.14.0", instructions: "Update ethers. Do not run npm.",
+    package: { ...update, name: "ethers", from: "6.13.0", to: "6.14.0", range: "^6.13.0" },
+  };
+  const { finish, recorded, questions, filesOf, pulls } = await setUp({
+    base: { "package.json": manifest({ ethers: "^6.13.0" }), "wallet.test.js": walletTest(SHORT) },
+    runs: [{ write: { "package.json": packageFile } }, { write: { "package.json": packageFile, "wallet.test.js": fixed } }],
+    docker: { commands: { "check-types": { exitCode: 1, stderr: "invalid private key\n", onlyIf: { file: "wallet.test.js", holds: SHORT } } } },
+    answers: [{ result: JSON.stringify({ cause: "The fake key is too short", advice: "Use a key of 32 bytes", personMustDecide: false }) }],
+  });
+  const fact = "the test file wallet.test.js was changed, but the job is not about it";
+  const state = await finish(ethersJob);
+  expect(state).toMatchObject({
+    outcome: "parked", attempt: 2, prNumber: 1, mergeCommit: null, checks: { tests: "passed", skeptic: "passed", gate: "passed" },
+    reviews: [{ attempt: 2, commit: state.commit, verdict: "approve", facts: [fact] }], parkReason: `a person must look at this: ${fact}`,
+  });
+  expect(filesOf(state.commit)).toEqual(["package-lock.json", "package.json", "wallet.test.js"]);
+  expect((await recorded())[1]!.stdin).toContain("invalid private key");
+  const [asked, ...more] = await questions();
+  expect(more).toEqual([]);
+  expect(JSON.parse(asked!.stdin)).toMatchObject({
+    facts: [fact], tests: "passed", firstFailure: expect.stringContaining("invalid private key"),
+    diff: expect.stringMatching(/^File package-lock\.json: a lockfile, left out here/),
+  });
+  expect((await pulls())[0]).toMatchObject({ state: "open", body: expect.stringContaining(fact) });
 }, LIMIT);
 
 test("a failed npm run rejects the try with npm's reason", async () => {

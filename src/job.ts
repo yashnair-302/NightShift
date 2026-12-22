@@ -86,6 +86,20 @@ export type FirstFailure = {
   secondTry: string | null;
 };
 
+export type ReviewVerdict = "approve" | "person" | "reject";
+
+/** What the Skeptic, an AI model, says about one commit, and the facts that code found about it. */
+export type Review = {
+  attempt: number;
+  commit: string;
+  verdict: ReviewVerdict;
+  reason: string;
+  /** What to change after a rejection, else "". */
+  advice: string;
+  /** After any of these, only a person may merge, whatever the verdict. */
+  facts: string[];
+};
+
 export type Outcome = "merged" | "parked";
 
 /** Everything a step may need from earlier steps. It is saved in the checkpoint, so it must stay plain JSON. */
@@ -104,6 +118,8 @@ export type JobState = {
   newIssues?: NewIssues | null;
   /** Why the first try was rejected. Absent in older checkpoints. */
   firstFailure?: FirstFailure | null;
+  /** At most one for each try. Absent in older checkpoints. */
+  reviews?: Review[];
   prNumber: number | null;
   prUrl: string | null;
   /** Whether the latest fix, check, push or merge went well. */
@@ -171,6 +187,7 @@ export function initialState(job: Job): JobState {
     checks: {},
     newIssues: null,
     firstFailure: null,
+    reviews: [],
     prNumber: null,
     prUrl: null,
     passed: false,
