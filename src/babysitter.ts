@@ -3,6 +3,7 @@ import { diffForAgent } from "./agent-diff.ts";
 import type { ChangeReader } from "./diff.ts";
 import type { Brief } from "./job.ts";
 import type { Babysitter, BriefRequest } from "./ports.ts";
+import { endsWork } from "./shift-over.ts";
 import type { StepLog } from "./step-log.ts";
 import { oneLine, shorten } from "./text.ts";
 import { askUntilUsable, fieldsOf } from "./usable-answer.ts";
@@ -69,6 +70,9 @@ export function createBabysitter({ changes, ask, log }: BabysitterOptions): Baby
       try {
         return await askForBrief(request);
       } catch (error) {
+        if (endsWork(error)) {
+          throw error;
+        }
         const { change, attempt } = request;
         const detail = `no brief, so the reason from code is used alone: ${(error as Error).message}`;
         await log.write({ jobId: change.job.id, step: "retry", attempt, event: "failed", detail });

@@ -2,7 +2,11 @@
 
 An overnight maintenance crew for one repository. It will fix technical debt, update packages and look after its own pull requests.
 
-**Status:** a shift runs a whole night: two scouts find SonarQube issues and package updates, the foreman orders them, and the jobs run one at a time from a queue on disk, each to a pull request, with tests in a container, the quality gate and an optional merge. The Skeptic, an AI model, reviews each change, but it has only been tested with stand-ins so far, and so has the merge itself. **Keep `autoMerge` at `false` for now.** On December 22 a real shift of 38 minutes ran 17 jobs with the dependency scout, the foreman and the queue: 16 pull requests with passed tests and gate, one update refused by the change policy, nothing merged. This was before the Skeptic existed.
+**Status:** a shift runs a whole night: two scouts find SonarQube issues and package updates, the foreman orders them, and the jobs run one at a time from a queue on disk, each to a pull request, with tests in a container, the quality gate and an optional merge. The Skeptic, an AI model, reviews each change. The merge itself has only been tested with stand-ins so far, and so have the spending cap, the heartbeat, the pauses that end with the shift, the restart of a shift and the morning report. **Keep `autoMerge` at `false` for now.**
+
+On December 22 the real Skeptic was tried on 8 changes: 4 real ones, of which it approved 3 and sent 1 to a person, and 4 planted bad ones, which were all refused, 2 by the rules in code and 2 by the agent. One complete live job also ran with the Skeptic that day: the first attempt was lost to a refused shell command, the second passed the tests, the Skeptic and the quality gate, and its pull request waits for a person.
+
+Also on December 22 a real shift of 38 minutes ran 17 jobs with the dependency scout, the foreman and the queue: 16 pull requests with passed tests and gate, one update refused by the change policy, nothing merged. This was before the Skeptic existed.
 
 ## Use
 
@@ -17,9 +21,10 @@ node dist/main.js scout settings.json jobs
 node dist/main.js settings.json jobs/<job id>.json
 node dist/main.js babysit settings.json
 node dist/main.js shift settings.json --until 06:00
+node dist/main.js report settings.json
 ```
 
-The first `main.js` command finds jobs, the second runs one, the third looks at the pull requests that are waiting, and the fourth runs a whole night (see [The shift](#the-shift)).
+The first `main.js` command finds jobs, the second runs one, the third looks at the pull requests that are waiting, the fourth runs a whole night (see [The shift](#the-shift)), and the fifth writes the latest shift's report again (see [The morning report](#the-morning-report)).
 
 Without a job file, it only resumes unfinished jobs. The exit code is 0 when every job finished, 1 when one did not, and 2 when something needs you, such as a wrong setting or a missing sign-in.
 
@@ -37,7 +42,7 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `waitSeconds` | Wait after a temporary problem that names no reset time |
 | `sonarProjectKey` | Key of the target's project on SonarQube Cloud |
 | `claudeExecutable` | Full path of Claude Code. On Windows this must be `claude.exe` itself, in `node_modules\@anthropic-ai\claude-code\bin` of an npm install, not `claude.cmd` |
-| `scoutModel` | Model of the debt scout, the dependency scout and the foreman |
+| `scoutModel` | Model of the debt scout, the dependency scout, the foreman and the reporter |
 | `babysitterModel` | Model of the pull request babysitter |
 | `skepticModel` | Model of the Skeptic |
 | `authorName`, `authorEmail` | Author of the crew's commits |
@@ -50,6 +55,7 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `testTimeLimitSeconds` | Longest time for the tests |
 | `installTimeLimitSeconds` | Longest time for one npm install in the container: the dependency scout's, a lockfile, or the tests' install after a package change |
 | `idleWaitSeconds` | How long the shift waits before it looks for work again when there is none |
+| `maxShiftUsd` | Spending cap of one shift in US dollars, an estimate at list prices (see [The spending cap](#the-spending-cap)) |
 | `maxMergeFiles`, `maxMergeLines` | Largest change that may merge by itself. Added and removed lines both count |
 | `autoMerge` | `false`: the crew never merges. It is read again right before each merge |
 
@@ -119,7 +125,7 @@ The foreman merges both scouts' jobs into one queue, in these groups:
 5. Major updates and the lockfile job
 6. Fixes that the debt scout thought risky, for a person
 
-A Claude agent may change the order inside a group, and hold a job back for tonight when it touches the same file as another job. Code checks its answer: every job exactly once, and no job in another group. A wrong or missing answer means the plain order. `runs/steps.jsonl` says what it changed.
+A Claude agent may change the order inside a group, and hold a job back for tonight when it touches the same file as another job. Code checks its answer: every job exactly once, and no job in another group. A wrong or missing answer means the plain order. The log says what it changed.
 
 The queue is `state/queue.json`, always replaced in one move. Each job in it is queued, running, finished or skipped, with a reason. The `claim` step marks a job running; after a crash, a running job continues from its checkpoint before anything else. A job id that finished, also in an earlier night, is never queued again. If the queue file is broken, the shift stops with exit code 2; move the file away, and the checkpoints still tell which jobs finished.
 
@@ -136,8 +142,48 @@ node dist/main.js shift settings.json --until 2026-12-23T06:00
 - When the queue is empty, and after a merge, it runs the scouts again. If SonarQube has not scanned the latest base commit yet, the debt scout tries again after each job and each wait. If there is still nothing to do, it waits `idleWaitSeconds` and looks again.
 - A scout that fails keeps its last list for the same base commit, and the failure is logged. A job that stops with an error is skipped, and queued again after the next wait.
 - It starts no new job after the end time; a job that is running then may finish. At the end it runs the pull request recheck of `babysit`.
-- A setup problem stops the shift with exit code 2 and a message. A usage limit pauses it until the reset, as in a single job.
-- Every step goes to `runs/steps.jsonl` with its time, and to the console with the time in front.
+- An agent is asked again only when its facts changed, and npm at most once an hour for the same base commit. Otherwise the last answer is used, so waiting without news costs nothing. A failed look at npm is not remembered: the next look tries again.
+- A setup problem stops the shift with exit code 2 and a message, after the report is written.
+- A usage limit pauses the shift until the reset. A pause that would last past the end time ends there: the job stays unfinished, loses no attempt and continues in the next shift, and this shift ends normally. A single job has no end time and waits as long as it takes.
+
+### One shift, one folder
+
+`state/shift.json` holds the start, the end time and whether the shift finished. Its log and its report are in a folder of their own, such as `runs/2026-12-22T22-00/`. Where this page says `runs/steps.jsonl`, a shift writes to `steps.jsonl` in that folder instead.
+
+After a crash, start `shift` with the same end time, best written as a full date and time. It continues the same shift, with the same folder, start and spending, and logs how long it was gone. If the earlier shift finished or had another end time, a new one starts.
+
+The log and the report may be published, so the home folder is written as `~` in both.
+
+### The heartbeat
+
+Every 10 minutes, one line in the log and on the console says what is going on, how many jobs are done and queued, and what the models cost so far. It also beats during a long step and a pause. If it fails, the shift goes on.
+
+### The spending cap
+
+The Claude plan is not billed per request, so every cost here is **an estimate at list prices**, as Tirion and Claude Code report it. Failed runs count too. A run that reported no number counts as "cost unknown"; the log and the report say how many there were, and no price is guessed.
+
+`maxShiftUsd` is checked before each new job and before the scouts, the foreman and the reporter ask a model. Once it is reached, no new job starts. A job that is running may finish, so **the sum can go over the cap by about one job**. Then the shift waits for its end time without using a model, and still rechecks the pull requests and writes the report.
+
+## The morning report
+
+Every shift ends with `report.md` in its folder, also when a setup problem stops it. `node dist/main.js report settings.json` writes it again from the files on disk, also after a crash. That asks no model and no service.
+
+| Section | What it says |
+|---|---|
+| At a glance | Start, end, time run, jobs and the estimated cost |
+| Needs you | Open pull requests, as "ready to merge" or "look first" with the reasons, then the parked jobs |
+| Merge in this order | The open pull requests, vulnerable packages first, and which ones conflict |
+| Merged | What was merged, and how to undo it |
+| Rejected | What the rules in code and the Skeptic refused, and why |
+| Fixed on the second try | What failed first, its likely cause, and the result |
+| Went wrong | Crashes, pauses, timeouts, failures, and gaps of more than 15 minutes in the log |
+| Left out | Skipped and held back work, by reason |
+| Numbers | Issues and vulnerable packages at the start and the end, tokens and estimated cost per role, time per job |
+
+- "Ready to merge" means that the tests and the gate passed, the Skeptic approved exactly this commit, code found no fact for a person, there is no conflict, and the pull request still holds the commit that the crew checked. Everything else is "look first".
+- The merge order is tried with `git merge-tree` in the target repo. No branch and no worktree changes.
+- What is not known is called that.
+- Code writes everything except one short paragraph at the top, by the reporter, an AI model without tools. Code drops it if it is too long or holds a number, job id or link that is not in the facts. The reporter is asked once; if there is no paragraph, the report says why.
 
 ## The quality gate
 
@@ -165,7 +211,7 @@ A push or merge that needs a person, and any failure that no code change can fix
 
 Each job has one worktree, `<worktreesFolder>/<job id>`, and one branch, `nightshift/<job id>`. NightShift records which worktrees it made and refuses to touch any other folder or branch. Git hooks are off for every git command.
 
-Tirion always runs on its built-in Claude plan provider: NightShift sets `TIRION_BUILD_PROVIDER_PROFILE=claude_code` for it. Tirion only edits files. NightShift then checks the change and makes the commit itself. It never commits a change to `.github/`, a SonarQube settings file, a `sonar.*` or quality gate setting, a symbolic link or a nested repo, nor one that hides an issue or weakens the tests (see [The Skeptic](#the-skeptic)).
+Tirion always runs on its built-in Claude plan provider: NightShift sets `TIRION_BUILD_PROVIDER_PROFILE=claude_code` for it. Tirion only edits files, and it runs without a shell (`--deny-tool shell`): a shell command is refused and Tirion goes on, instead of losing the attempt. NightShift then checks the change and makes the commit itself. It never commits a change to `.github/`, a SonarQube settings file, a `sonar.*` or quality gate setting, a symbolic link or a nested repo, nor one that hides an issue or weakens the tests (see [The Skeptic](#the-skeptic)).
 
 | What happened | What NightShift does |
 |---|---|
@@ -241,7 +287,12 @@ The tests use fakes for Tirion, Claude Code, SonarQube, `gh`, Docker and npm ins
 
 ## Built with
 
-Tirion builds the code, Omega runs the workflow, and Claude Code helped write the plan.
+- **Tirion** wrote the code of this project and writes every fix of the crew.
+- **Omega** runs the crew's agents and workflows.
+- **SonarQube Cloud** finds the debt and decides with its quality gate.
+- **Claude Code** wrote the project plan and the task descriptions for Tirion, reviewed and tested the results, ran the live tests, made the commits and helped with the video. The crew's agents also run through it on the Claude plan.
+- **Docker** runs the target's code.
+- **Claude models**: Opus 5.5 and 5.6 in Tirion for building, Sonnet 5.5 for the fixes and the Skeptic, Haiku 5.5 for the other agents.
 
 ## License
 

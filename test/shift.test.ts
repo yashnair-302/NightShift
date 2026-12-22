@@ -6,6 +6,7 @@ import { initialState, type Job } from "../src/job.ts";
 import { createFileQueue } from "../src/queue.ts";
 import { ScanNotReady, type ScoutResult } from "../src/scout.ts";
 import { SetupError } from "../src/setup-error.ts";
+import { CapReached, ShiftOver } from "../src/shift-over.ts";
 import { parseUntil, runShift, type ShiftScouts } from "../src/shift.ts";
 import { createFileStepLog } from "../src/step-log.ts";
 import { fastClock } from "./fake-sonar.ts";
@@ -25,9 +26,13 @@ interface Plan {
   /** How long each job takes. */
   jobMinutes?: number;
   recheckError?: Error;
+  /** The spending cap is reached after this many jobs. */
+  capAfter?: number;
+  /** How long nothing ran before a restart. */
+  goneMs?: number;
 }
 
-async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinutes = 5, recheckError }: Plan = {}) {
+async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinutes = 5, recheckError, capAfter = Infinity, goneMs }: Plan = {}) {
   const root = await temporaryDirectory();
   const clock = fastClock();
   const log = createFileStepLog(path.join(root, "runs"), () => clock.now());
@@ -50,6 +55,7 @@ async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinu
     dependencies: () => answer("deps", deps, { jobs: [], skipped: [] }),
   };
   const lines: string[] = [];
+  const counted: string[] = [];
   const run = (until = new Date(clock.now().getTime() + minutes * MINUTE)) => runShift({
     until,
     clock,
@@ -77,9 +83,12 @@ async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinu
       }
     },
     idleWaitSeconds: 600,
+    whyCapped: () => (calls.filter((call) => call.startsWith("job")).length < capAfter ? undefined : "the cap is reached"),
+    countDebt: async (at) => void counted.push(at),
+    ...(goneMs === undefined ? {} : { goneMs }),
     say: (line) => lines.push(line),
   });
-  return { root, clock, queue, calls, run, lines, finishedEarlier };
+  return { root, clock, queue, calls, run, lines, finishedEarlier, counted };
 }
 
 const debtResult = (...jobs: Job[]): ScoutResult => ({ jobs, skipped: [], risky: [] });
@@ -206,4 +215,50 @@ test("a scout that fails keeps its last list for the same base, and a failed rec
   expect(details).toContain("0 queued, 1 held back, 0 finished before");
   expect(details).toContain("the pull request recheck: GitHub does not answer");
   expect(details.at(-1)).toBe("1 jobs ran, 0 merged");
+});
+
+test("at the cap no new job and no scan starts, but the shift stays up until its end time and rechecks", async () => {
+  const { run, calls, clock, root, queue, counted } = await setUp({ debt: [debtResult(job("debt-a"), job("debt-b"))], minutes: 60, capAfter: 1 });
+  const end = new Date(clock.now().getTime() + 60 * MINUTE);
+  expect(await run()).toMatchObject({ ran: ["debt-a"] });
+  expect(calls).toEqual(["debt", "deps", "foreman", "job debt-a", "recheck"]);
+  expect(clock.now()).toEqual(end);
+  expect(counted).toEqual(["start", "end"]);
+  expect((await queue.entries()).find(({ job: { id } }) => id === "debt-b")).toMatchObject({ status: "queued" });
+  const caps = (await readStepLog(root)).filter(({ event }) => event === "cap");
+  expect(caps).toMatchObject([{ detail: expect.stringContaining("no new job starts"), data: { until: end.toISOString() } }]);
+});
+
+test("a cap that was reached before a restart lets only the running job finish", async () => {
+  const { run, calls, queue, root } = await setUp({ capAfter: 0, goneMs: 7 * MINUTE });
+  await queue.plan([job("debt-a"), job("debt-b")], []);
+  await queue.claim(job("debt-a"));
+  await run();
+  expect(calls).toEqual(["job debt-a", "recheck"]);
+  expect((await readStepLog(root))[0]).toMatchObject({ event: "restarted", detail: expect.stringContaining("7 minutes"), data: { goneMs: 7 * MINUTE } });
+});
+
+test("a scout that meets the cap or the end time ends the scan, not the shift", async () => {
+  const { run, calls, root } = await setUp({ debt: [new CapReached("the cap is reached")], minutes: 15, capAfter: 0 });
+  await run();
+  expect(calls).toEqual(["recheck"]);
+  const over = await setUp({ debt: [new ShiftOver("the shift ended during a pause")], minutes: 1 });
+  over.clock.sleep = async () => void over.clock.slept.push(MINUTE);
+  await over.run();
+  expect(over.calls.at(-1)).toBe("recheck");
+  expect((await readStepLog(over.root)).find(({ event }) => event === "unfinished")).toMatchObject({ detail: expect.stringContaining("looking for work") });
+  expect((await readStepLog(root)).some(({ event }) => event === "failed")).toBe(false);
+});
+
+test("a job that the end time stops during a pause stays the running one and is not failed", async () => {
+  const over: JobResult = { finished: false, jobId: "debt-a", error: "the shift ended during a pause", stopsCrew: false, shiftOver: true };
+  const { run, calls, queue, root } = await setUp({ results: { "debt-a": [over] }, minutes: 5 });
+  // The first step of a job claims it.
+  await queue.claim(job("debt-a"));
+  expect(await run()).toEqual({ ran: [], merged: [] });
+  expect(calls.at(-1)).toBe("recheck");
+  expect((await queue.entries())[0]).toMatchObject({ status: "running" });
+  const events = (await readStepLog(root)).map(({ event }) => event);
+  expect(events).toContain("unfinished");
+  expect(events).not.toContain("failed");
 });

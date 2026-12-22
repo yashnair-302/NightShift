@@ -134,7 +134,7 @@ test("the scout writes jobs that the crew can read, and says what it skipped", a
     expect(job.instructions).toContain(text);
   }
   expect(await loadJob(path.join(outputFolder, `${PYTHON}.json`))).toMatchObject({ mayMergeAlone: false });
-  expect((await readStepLog(root)).map(({ event }) => event)).toEqual(["started", "agent", "finished"]);
+  expect((await readStepLog(root)).map(({ event }) => event)).toEqual(["started", "asked", "agent", "finished"]);
 });
 
 test("the agent can only skip: added jobs are ignored and forgotten ones are skipped", async () => {
@@ -239,9 +239,10 @@ describe("the agent", () => {
     expect(total(clock.slept)).toBe((126 + 10) * 60_000);
     expect(await recorded()).toHaveLength(3);
     const log = await readStepLog(root);
-    expect(log.map(({ event }) => event)).toEqual(["paused", "resumed", "paused", "resumed", "agent"]);
-    expect(log[0]).toMatchObject({ detail: expect.stringContaining("usage limit reached"), data: { until: "2026-12-21T20:06:00.000Z" } });
-    expect(log[4]).toMatchObject({ data: { usage: { inputTokens: 15, outputTokens: 3 } } });
+    const failedRun = ["asked", "agent", "paused", "resumed"];
+    expect(log.map(({ event }) => event)).toEqual([...failedRun, ...failedRun, "asked", "agent"]);
+    expect(log[2]).toMatchObject({ detail: expect.stringContaining("usage limit reached"), data: { until: "2026-12-21T20:06:00.000Z" } });
+    expect(log.at(-1)).toMatchObject({ data: { usage: { inputTokens: 15, outputTokens: 3 } } });
   });
 
   test("an answer that only talks about a usage limit is an answer", async () => {

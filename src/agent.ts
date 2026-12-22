@@ -1,5 +1,6 @@
-import { OmegaRuntime, ProviderRegistry, type ModelProvider } from "@future-agi/omega-core";
-import { resumeTime, sleepUntil, systemClock, type Clock } from "./clock.ts";
+import { OmegaRuntime, ProviderRegistry, type ModelProvider, type ModelUsage } from "@future-agi/omega-core";
+import { resumeTime, systemClock, type Clock } from "./clock.ts";
+import { pauseUntil } from "./shift-over.ts";
 import type { StepLog, StepLogEntry } from "./step-log.ts";
 import { TemporaryProblem } from "./temporary-problem.ts";
 
@@ -7,61 +8,103 @@ export interface AgentOptions {
   id: string;
   name: string;
   instructions: string;
-  provider: ModelProvider;
+  /** `lastCostUsd` is the estimated cost of its latest run, or null if that is unknown. */
+  provider: ModelProvider & { lastCostUsd?: () => number | null };
   log: StepLog;
   /** How long to wait after a temporary problem that names no reset time. */
   waitSeconds: number;
   clock?: Clock;
+  /** The shift's end time. A pause that would last longer ends there with a ShiftOver. */
+  endsAt?: Date;
+  /** Runs before every question, and throws if the agent may not be asked. */
+  beforeAsking?: () => void;
 }
 
 export type AskAgent = (input: string, logged: Pick<StepLogEntry, "jobId" | "step" | "attempt">) => Promise<string>;
 
+/** One run of the model. What it did not report is null. */
+interface ModelRun {
+  usage: ModelUsage | null;
+  usd: number | null;
+}
+
+function addUsage(usages: readonly ModelUsage[]): Record<string, number> {
+  const sum: Record<string, number> = {};
+  for (const [name, value] of usages.flatMap((usage) => Object.entries(usage))) {
+    if (typeof value === "number") {
+      sum[name] = (sum[name] ?? 0) + value;
+    }
+  }
+  return sum;
+}
+
+/** Adds up the runs behind one question: Omega asks once more by itself after an empty answer. */
+function sumOf(runs: readonly ModelRun[]): Record<string, unknown> {
+  const usages = runs.flatMap(({ usage }) => usage ?? []);
+  const costs = runs.flatMap(({ usd }) => usd ?? []);
+  return {
+    runs: runs.length,
+    usage: usages.length === 0 ? null : addUsage(usages),
+    runsWithoutUsage: runs.length - usages.length,
+    estimatedUsd: runs.length > 0 && costs.length === 0 ? null : costs.reduce((sum, usd) => sum + usd, 0),
+    runsWithoutCost: runs.length - costs.length,
+  };
+}
+
 /** An Omega agent without tools. A usage limit is waited out, and the same question is asked again. */
 export function createAgent(options: AgentOptions): AskAgent {
-  const { id, name, instructions, provider, log, waitSeconds, clock = systemClock } = options;
+  const { id, name, instructions, provider, log, waitSeconds, clock = systemClock, endsAt, beforeAsking = () => {} } = options;
 
-  const askOnce = async (input: string): Promise<{ answer: string; usage: unknown }> => {
+  const askOnce = async (input: string): Promise<({ answer: string } | { failure: unknown }) & { runs: ModelRun[] }> => {
     // Omega may wrap an error, so the provider's own one is kept to tell a pause from a failure.
     let failure: unknown;
-    let usage: unknown = null;
+    const runs: ModelRun[] = [];
     const providers = new ProviderRegistry().register({
       id: provider.id,
       supports: provider.supports,
       async generate(request) {
+        let usage: ModelUsage | null = null;
         try {
           const response = await provider.generate(request);
-          usage = response.usage;
+          usage = response.usage ?? null;
           return response;
         } catch (error) {
           failure = error;
           throw error;
+        } finally {
+          runs.push({ usage, usd: provider.lastCostUsd?.() ?? null });
         }
       },
     });
     const runtime = new OmegaRuntime({ providers, modelRetry: false });
     try {
       const { content } = await runtime.run({ id, name, instructions, model: provider.id, tools: [], skills: [] }, { input });
-      return { answer: typeof content === "string" ? content : JSON.stringify(content), usage };
+      return { answer: typeof content === "string" ? content : JSON.stringify(content), runs };
     } catch (error) {
-      throw failure ?? error;
+      return { failure: failure ?? error, runs };
     }
   };
 
   return async (input, logged) => {
     for (;;) {
-      try {
-        const { answer, usage } = await askOnce(input);
-        await log.write({ ...logged, event: "agent", detail: "answered", data: { model: provider.id, usage } });
-        return answer;
-      } catch (error) {
-        if (!(error instanceof TemporaryProblem)) {
-          throw error;
-        }
-        const until = resumeTime(error.resumeAt, waitSeconds, clock);
-        await log.write({ ...logged, event: "paused", detail: error.message, data: { until: until.toISOString() } });
-        await sleepUntil(until, clock);
-        await log.write({ ...logged, event: "resumed" });
+      beforeAsking();
+      const about = { agent: id, model: provider.id };
+      await log.write({ ...logged, event: "asked", data: about });
+      const result = await askOnce(input);
+      const data = { ...about, ...sumOf(result.runs) };
+      if ("answer" in result) {
+        await log.write({ ...logged, event: "agent", detail: "answered", data });
+        return result.answer;
       }
+      const { failure } = result;
+      await log.write({ ...logged, event: "agent", detail: `no answer: ${(failure as Error).message}`, data });
+      if (!(failure instanceof TemporaryProblem)) {
+        throw failure;
+      }
+      const until = resumeTime(failure.resumeAt, waitSeconds, clock);
+      await log.write({ ...logged, event: "paused", detail: failure.message, data: { until: until.toISOString() } });
+      await pauseUntil(until, clock, endsAt);
+      await log.write({ ...logged, event: "resumed" });
     }
   };
 }

@@ -7,16 +7,24 @@ import { systemClock } from "./clock.ts";
 import { createTestRunner } from "./container-tests.ts";
 import { createContainerFolders } from "./container-folder.ts";
 import { runJob, startCrew, type JobResult } from "./crew.ts";
-import { DEPENDENCY_SCOUT_INSTRUCTIONS, scoutDependencies } from "./dependency-scout.ts";
+import { countVulnerable, DEPENDENCY_SCOUT_INSTRUCTIONS, scoutDependencies, type FactsOptions } from "./dependency-scout.ts";
 import { FOREMAN_INSTRUCTIONS, orderJobs } from "./foreman.ts";
+import { startHeartbeat } from "./heartbeat.ts";
 import { createLockfileMaker } from "./lockfile.ts";
+import { askReporter, forgetParagraph, saveRecheck, writeReport } from "./night-report.ts";
+import { rememberAnswers, rememberForAnHour, withoutAges } from "./remembered.ts";
+import { REPORTER_INSTRUCTIONS } from "./reporter.ts";
+import { CapReached } from "./shift-over.ts";
+import { finishShift, openShift } from "./shift-record.ts";
+import { createShiftWatch } from "./shift-watch.ts";
+import { describeSpent, dollars } from "./spending.ts";
 import { createFileQueue } from "./queue.ts";
 import { parseUntil, runShift, type ShiftReport, type ShiftScouts } from "./shift.ts";
 import { finalStateOf } from "./workflow.ts";
 import { createChangeReader, type ChangeReader } from "./diff.ts";
 import { createFixer } from "./fixer.ts";
 import { createGateCheck } from "./gate.ts";
-import { listFiles } from "./git.ts";
+import { createGit, listFiles } from "./git.ts";
 import type { JobQueue, Ports } from "./ports.ts";
 import { describeReport, watchPullRequests, type PullRequestReport } from "./pull-request-watch.ts";
 import { createPullRequests } from "./pull-requests.ts";
@@ -35,7 +43,11 @@ import { createWorktrees } from "./worktrees.ts";
 const USAGE = `Usage: node dist/main.js <settings.json> [job.json]
        node dist/main.js scout <settings.json> <output folder>
        node dist/main.js babysit <settings.json>
-       node dist/main.js shift <settings.json> --until <HH:MM or date and time>`;
+       node dist/main.js shift <settings.json> --until <HH:MM or date and time>
+       node dist/main.js report <settings.json>`;
+
+/** The report never waits long for its paragraph. */
+const REPORTER_LIMIT_SECONDS = 300;
 
 export interface RealPortOptions {
   settings: Settings;
@@ -46,15 +58,17 @@ export interface RealPortOptions {
   seams?: TestSeams;
   /** The shift's queue; a single job uses a stand-in. */
   queue?: JobQueue;
+  /** The shift's end time, which no pause may outlast. A single job has none. */
+  endsAt?: Date;
 }
 
 /** The two agents that look at a change, each with its own model. */
-function createReviewers({ settings, log, seams = {} }: RealPortOptions, changes: ChangeReader): Pick<Ports, "babysitter" | "skeptic"> {
+function createReviewers({ settings, log, seams = {}, endsAt }: RealPortOptions, changes: ChangeReader): Pick<Ports, "babysitter" | "skeptic"> {
   const { claudeExecutable, babysitterModel, skepticModel, timeLimitSeconds, waitSeconds } = settings;
   const { claudeArguments: leadingArguments = [], clock = systemClock } = seams;
   const agent = (id: string, name: string, instructions: string, model: string) => {
     const provider = createClaudeProvider({ executable: claudeExecutable, leadingArguments, model, timeLimitSeconds, now: () => clock.now() });
-    return createAgent({ id, name, instructions, provider, log, waitSeconds, clock });
+    return createAgent({ id, name, instructions, provider, log, waitSeconds, clock, ...(endsAt === undefined ? {} : { endsAt }) });
   };
   return {
     babysitter: createBabysitter({ changes, log, ask: agent("babysitter", "Pull request babysitter", BABYSITTER_INSTRUCTIONS, babysitterModel) }),
@@ -64,9 +78,9 @@ function createReviewers({ settings, log, seams = {} }: RealPortOptions, changes
 
 /** The real steps. Only the queue is a stand-in outside a shift. */
 export function createPorts(options: RealPortOptions): Ports {
-  const { settings, settingsFile, stateFolder, log, seams = {}, queue } = options;
+  const { settings, settingsFile, stateFolder, log, seams = {}, queue, endsAt } = options;
   const { waitSeconds, targetRepo, gateTimeLimitSeconds, sonarProjectKey, installTimeLimitSeconds } = settings;
-  const { git, github, remote, container, patiently } = createServices(settings, seams);
+  const { git, github, remote, container, patiently } = createServices(settings, seams, endsAt);
   const worktrees = createWorktrees({
     ...settings, recordsFolder: path.join(stateFolder, "worktrees"), fetchBase: () => patiently(() => remote.fetchBase()),
   });
@@ -81,7 +95,9 @@ export function createPorts(options: RealPortOptions): Ports {
     ...createStubPorts(),
     ...(queue === undefined ? {} : { queue }),
     worktrees,
-    fixer: createFixer({ worktrees, runTirion, log, stateFolder: path.join(stateFolder, "fixer"), waitSeconds, lockfiles }),
+    fixer: createFixer({
+      worktrees, runTirion, log, stateFolder: path.join(stateFolder, "fixer"), waitSeconds, lockfiles, ...clock, ...(endsAt === undefined ? {} : { endsAt }),
+    }),
     tests: createTestRunner({
       container,
       git,
@@ -118,8 +134,8 @@ function describe(result: JobResult): string {
   return `${job.id}: ${outcome}${reason}${prUrl === null ? "" : ` ${prUrl}`}`;
 }
 
-async function readBase(settings: Settings, seams: TestSeams): Promise<Base> {
-  const { git, remote, patiently } = createServices(settings, seams);
+async function readBase(settings: Settings, seams: TestSeams, endsAt?: Date): Promise<Base> {
+  const { git, remote, patiently } = createServices(settings, seams, endsAt);
   const commit = await patiently(() => remote.fetchBase());
   return { commit, files: await listFiles(git, settings.targetRepo, commit) };
 }
@@ -234,64 +250,149 @@ export interface ShiftCommandOptions {
   settings: Settings;
   settingsFile: string;
   stateFolder: string;
-  log: StepLog;
+  /** Every shift gets its own folder in here. */
+  runsFolder: string;
   until: Date;
   seams?: TestSeams;
 }
 
-/** Both scouts, the foreman and the queue of jobs, until the end time, then the pull request recheck. */
+/** Both scouts, the foreman and the queue of jobs, until the end time, then the pull request recheck and the report. */
 export async function runNightShift(options: ShiftCommandOptions): Promise<ShiftReport> {
-  const { settings, settingsFile, stateFolder, log, until, seams = {} } = options;
+  const { settings, settingsFile, stateFolder, runsFolder, until, seams = {} } = options;
   const { clock = systemClock, claudeArguments: leadingArguments = [] } = seams;
-  const { claudeExecutable, scoutModel, timeLimitSeconds, waitSeconds, sonarProjectKey } = settings;
+  const { claudeExecutable, scoutModel, timeLimitSeconds, waitSeconds, sonarProjectKey, maxShiftUsd } = settings;
+  const shift = await openShift({ stateFolder, runsFolder, until, now: clock.now() });
+  const watch = createShiftWatch(createFileStepLog(shift.folder, () => clock.now()), shift.earlier);
+  const { log } = watch;
+  const say = (line: string): void => console.log(line);
+  const whyCapped = (): string | undefined => (watch.spent().usd < maxShiftUsd
+    ? undefined
+    : `the models cost ${describeSpent(watch.spent())}, which reaches the cap of ${dollars(maxShiftUsd)}`);
+  const beforeAsking = (): void => {
+    const why = whyCapped();
+    if (why !== undefined) {
+      throw new CapReached(why);
+    }
+  };
   const checkpoints = createFileCheckpointStore(stateFolder);
   const hasFinished = async (jobId: string) => finalStateOf((await checkpoints.load(jobId))?.checkpoint ?? null) !== undefined;
   const queue = createFileQueue({ file: path.join(stateFolder, "queue.json"), hasFinished, clock });
-  const ports = createPorts({ settings, settingsFile, stateFolder, log, seams, queue });
-  // The scouts and the foreman share the scout's model.
-  const agent = (id: string, name: string, instructions: string) => {
-    const provider = createClaudeProvider({ executable: claudeExecutable, leadingArguments, model: scoutModel, timeLimitSeconds, now: () => clock.now() });
-    return createAgent({ id, name, instructions, provider, log, waitSeconds, clock });
+  const ports = createPorts({ settings, settingsFile, stateFolder, log, seams, queue, endsAt: until });
+  // The scouts, the foreman and the reporter share the scout's model.
+  const agent = (id: string, name: string, instructions: string, endsAt = until, limitSeconds = timeLimitSeconds) => {
+    const provider = createClaudeProvider({
+      executable: claudeExecutable, leadingArguments, model: scoutModel, timeLimitSeconds: limitSeconds, now: () => clock.now(),
+    });
+    return createAgent({ id, name, instructions, provider, log, waitSeconds, clock, endsAt, beforeAsking });
   };
+  const debtScout = rememberAnswers(agent("debt-scout", "Debt scout", SCOUT_INSTRUCTIONS));
+  const dependencyScout = rememberAnswers(agent("dependency-scout", "Dependency scout", DEPENDENCY_SCOUT_INSTRUCTIONS), withoutAges);
+  const foreman = rememberAnswers(agent("foreman", "Foreman", FOREMAN_INSTRUCTIONS));
   const { git, container } = createServices(settings, seams);
   const sonar = createSonarClient({ projectKey: sonarProjectKey, token: readSonarToken(), clock });
+  const remember = rememberForAnHour(clock);
+  const factsOptions = (base: Base): FactsOptions => ({
+    container,
+    folders: createContainerFolders(container, path.join(stateFolder, "archives")),
+    git,
+    targetRepo: settings.targetRepo,
+    projectFolder: settings.containerProjectFolder,
+    installTimeLimitSeconds: settings.installTimeLimitSeconds,
+    base,
+    remember,
+  });
   const scouts: ShiftScouts = {
-    base: () => readBase(settings, seams),
+    base: () => readBase(settings, seams, until),
     async debt(base) {
-      const result = await scout({ sonar, base, ask: agent("debt-scout", "Debt scout", SCOUT_INSTRUCTIONS), log });
+      const result = await scout({ sonar, base, ask: debtScout(base.commit), log });
       await writeScoutResult(path.join(stateFolder, "scouts", "debt"), result);
       return result;
     },
     async dependencies(base) {
-      const result = await scoutDependencies({
-        container,
-        folders: createContainerFolders(container, path.join(stateFolder, "archives")),
-        git,
-        targetRepo: settings.targetRepo,
-        projectFolder: settings.containerProjectFolder,
-        installTimeLimitSeconds: settings.installTimeLimitSeconds,
-        base,
-        ask: agent("dependency-scout", "Dependency scout", DEPENDENCY_SCOUT_INSTRUCTIONS),
-        log,
-        clock,
-      });
+      const result = await scoutDependencies({ ...factsOptions(base), ask: dependencyScout(), log, clock });
       await writeScoutResult(path.join(stateFolder, "scouts", "dependencies"), result, "deps-");
       return result;
     },
   };
-  const foreman = agent("foreman", "Foreman", FOREMAN_INSTRUCTIONS);
-  return runShift({
-    until,
-    clock,
-    log,
-    scouts,
-    foreman: (jobs) => orderJobs(jobs, foreman, log),
-    queue,
-    runJob: (job) => runJob(job, { ports, checkpoints, log }),
-    recheck: async () => void (await runBabysit({ settings, stateFolder, seams })),
-    idleWaitSeconds: settings.idleWaitSeconds,
-    say: (line) => console.log(line),
-  });
+
+  /** What cannot be read is logged as null, never guessed. */
+  const countDebt = async (at: "start" | "end"): Promise<void> => {
+    if (at === "start" && shift.earlier.some(({ event, data }) => event === "numbers" && data?.["at"] === "start")) {
+      return;
+    }
+    const problems: string[] = [];
+    const orNull = async <T>(read: () => Promise<T>): Promise<T | null> => {
+      try {
+        return await read();
+      } catch (error) {
+        problems.push((error as Error).message);
+        return null;
+      }
+    };
+    const base = await orNull(() => readBase(settings, seams));
+    const openIssues = await orNull(async () => (await sonar.openIssues()).length);
+    const vulnerablePackages = base === null ? null : await orNull(() => countVulnerable(factsOptions(base)));
+    const data = { at, base: base?.commit ?? null, openIssues, vulnerablePackages };
+    await log.write({ jobId: "shift", step: "shift", attempt: 1, event: "numbers", data, ...(problems.length === 0 ? {} : { detail: problems.join("\n") }) });
+  };
+
+  const beat = async (): Promise<void> => {
+    const entries = await queue.entries();
+    const done = entries.filter(({ status, updatedAt }) => status === "finished" && updatedAt >= shift.record.start).length;
+    const queued = entries.filter(({ status }) => status === "queued").length;
+    const detail = `now: ${watch.doing()}; ${done} jobs done, ${queued} queued; the models cost ${describeSpent(watch.spent())}`;
+    say(`${clock.now().toISOString()} heartbeat ${detail}`);
+    await log.write({ jobId: "shift", step: "shift", attempt: 1, event: "heartbeat", detail, data: { done, queued, spent: watch.spent() } });
+  };
+
+  const failed = (detail: string) => log.write({ jobId: "shift", step: "shift", attempt: 1, event: "failed", detail });
+  /** Written before the reporter is asked and again after it, so that a crash in between leaves a full report. */
+  const report = async (whyNoReporter: string | undefined): Promise<void> => {
+    const place = { settings, stateFolder, runsFolder, git };
+    await forgetParagraph(shift.folder);
+    say(`the report is in ${await writeReport(place)}`);
+    const reporter = agent("reporter", "Reporter", REPORTER_INSTRUCTIONS, clock.now(), Math.min(timeLimitSeconds, REPORTER_LIMIT_SECONDS));
+    await askReporter({ ...place, log, ask: reporter, whyNot: whyNoReporter ?? whyCapped() });
+    await writeReport(place);
+  };
+  /** A report that cannot be written must not hide how the shift ended. */
+  const reportSafely = async (whyNoReporter?: string): Promise<void> => {
+    try {
+      await report(whyNoReporter);
+    } catch (error) {
+      await failed(`the report: ${(error as Error).message}`);
+      console.error(`The report could not be written: ${(error as Error).message}`);
+    }
+  };
+
+  const stopHeartbeat = startHeartbeat(beat, seams.timer);
+  try {
+    const result = await runShift({
+      until,
+      clock,
+      log,
+      scouts,
+      foreman: (jobs) => orderJobs(jobs, foreman(), log),
+      queue,
+      runJob: (job) => runJob(job, { ports, checkpoints, log }),
+      recheck: async () => saveRecheck(shift.folder, clock.now(), await runBabysit({ settings, stateFolder, seams })),
+      idleWaitSeconds: settings.idleWaitSeconds,
+      whyCapped,
+      countDebt,
+      goneMs: shift.goneMs,
+      say,
+    });
+    await finishShift(stateFolder, shift.record, clock.now());
+    await reportSafely();
+    return result;
+  } catch (error) {
+    // The shift stays unfinished, so the same end time continues it with the same spending.
+    await failed(`the shift stopped: ${(error as Error).message}`);
+    await reportSafely("the shift was stopped by a problem");
+    throw error;
+  } finally {
+    await stopHeartbeat();
+  }
 }
 
 async function shiftCommand(args: readonly string[], root: string, seams: TestSeams): Promise<number> {
@@ -304,12 +405,22 @@ async function shiftCommand(args: readonly string[], root: string, seams: TestSe
   const until = parseUntil(time, clock.now());
   // The setup is checked once; a problem later stops the shift in the same way.
   await checkServices(settings, createServices(settings, seams));
-  const log = createFileStepLog(path.join(root, "runs"), () => clock.now());
-  await runNightShift({ settings, settingsFile, stateFolder: path.join(root, "state"), log, until, seams });
+  await runNightShift({ settings, settingsFile, stateFolder: path.join(root, "state"), runsFolder: path.join(root, "runs"), until, seams });
   return 0;
 }
 
-const COMMANDS = new Map([["scout", scoutCommand], ["babysit", babysitCommand], ["shift", shiftCommand]]);
+/** Writes the latest shift's report again from the files on disk. It asks no model and no service. */
+async function reportCommand([settingsFile]: readonly string[], root: string): Promise<number> {
+  if (settingsFile === undefined) {
+    throw new SetupError(USAGE);
+  }
+  const settings = await loadSettings(settingsFile);
+  const stateFolder = path.join(root, "state");
+  console.log(await writeReport({ settings, stateFolder, runsFolder: path.join(root, "runs"), git: createGit(settings.gitExecutable) }));
+  return 0;
+}
+
+const COMMANDS = new Map([["scout", scoutCommand], ["babysit", babysitCommand], ["shift", shiftCommand], ["report", reportCommand]]);
 
 /**
  * Returns the exit code: 0 for all done, 1 for an unfinished job or an unreadable pull request, 2 for something only

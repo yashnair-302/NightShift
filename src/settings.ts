@@ -42,6 +42,8 @@ export interface Settings {
   installTimeLimitSeconds: number;
   /** How long the shift waits before it looks for work again when there is none. */
   idleWaitSeconds: number;
+  /** Once the models of one shift cost this much, no new job starts. An estimate at list prices, in US dollars. */
+  maxShiftUsd: number;
   /** The largest change that may merge by itself. Lines are the added and the removed ones together. */
   maxMergeFiles: number;
   maxMergeLines: number;
@@ -96,6 +98,8 @@ const commands: Check = (value) =>
     : 'must be a list of commands, each a list of arguments such as ["npx", "tsc"]';
 const wholeNumber: Check = (value) =>
   Number.isSafeInteger(value) && (value as number) >= 1 ? undefined : "must be a whole number of at least 1";
+const amount: Check = (value) =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? undefined : "must be a number of US dollars above 0";
 const yesOrNo: Check = (value) => (typeof value === "boolean" ? undefined : "must be true or false");
 
 const CHECKS: Record<keyof Settings, Check> = {
@@ -125,6 +129,7 @@ const CHECKS: Record<keyof Settings, Check> = {
   testTimeLimitSeconds: seconds,
   installTimeLimitSeconds: seconds,
   idleWaitSeconds: seconds,
+  maxShiftUsd: amount,
   maxMergeFiles: wholeNumber,
   maxMergeLines: wholeNumber,
   autoMerge: yesOrNo,

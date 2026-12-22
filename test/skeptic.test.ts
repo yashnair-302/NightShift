@@ -166,7 +166,7 @@ test("a usage limit during the review is waited out, and the same question is as
   const ask = createAgent({ id: "skeptic", name: "Skeptic", instructions: SKEPTIC_INSTRUCTIONS, provider, log, waitSeconds: 1, clock });
   const result = await createSkeptic({ changes: SMALL, ask, log }).review({ job, worktreePath: "", baseCommit: "base", commit: "fix", checks: {} }, 1);
   expect(result).toMatchObject({ passed: true, review: { verdict: "approve" } });
-  expect(events).toEqual(["paused", "resumed", "agent", "reviewed"]);
+  expect(events).toEqual(["asked", "agent", "paused", "resumed", "asked", "agent", "reviewed"]);
   expect(clock.slept.reduce((sum, ms) => sum + ms, 0)).toBe(126 * 60_000);
 }, 30_000);
 

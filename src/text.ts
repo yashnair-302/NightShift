@@ -21,6 +21,15 @@ export function oneLine(text: string, longest: number): string {
   return plainLine(text.split(/\s/).filter((word) => word !== "").join(" "), longest);
 }
 
+/** Someone else's words inside our own Markdown: one line, and no mark, mention or link in it works. */
+export function safeWords(text: string, longest = 300): string {
+  return oneLine(text, longest)
+    .replaceAll(/[\\`*_[\]<>|~&]/g, String.raw`\$&`)
+    .replaceAll(/[@#]/g, "$&\u200b")
+    .replaceAll("://", ":\u200b//")
+    .replaceAll(/www\./gi, (start) => `${start.slice(0, 3)}\u200b.`);
+}
+
 /** A Markdown code block that its contents cannot close, because its marks are longer than any inside. */
 export function codeBlock(text: string): string {
   const longest = Math.max(2, ...(text.match(/`+/g) ?? []).map((marks) => marks.length));

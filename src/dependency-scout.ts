@@ -9,6 +9,7 @@ import { assertJobId, SEVERITIES, type Job, type LockfileUpdate, type PackageUpd
 import { LOCKFILE, MANIFEST } from "./lockfile.ts";
 import type { ProgramRun } from "./program.ts";
 import { slug, type Base } from "./scout.ts";
+import type { RememberFacts } from "./remembered.ts";
 import type { StepLog } from "./step-log.ts";
 import { compareText, withoutCodeBlock } from "./text.ts";
 
@@ -59,7 +60,11 @@ export interface DependencyScoutOptions {
   ask: AskAgent;
   log: StepLog;
   clock: Clock;
+  /** May give the facts of an earlier look at the same commit. Without it, npm is asked every time. */
+  remember?: RememberFacts;
 }
+
+export type FactsOptions = Omit<DependencyScoutOptions, "ask" | "log" | "clock">;
 
 type Version = { numbers: [number, number, number]; prerelease: boolean };
 
@@ -368,7 +373,7 @@ function lockfileWork(facts: Facts, skip: (id: string, name: string, reason: str
 }
 
 /** In a new folder of the container, from the files of the base commit. The shared packages are never changed. */
-async function readFacts(options: DependencyScoutOptions, manifest: Json, lockfileText: string): Promise<Facts> {
+async function readFacts(options: FactsOptions, manifest: Json, lockfileText: string): Promise<Facts> {
   const { container, folders, git, targetRepo, projectFolder, installTimeLimitSeconds, base } = options;
   const installedFile = await container.exec({ command: ["cat", "--", `${projectFolder}/${LOCKFILE}`], timeLimitMs: NPM_LIMIT_MS });
   const isSame = installedFile.exitCode === 0 && installedFile.stdout === lockfileText;
@@ -409,23 +414,40 @@ function describeVerdict(verdict: { safe: boolean; reason: string } | undefined)
   return `${verdict.safe ? "safe" : "needs a person"}, ${verdict.reason}`;
 }
 
-async function readBaseFile(options: DependencyScoutOptions, name: string): Promise<string | undefined> {
+async function readBaseFile(options: FactsOptions, name: string): Promise<string | undefined> {
   const { git, targetRepo, base } = options;
   return base.files.has(name) ? git(["cat-file", "blob", `${base.commit}:${name}`], { cwd: targetRepo }) : undefined;
+}
+
+/** Undefined if the base commit has no package.json or lockfile in its top folder. */
+function readPackageFacts(options: FactsOptions): Promise<Facts | undefined> {
+  const { base, container, remember = (_commit, read) => read() } = options;
+  return remember(base.commit, async () => {
+    const [manifestText, lockfileText] = [await readBaseFile(options, MANIFEST), await readBaseFile(options, LOCKFILE)];
+    const manifest = parseObject(manifestText ?? "");
+    if (manifest === undefined || lockfileText === undefined) {
+      return undefined;
+    }
+    await container.startedAt();
+    return readFacts(options, manifest, lockfileText);
+  });
+}
+
+/** How many packages npm audit calls vulnerable, or null if the base commit has no packages. */
+export async function countVulnerable(options: FactsOptions): Promise<number | null> {
+  const facts = await readPackageFacts(options);
+  return facts === undefined ? null : Object.keys(facts.vulnerabilities).length;
 }
 
 /** Finds the package updates of the base commit. Code decides the facts; the agent can only make a job stricter. */
 export async function scoutDependencies(options: DependencyScoutOptions): Promise<DependencyScoutResult> {
   const { ask, log, clock } = options;
   await log.write({ ...LOGGED, attempt: 1, event: "started" });
-  const [manifestText, lockfileText] = [await readBaseFile(options, MANIFEST), await readBaseFile(options, LOCKFILE)];
-  const manifest = parseObject(manifestText ?? "");
-  if (manifest === undefined || lockfileText === undefined) {
+  const facts = await readPackageFacts(options);
+  if (facts === undefined) {
     await log.write({ ...LOGGED, attempt: 1, event: "finished", detail: `no ${MANIFEST} and ${LOCKFILE} in the top folder` });
     return { jobs: [], skipped: [] };
   }
-  await options.container.startedAt();
-  const facts = await readFacts(options, manifest, lockfileText);
   const skipped: SkippedPackage[] = [];
   const skip = (id: string, name: string, reason: string) => void skipped.push({ id, name, reason });
   const now = clock.now();

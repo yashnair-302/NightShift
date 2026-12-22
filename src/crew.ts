@@ -2,6 +2,7 @@ import type { CheckpointStore, JobRecord } from "./checkpoint-store.ts";
 import type { Job, JobState, StepName } from "./job.ts";
 import type { Ports } from "./ports.ts";
 import { SetupError } from "./setup-error.ts";
+import { ShiftOver } from "./shift-over.ts";
 import { withStepLog, type StepLog } from "./step-log.ts";
 import { createSteps, type Step } from "./steps.ts";
 import { finalStateOf, runWorkflow } from "./workflow.ts";
@@ -16,26 +17,28 @@ export interface CrewOptions {
 export type JobResult =
   | { finished: true; state: JobState }
   /** `stopsCrew` marks a setup problem that every other job would hit too. */
-  | { finished: false; jobId: string; error: string; stopsCrew: boolean };
+  | { finished: false; jobId: string; error: string; stopsCrew: boolean; /** The shift's end time came during a pause. */ shiftOver?: true };
 
-/** Omega reports a failed step only as text, so a setup problem is passed to `onSetupError` on the way. */
-function noticeSetupError(step: Step, onSetupError: (error: SetupError) => void): Step {
+type Notice = (error: SetupError | ShiftOver) => void;
+
+/** Omega reports a failed step only as text, so an error that means more is passed to `notice` on the way. */
+function noticeErrors(step: Step, notice: Notice): Step {
   return async (state) => {
     try {
       return await step(state);
     } catch (error) {
-      if (error instanceof SetupError) {
-        onSetupError(error);
+      if (error instanceof SetupError || error instanceof ShiftOver) {
+        notice(error);
       }
       throw error;
     }
   };
 }
 
-function loggedSteps({ ports, log }: CrewOptions, onSetupError: (error: SetupError) => void): Record<StepName, Step> {
+function loggedSteps({ ports, log }: CrewOptions, notice: Notice): Record<StepName, Step> {
   const steps = Object.entries(createSteps(ports)) as [StepName, Step][];
   return Object.fromEntries(
-    steps.map(([name, step]) => [name, withStepLog(log, name, noticeSetupError(step, onSetupError))]),
+    steps.map(([name, step]) => [name, withStepLog(log, name, noticeErrors(step, notice))]),
   ) as Record<StepName, Step>;
 }
 
@@ -43,10 +46,10 @@ async function continueJob(record: JobRecord, options: CrewOptions): Promise<Job
   const { job } = record;
   let { checkpoint } = record;
   let error: string | undefined;
-  let setupError: string | undefined;
+  let noticed: SetupError | ShiftOver | undefined;
   if (finalStateOf(checkpoint) === undefined) {
-    const steps = loggedSteps(options, ({ message }) => {
-      setupError = message;
+    const steps = loggedSteps(options, (found) => {
+      noticed = found;
     });
     error = await runWorkflow(job, checkpoint, steps, async (latest) => {
       await options.checkpoints.save({ version: 1, job, checkpoint: latest });
@@ -60,8 +63,9 @@ async function continueJob(record: JobRecord, options: CrewOptions): Promise<Job
   return {
     finished: false,
     jobId: job.id,
-    error: setupError ?? error ?? "The job stopped before its last step.",
-    stopsCrew: setupError !== undefined,
+    error: noticed?.message ?? error ?? "The job stopped before its last step.",
+    stopsCrew: noticed instanceof SetupError,
+    ...(noticed instanceof ShiftOver ? { shiftOver: true as const } : {}),
   };
 }
 

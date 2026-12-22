@@ -1,4 +1,5 @@
 import { sleepUntil, systemClock, type Clock } from "./clock.ts";
+import { pauseUntil } from "./shift-over.ts";
 
 const TRIES = 5;
 const FIRST_WAIT_MS = 10_000;
@@ -19,8 +20,9 @@ export type Patiently = <T>(work: () => Promise<T>) => Promise<T>;
 /**
  * Repeats work that ran into a temporary problem, a limited number of times. The work must be safe to repeat,
  * because the lost answer may have been a yes. The last error is an ordinary one, which leaves the job unfinished.
+ * A named reset time after `endsAt`, the shift's end time, is not waited for.
  */
-export function createPatience(clock: Clock = systemClock): Patiently {
+export function createPatience(clock: Clock = systemClock, endsAt?: Date): Patiently {
   return async (work) => {
     for (let attempt = 1; ; attempt += 1) {
       try {
@@ -32,8 +34,11 @@ export function createPatience(clock: Clock = systemClock): Patiently {
         if (attempt >= TRIES) {
           throw new Error(`Gave up after ${TRIES} tries: ${error.message}`, { cause: error });
         }
-        const wait = FIRST_WAIT_MS * 3 ** (attempt - 1);
-        await sleepUntil(error.resumeAt ?? new Date(clock.now().getTime() + wait), clock);
+        if (error.resumeAt === undefined) {
+          await sleepUntil(new Date(clock.now().getTime() + FIRST_WAIT_MS * 3 ** (attempt - 1)), clock);
+        } else {
+          await pauseUntil(error.resumeAt, clock, endsAt);
+        }
       }
     }
   };

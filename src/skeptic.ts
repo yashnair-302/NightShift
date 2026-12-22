@@ -4,6 +4,7 @@ import type { ChangeReader } from "./diff.ts";
 import { findFacts } from "./facts.ts";
 import type { Review, ReviewVerdict } from "./job.ts";
 import type { Change, Skeptic } from "./ports.ts";
+import { endsWork } from "./shift-over.ts";
 import type { StepLog, StepLogEntry } from "./step-log.ts";
 import { oneLine, shorten } from "./text.ts";
 import { askUntilUsable, fieldsOf } from "./usable-answer.ts";
@@ -82,6 +83,9 @@ export function createSkeptic({ changes, ask, log }: SkepticOptions): Skeptic {
     try {
       return await askUntilUsable(ask, data, logged, readOpinion);
     } catch (error) {
+      if (endsWork(error)) {
+        throw error;
+      }
       const { message } = error as Error;
       await log.write({ ...logged, event: "failed", detail: `no review: ${message}` });
       return { verdict: "person", reason: oneLine(`nobody has reviewed this change, because the Skeptic failed: ${message}`, LONGEST_REASON), advice: "" };

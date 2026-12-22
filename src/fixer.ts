@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomic } from "./atomic-file.ts";
-import { resumeTime, sleepUntil, systemClock, type Clock } from "./clock.ts";
+import { resumeTime, systemClock, type Clock } from "./clock.ts";
 import type { Brief } from "./job.ts";
 import { classify, lastLines, parseReport, type Outcome, type TirionReport, type TirionRun } from "./outcome.ts";
 import { unlessMissing } from "./paths.ts";
@@ -10,6 +10,8 @@ import type { Fixer, FixRequest, FixResult } from "./ports.ts";
 import type { LockfileMaker } from "./lockfile.ts";
 import { endRun } from "./process-guard.ts";
 import { SetupError } from "./setup-error.ts";
+import { pauseUntil } from "./shift-over.ts";
+import { amountOr } from "./spending.ts";
 import type { StepLog, StepLogEntry } from "./step-log.ts";
 import { safeTitle } from "./text.ts";
 import type { RunTirion } from "./tirion.ts";
@@ -25,6 +27,8 @@ export interface FixerOptions {
   /** Makes the lockfile of a package job in the container. */
   lockfiles?: LockfileMaker;
   clock?: Clock;
+  /** The shift's end time. A pause that would last longer ends there with a ShiftOver. */
+  endsAt?: Date;
 }
 
 /** What is going on for a job right now. No file means nothing is. */
@@ -46,6 +50,7 @@ function taskText({ job, feedback, brief }: FixRequest): string {
     "",
     "Rules:",
     "- Only edit files in this folder. Do not install packages, do not run tests and do not commit; that is done for you.",
+    "- There is no shell. Use only your tools for reading and editing files.",
     "- Do not change anything in .github, any SonarQube settings or any quality gate setting.",
     "- Fix the problem itself. Do not hide it with NOSONAR or a similar comment, or by disabling, deleting or weakening tests.",
     ...(feedback === null
@@ -60,8 +65,18 @@ function commitMessage({ job, attempt }: FixRequest): string {
   return `${safeTitle(job.title)}\n\nNightShift-Job: ${job.id}\nNightShift-Attempt: ${attempt}\n`;
 }
 
+/** Tirion's own estimate at list prices, or null if it gave none. */
+function costOf(report: TirionReport): number | null {
+  const { turn } = (report["usage"] ?? {}) as { turn?: { estimated_usd_micros?: unknown } | null };
+  const micros = amountOr(turn?.estimated_usd_micros);
+  return micros === null ? null : micros / 1_000_000;
+}
+
 function runData(run: TirionRun, report: TirionReport): Record<string, unknown> {
   return {
+    agent: "fixer",
+    timedOut: run.timedOut,
+    estimatedUsd: costOf(report),
     exitCode: run.exitCode,
     durationMs: run.durationMs,
     usage: report["usage"] ?? null,
@@ -71,7 +86,7 @@ function runData(run: TirionRun, report: TirionReport): Record<string, unknown> 
 }
 
 export function createFixer(options: FixerOptions): Fixer {
-  const { worktrees, runTirion, log, stateFolder, waitSeconds, lockfiles, clock = systemClock } = options;
+  const { worktrees, runTirion, log, stateFolder, waitSeconds, lockfiles, clock = systemClock, endsAt } = options;
   const fileOf = (jobId: string) => path.join(stateFolder, `${jobId}.json`);
   const remember = (jobId: string, activity: Activity) => writeFileAtomic(fileOf(jobId), JSON.stringify(activity));
   const forget = (jobId: string) => rm(fileOf(jobId), { force: true });
@@ -90,7 +105,7 @@ export function createFixer(options: FixerOptions): Fixer {
     } else if (activity?.kind === "paused") {
       const { until, reason } = activity;
       await report(request, { event: "paused", detail: reason, data: { until } });
-      await sleepUntil(new Date(until), clock);
+      await pauseUntil(new Date(until), clock, endsAt);
       await report(request, { event: "resumed" });
     }
   };
@@ -99,6 +114,7 @@ export function createFixer(options: FixerOptions): Fixer {
     const runId = randomUUID();
     // Saved before the start, so there is no moment in which Tirion runs without a trace of it on disk.
     await remember(request.job.id, { kind: "running", runId });
+    await report(request, { event: "asked", data: { agent: "fixer" } });
     const run = await runTirion({ worktreePath: worktree.path, text: taskText(request), runId });
     const result = parseReport(run.stdout);
     const outcome = classify(run, result, clock.now());

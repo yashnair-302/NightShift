@@ -7,6 +7,7 @@ import type { Message, ModelProvider, ModelUsage } from "@future-agi/omega-core"
 import { findUsageLimit, isServiceTrouble, isSetupTrouble, lastLines, parseReport } from "./outcome.ts";
 import { cleanEnvironment } from "./program.ts";
 import { SetupError } from "./setup-error.ts";
+import { amountOr } from "./spending.ts";
 import { TemporaryProblem } from "./temporary-problem.ts";
 
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
@@ -107,21 +108,26 @@ function textOf({ content }: Message): string {
 const isInstruction = ({ role }: Message): boolean => role === "system" || role === "developer";
 
 /** An Omega model provider that answers with Claude Code on the signed-in plan. It is text only and has no tools. */
-export function createClaudeProvider(options: ClaudeOptions): ModelProvider {
+export function createClaudeProvider(options: ClaudeOptions): ModelProvider & { lastCostUsd: () => number | null } {
   const { now = () => new Date(), timeLimitSeconds } = options;
+  let lastCostUsd: number | null = null;
   return {
+    lastCostUsd: () => lastCostUsd,
     id: `claude-code:${options.model}`,
     supports: ["text"],
     async generate({ messages }) {
       const instructions = messages.filter(isInstruction).map(textOf).join("\n\n");
       const task = messages.filter((message) => !isInstruction(message)).map(textOf).join("\n\n");
+      lastCostUsd = null;
       const emptyFolder = await mkdtemp(path.join(tmpdir(), "nightshift-agent-"));
       try {
         const run = await runClaude(options, instructions, task, emptyFolder);
+        const report = parseReport(run.stdout);
+        // A failed run costs something too, so this comes before every check.
+        lastCostUsd = amountOr(report["total_cost_usd"]);
         if (run.timedOut) {
           throw new Error(`Claude Code ran past its time limit of ${timeLimitSeconds} seconds and was stopped.`);
         }
-        const report = parseReport(run.stdout);
         if (run.exitCode !== 0 || report["is_error"] === true) {
           throw failureOf(run, report["result"], now());
         }

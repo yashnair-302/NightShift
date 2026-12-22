@@ -6,6 +6,7 @@ import type { Job } from "./job.ts";
 import type { Queue } from "./queue.ts";
 import { ScanNotReady, type Base, type ScoutResult } from "./scout.ts";
 import { SetupError } from "./setup-error.ts";
+import { endsWork } from "./shift-over.ts";
 import type { StepLog, StepLogEntry } from "./step-log.ts";
 
 const MINUTE_MS = 60_000;
@@ -56,6 +57,12 @@ export interface ShiftOptions {
   /** The pull request recheck at the end of the shift. */
   recheck: () => Promise<void>;
   idleWaitSeconds: number;
+  /** Says that the spending cap is reached, or undefined while it is not. */
+  whyCapped?: () => string | undefined;
+  /** Logs how much debt there is. It must not throw. */
+  countDebt?: (at: "start" | "end") => Promise<void>;
+  /** How long nothing ran before a restart of the same shift, or null for a new one. */
+  goneMs?: number | null;
   /** Prints one line for a person. */
   say?: (line: string) => void;
 }
@@ -75,7 +82,7 @@ function describeResult(result: Extract<JobResult, { finished: true }>): string 
 
 /** Runs the scouts, the foreman and the jobs, one at a time, until the end time. */
 export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
-  const { until, clock, log, scouts, queue, say = () => {} } = options;
+  const { until, clock, log, scouts, queue, say = () => {}, whyCapped = () => undefined, countDebt = async () => {}, goneMs = null } = options;
   const report: ShiftReport = { ran: [], merged: [] };
   const last: { debt?: { commit: string; result: ScoutResult } | undefined; deps?: { commit: string; result: DependencyScoutResult } | undefined } = {};
   /** Jobs that stopped with an error. They are not queued again before the next wait, so that none runs in a tight loop. */
@@ -93,7 +100,7 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     try {
       return await work();
     } catch (error) {
-      if (error instanceof SetupError && !(error instanceof ScanNotReady)) {
+      if (endsWork(error) || (error instanceof SetupError && !(error instanceof ScanNotReady))) {
         throw error;
       }
       await note({ step: "shift", event: "failed", detail: `${name}: ${(error as Error).message}` });
@@ -137,6 +144,19 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     return waitsForScan;
   };
 
+  /** The cap and the end time may stop a scan in the middle. What the queue held before then stays. */
+  const scanUnlessEnded = async (): Promise<boolean> => {
+    try {
+      return await scan();
+    } catch (error) {
+      if (!endsWork(error)) {
+        throw error;
+      }
+      await note({ step: "shift", event: "unfinished", detail: `looking for work: ${error.message}` });
+      return true;
+    }
+  };
+
   const run = async (job: Job): Promise<void> => {
     await note({ step: "shift", event: "started", detail: `job ${job.id}` });
     let result: JobResult;
@@ -147,6 +167,11 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
         throw error;
       }
       result = { finished: false, jobId: job.id, error: (error as Error).message, stopsCrew: false };
+    }
+    if (!result.finished && result.shiftOver) {
+      // It stays the running job of the queue, so the next shift continues it first.
+      await note({ step: "shift", event: "unfinished", detail: `job ${job.id}: ${result.error}` });
+      return;
     }
     report.ran.push(job.id);
     if (result.finished) {
@@ -166,22 +191,37 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     await note({ step: "shift", event: "failed", detail: `job ${job.id}: ${result.error}` });
   };
 
+  if (goneMs !== null) {
+    await note({
+      step: "shift", event: "restarted", detail: `the shift was started again, ${Math.round(goneMs / MINUTE_MS)} minutes after its last sign of life`, data: { goneMs },
+    });
+  }
   await note({ step: "shift", event: "started", detail: `the shift runs until ${until.toISOString()}` });
+  await countDebt("start");
   let scanNeeded = true;
   let waitsForScan = false;
   while (!isOver()) {
     let next = await queue.next();
     let justScanned = false;
-    // A job that was running when the process died continues first.
+    // A job that was running when the process died continues first, also at the cap, as it would have without the crash.
+    const capped = next?.status === "running" ? undefined : whyCapped();
+    if (capped !== undefined) {
+      await note({ step: "shift", event: "cap", detail: `${capped}, so no new job starts and no model is asked until the end time`, data: { until: until.toISOString() } });
+      await sleepUntil(until, clock);
+      break;
+    }
     if (next?.status !== "running" && (scanNeeded || waitsForScan)) {
-      waitsForScan = await scan();
+      waitsForScan = await scanUnlessEnded();
+      if (isOver() || whyCapped() !== undefined) {
+        continue;
+      }
       [scanNeeded, justScanned] = [false, true];
       next = await queue.next();
     }
     if (next === undefined) {
       if (justScanned) {
         const wake = new Date(Math.min(clock.now().getTime() + options.idleWaitSeconds * 1_000, until.getTime()));
-        await note({ step: "shift", event: "waiting", detail: `nothing to do, so it looks again at ${wake.toISOString()}` });
+        await note({ step: "shift", event: "waiting", detail: `nothing to do, so it looks again at ${wake.toISOString()}`, data: { until: wake.toISOString() } });
         await sleepUntil(wake, clock);
         resting.clear();
       }
@@ -202,6 +242,7 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
   } catch (error) {
     await note({ step: "shift", event: "failed", detail: `the pull request recheck: ${(error as Error).message}` });
   }
+  await countDebt("end");
   await note({ step: "shift", event: "finished", detail: `${report.ran.length} jobs ran, ${report.merged.length} merged` });
   return report;
 }

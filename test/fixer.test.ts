@@ -89,8 +89,8 @@ test("a good run is committed, and Tirion got the right arguments, task and vari
   const [run] = await recorded();
   expect(run!.args).toEqual([
     "--prompt", expect.stringContaining("Complete the task given on stdin"),
-    "--cd", worktreePath, "--access", "workspace", "--prompt-permission-mode", "fail-on-ask", "--timeout", "60",
-    "--format", "result-json",
+    "--cd", worktreePath, "--access", "workspace", "--prompt-permission-mode", "fail-on-ask",
+    "--deny-tool", "shell", "--timeout", "60", "--format", "result-json",
     "--build-base-model", "claude-sonnet-5-5", "--reasoning-effort", "medium",
   ]);
   expect(run!.env["TIRION_BUILD_PROVIDER_PROFILE"]).toBe("claude_code");
@@ -102,6 +102,7 @@ test("a good run is committed, and Tirion got the right arguments, task and vari
 
   const log = await readStepLog(root);
   expect(log).toMatchObject([
+    { event: "asked", data: { agent: "fixer" } },
     { event: "tirion", detail: "success", data: { exitCode: 0, usage, stderr: "a note", durationMs: expect.any(Number) } },
     { event: "changed", data: { files: ["a.txt"] } },
   ]);
@@ -156,12 +157,12 @@ test("temporary problems are waited out, logged, and do not use up the attempt",
 
   const log = await readStepLog(root);
   expect(log.map(({ event }) => event)).toEqual([
-    "tirion", "paused", "resumed", "tirion", "paused", "resumed", "tirion", "changed",
+    "asked", "tirion", "paused", "resumed", "asked", "tirion", "paused", "resumed", "asked", "tirion", "changed",
   ]);
   expect(log.every(({ attempt }) => attempt === 1)).toBe(true);
-  expect(log[0]).toMatchObject({ data: { exitCode: 75, stderr: "connection lost" } });
-  expect(log[1]).toMatchObject({ data: { until: "2026-12-21T18:30:00.000Z" } });
-  expect(log[4]).toMatchObject({ detail: expect.stringContaining("quota exhausted") });
+  expect(log[1]).toMatchObject({ data: { exitCode: 75, stderr: "connection lost" } });
+  expect(log[2]).toMatchObject({ data: { until: "2026-12-21T18:30:00.000Z" } });
+  expect(log[6]).toMatchObject({ detail: expect.stringContaining("quota exhausted") });
 });
 
 test("a restart during a pause waits only for the rest of it", async () => {

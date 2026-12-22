@@ -2,6 +2,7 @@ import type { AskAgent } from "./agent.ts";
 import { SEVERITIES, type Job } from "./job.ts";
 import { LOCKFILE, MANIFEST } from "./lockfile.ts";
 import { SetupError } from "./setup-error.ts";
+import { endsWork } from "./shift-over.ts";
 import type { StepLog } from "./step-log.ts";
 import { withoutCodeBlock } from "./text.ts";
 
@@ -136,7 +137,7 @@ export async function orderJobs(jobs: readonly Job[], ask: AskAgent, log: StepLo
   try {
     answer = readOrder(await ask(data, LOGGED), plain);
   } catch (error) {
-    if (error instanceof SetupError) {
+    if (error instanceof SetupError || endsWork(error)) {
       throw error;
     }
     answer = `the agent failed: ${(error as Error).message}`;

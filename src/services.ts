@@ -2,6 +2,7 @@ import type { Clock } from "./clock.ts";
 import { createContainer, type Container } from "./docker.ts";
 import { createGit, type Git } from "./git.ts";
 import { createGitHub, GitHubRefusal, type GitHub } from "./github.ts";
+import type { Timer } from "./heartbeat.ts";
 import { createProgram } from "./program.ts";
 import { createRemote, type IsExpectedAddress, type Remote } from "./remote.ts";
 import type { Settings } from "./settings.ts";
@@ -17,6 +18,8 @@ export interface TestSeams {
   dockerArguments?: readonly string[];
   isExpectedAddress?: IsExpectedAddress;
   clock?: Clock;
+  /** Makes the heartbeat beat. */
+  timer?: Timer;
 }
 
 export interface Services {
@@ -27,7 +30,8 @@ export interface Services {
   patiently: Patiently;
 }
 
-export function createServices(settings: Settings, seams: TestSeams = {}): Services {
+/** With `endsAt`, the shift's end time, nothing here waits longer than that for a limit to reset. */
+export function createServices(settings: Settings, seams: TestSeams = {}, endsAt?: Date): Services {
   const { gitExecutable, targetRepo, githubRepo, baseBranch, ghExecutable, dockerExecutable, containerName, waitSeconds } = settings;
   const { isExpectedAddress, clock } = seams;
   const git = createGit(gitExecutable);
@@ -39,7 +43,7 @@ export function createServices(settings: Settings, seams: TestSeams = {}): Servi
       git, targetRepo, githubRepo, baseBranch, ...(isExpectedAddress === undefined ? {} : { isExpectedAddress }),
     }),
     container: createContainer(createProgram(dockerExecutable, seams.dockerArguments), containerName),
-    patiently: createPatience(clock),
+    patiently: createPatience(clock, endsAt),
   };
 }
 

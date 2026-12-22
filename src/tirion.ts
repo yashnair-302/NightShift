@@ -41,6 +41,8 @@ function argumentsFor(options: TirionOptions, { worktreePath, runId }: TirionTas
     "--cd", worktreePath,
     "--access", "workspace",
     "--prompt-permission-mode", "fail-on-ask",
+    // Refused at once, so that wanting a shell does not end the run as asking for one would.
+    "--deny-tool", "shell",
     "--timeout", String(options.timeLimitSeconds),
     "--format", "result-json",
     "--build-base-model", options.model,

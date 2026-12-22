@@ -13,6 +13,8 @@ export interface FakeAnswer {
   result?: string;
   isError?: boolean;
   exitCode?: number;
+  /** The estimated cost of the run; without it Claude Code names none. */
+  costUsd?: number;
   stderr?: string;
   /** Printed instead of the usual JSON. */
   stdout?: string;
@@ -44,7 +46,7 @@ if (plan.hang) {
   const usage = { input_tokens: 10, cache_read_input_tokens: 5, output_tokens: 3 };
   process.stderr.write(plan.stderr ?? "");
   process.stdout.write(plan.stdout ?? JSON.stringify({
-    type: "result", is_error: plan.isError ?? false, result: plan.result ?? "", usage,
+    type: "result", is_error: plan.isError ?? false, result: plan.result ?? "", usage, total_cost_usd: plan.costUsd,
   }));
   process.exitCode = plan.exitCode ?? 0;
 }
