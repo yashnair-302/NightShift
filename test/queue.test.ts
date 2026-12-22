@@ -1,6 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "vitest";
+import { DamagedCheckpoint } from "../src/checkpoint-store.ts";
 import type { Job } from "../src/job.ts";
 import { createFileQueue } from "../src/queue.ts";
 import { SetupError } from "../src/setup-error.ts";
@@ -50,6 +51,24 @@ test("a new plan replaces queued and skipped jobs, but keeps the running one fir
   await queue.plan([job("d"), job("b")], [{ job: job("a"), reason: "held" }]);
   expect(await statuses()).toEqual([["b", "running", null], ["d", "queued", null], ["a", "skipped", "held"]]);
   expect((await queue.next())?.job.id).toBe("b");
+});
+
+test("a job whose saved state cannot be read is held back with the reason, and other errors are thrown", async () => {
+  const file = path.join(await temporaryDirectory(), "queue.json");
+  const withError = (error: Error) => createFileQueue({ file, hasFinished: async (id) => (id === "a" ? Promise.reject(error) : false) });
+  const queue = withError(new DamagedCheckpoint("cannot be read"));
+  expect(await queue.plan([job("a"), job("b")], [])).toEqual({ queued: ["b"], finishedBefore: [] });
+  expect((await queue.entries()).map(({ job: { id }, status, reason }) => [id, status, reason])).toEqual([["b", "queued", null], ["a", "skipped", "cannot be read"]]);
+  await expect(withError(new Error("strange")).plan([job("a")], [])).rejects.toThrow("strange");
+});
+
+test("a queue keeps what a job repeats, and refuses one that is broken", async () => {
+  const { queue } = await setUp();
+  const repeats = { jobId: "a", baseCommit: "base-1" };
+  await queue.plan([{ ...job("a-r2"), repeats }], []);
+  expect((await queue.entries())[0]!.job.repeats).toEqual(repeats);
+  await queue.plan([{ ...job("a-r2"), repeats: { ...repeats, jobId: "" } }], []);
+  await expect(queue.entries()).rejects.toThrow("not a version 1 queue");
 });
 
 test("a job claimed outside a plan is added as running", async () => {

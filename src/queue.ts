@@ -1,9 +1,8 @@
-import { readFile } from "node:fs/promises";
-import { writeFileAtomic } from "./atomic-file.ts";
+import { readText, writeFileAtomic } from "./atomic-file.ts";
+import { DamagedCheckpoint } from "./checkpoint-store.ts";
 import { systemClock, type Clock } from "./clock.ts";
 import type { HeldJob } from "./foreman.ts";
-import { assertJobId, cleanJob, isPackageChange, isReplacedPull, type Job } from "./job.ts";
-import { unlessMissing } from "./paths.ts";
+import { assertJobId, cleanJob, isPackageChange, isRepeatedJob, isReplacedPull, type Job } from "./job.ts";
 import type { JobQueue } from "./ports.ts";
 import { SetupError } from "./setup-error.ts";
 
@@ -28,7 +27,7 @@ export interface Queue extends JobQueue {
   entries(): Promise<QueueEntry[]>;
   /**
    * Puts the foreman's order in the queue. What was queued or skipped before is replaced; running and finished jobs
-   * stay as they are, and a finished job is never queued again.
+   * stay as they are, and a finished job is never queued again. A job whose saved state cannot be read is held back.
    */
   plan(order: readonly Job[], held: readonly HeldJob[]): Promise<PlanResult>;
   /** The running job first, so that it continues after a crash; else the first queued one. */
@@ -39,28 +38,28 @@ export interface Queue extends JobQueue {
 
 export interface QueueOptions {
   file: string;
-  /** Whether a job finished, also in an earlier night, as its checkpoint says. */
+  /** Whether a job finished, also in an earlier night, as its checkpoint says. Throws a DamagedCheckpoint if nobody knows. */
   hasFinished: (jobId: string) => Promise<boolean>;
   clock?: Clock;
 }
 
 function isEntry(value: unknown): value is QueueEntry {
   const { job, status, reason, updatedAt } = (value ?? {}) as Record<string, unknown>;
-  const { id, title, instructions, package: change, replaces } = (job ?? {}) as Record<string, unknown>;
+  const { id, title, instructions, package: change, replaces, repeats } = (job ?? {}) as Record<string, unknown>;
   try {
     assertJobId(id as string);
   } catch {
     return false;
   }
   return typeof title === "string" && typeof instructions === "string" && (change === undefined || isPackageChange(change))
-    && (replaces === undefined || isReplacedPull(replaces))
+    && (replaces === undefined || isReplacedPull(replaces)) && (repeats === undefined || isRepeatedJob(repeats))
     && STATUSES.includes(status as QueueStatus) && (reason === null || typeof reason === "string") && typeof updatedAt === "string";
 }
 
 /** One file on disk, always replaced in one move, so a crash leaves the old queue or the new one. */
 export function createFileQueue({ file, hasFinished, clock = systemClock }: QueueOptions): Queue {
   const load = async (): Promise<QueueEntry[]> => {
-    const text = await unlessMissing(readFile(file, "utf8"));
+    const text = await readText(file);
     if (text === undefined) {
       return [];
     }
@@ -92,6 +91,18 @@ export function createFileQueue({ file, hasFinished, clock = systemClock }: Queu
     await save(found === undefined ? [...entries, updated] : entries.map((one) => (one === found ? updated : one)));
   };
 
+  /** Whether it finished, or why nobody can say. */
+  const standingOf = async (jobId: string): Promise<boolean | string> => {
+    try {
+      return await hasFinished(jobId);
+    } catch (error) {
+      if (error instanceof DamagedCheckpoint) {
+        return error.message;
+      }
+      throw error;
+    }
+  };
+
   return {
     entries: load,
 
@@ -102,15 +113,13 @@ export function createFileQueue({ file, hasFinished, clock = systemClock }: Queu
       const queued: QueueEntry[] = [];
       const skipped: QueueEntry[] = [];
       const finishedBefore: string[] = [];
-      for (const [list, jobs, status] of [[queued, order, "queued"], [skipped, held.map(({ job }) => job), "skipped"]] as const) {
-        for (const job of jobs) {
-          const wasFinished = stays.some((one) => one.job.id === job.id && one.status === "finished") || (await hasFinished(job.id));
-          if (wasFinished) {
-            finishedBefore.push(job.id);
-          } else if (!staying.has(job.id)) {
-            const reason = status === "skipped" ? held.find((one) => one.job === job)!.reason : null;
-            list.push(entry(job, status, reason));
-          }
+      for (const { job, reason } of [...order.map((one) => ({ job: one, reason: null })), ...held]) {
+        const standing = stays.some((one) => one.job.id === job.id && one.status === "finished") || (await standingOf(job.id));
+        if (standing === true) {
+          finishedBefore.push(job.id);
+        } else if (!staying.has(job.id)) {
+          const why = typeof standing === "string" ? standing : reason;
+          (why === null ? queued : skipped).push(entry(job, why === null ? "queued" : "skipped", why));
         }
       }
       await save([...stays, ...queued, ...skipped]);

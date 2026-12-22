@@ -44,7 +44,7 @@ const found = (debt: Partial<NonNullable<Found["debt"]>> = {}, deps: Partial<Non
 type Moment = "before comment" | "after comment" | "before close" | "after close";
 
 /** `pulls` says how each pull request differs from an open one without a conflict. */
-async function setUp(records: JobRecord[], pulls: Record<number, Partial<PullRequest>> = {}) {
+async function setUp(records: JobRecord[], pulls: Record<number, Partial<PullRequest>> = {}, { damaged = [], merges = {} }: { damaged?: string[]; /** The merge commits that each base commit holds. */ merges?: Record<string, string[]> } = {}) {
   const root = await temporaryDirectory();
   const github = { pulls, comments: {} as Record<number, string[]>, reads: 0, dieAt: undefined as Moment | undefined, onComment: () => {}, failure: undefined as Error | undefined };
   const written: StepLogEntry[] = [];
@@ -63,7 +63,8 @@ async function setUp(records: JobRecord[], pulls: Record<number, Partial<PullReq
   };
   const jobOf = (number: number): string => records.find(({ checkpoint }) => JSON.stringify(checkpoint).includes(`"prNumber":${number},`))?.job.id ?? "none";
   const start = () => createRebuilds({
-    checkpoints: { list: async () => [...records] },
+    checkpoints: { list: async () => [...records], damaged: async () => damaged.map((jobId) => ({ jobId, reason: "broken" })) },
+    contains: async (commit, base) => merges[base]?.includes(commit) === true,
     github: {
       async read(number) {
         github.reads += 1;
@@ -168,7 +169,7 @@ describe("planning", () => {
   test("while GitHub does not know the conflict yet, a newer update of the same package waits", async () => {
     const { rebuilds, github } = await setUp([finished(ready(OLD, 1))], { 1: { mergeable: null } });
     const scouts = found({}, { jobs: [packageJob("deps-left-pad-1-4-0", "1.4.0")] });
-    expect(await rebuilds.plan("base-2", scouts)).toEqual({ jobs: [], covered: new Set(["deps-left-pad-1-4-0"]) });
+    expect(await rebuilds.plan("base-2", scouts)).toEqual({ jobs: [], covered: new Set(["deps-left-pad-1-4-0"]), neverAgain: [] });
     github.pulls[1] = CONFLICT;
     expect((await rebuilds.plan("base-2", scouts)).jobs).toHaveLength(1);
   });
@@ -191,7 +192,7 @@ describe("planning", () => {
     const second = replacing(packageJob(`${OLD.id}-r2`, "1.4.0"), OLD, 1);
     const { rebuilds, github } = await setUp([finished(ready(OLD, 1)), finished(ready(second, 2, { baseCommit: "base-2" }))], { 1: { isOpen: false }, 2: {} });
     const scouts = found({}, { jobs: [packageJob("deps-left-pad-1-4-0", "1.4.0")] });
-    expect(await rebuilds.plan("base-3", scouts)).toEqual({ jobs: [], covered: new Set(["deps-left-pad-1-4-0"]) });
+    expect(await rebuilds.plan("base-3", scouts)).toEqual({ jobs: [], covered: new Set(["deps-left-pad-1-4-0"]), neverAgain: [] });
     github.pulls[2] = CONFLICT;
     expect((await rebuilds.plan("base-4", scouts)).jobs).toMatchObject([{ id: `${OLD.id}-r3`, replaces: { jobId: second.id, number: 2 } }]);
   });
@@ -220,6 +221,137 @@ describe("planning", () => {
     github.failure = new ShiftOver("the shift ended");
     await expect(rebuilds.settle()).resolves.toBeUndefined();
     await expect(rebuilds.plan("base-2", found())).rejects.toThrow(ShiftOver);
+  });
+});
+
+describe("finished work that the scouts find again", () => {
+  const again = (job: Job, earlier: Job, baseCommit = "base-2"): Job => ({ ...job, repeats: { jobId: earlier.id, baseCommit } });
+  const MERGED: Partial<PullRequest> = { isOpen: false, isMerged: true, mergeable: null, mergeCommit: "merge-1" };
+  const CLOSED: Partial<PullRequest> = { isOpen: false };
+  const DEBT_AGAIN = found({ jobs: [DEBT] });
+
+  test("gets a new job if the last one was parked without a pull request and the base has a new commit", async () => {
+    const { rebuilds } = await setUp([finished(parkedWithout(DEBT, "out of time", "base-1"))]);
+    expect(await rebuilds.plan("base-1", DEBT_AGAIN)).toMatchObject({ jobs: [], neverAgain: [] });
+    const { jobs, covered } = await rebuilds.plan("base-2", DEBT_AGAIN);
+    expect(jobs).toEqual([{ ...DEBT, id: "debt-a-r2", repeats: { jobId: "debt-a", baseCommit: "base-2" } }]);
+    expect([...covered]).toEqual(["debt-a"]);
+    expect((await rebuilds.plan("base-3", found())).jobs).toEqual([]);
+  });
+
+  test("gets three jobs at most, and then the reason is told", async () => {
+    const second = again(debtJob("debt-a-r2"), DEBT);
+    const third = again(debtJob("debt-a-r3"), second, "base-3");
+    const two = [finished(parkedWithout(DEBT, "x", "base-1")), finished(parkedWithout(second))];
+    const { start, records } = await setUp(two);
+    expect((await start().plan("base-2", DEBT_AGAIN)).jobs).toEqual([]);
+    expect((await start().plan("base-3", DEBT_AGAIN)).jobs).toMatchObject([{ id: "debt-a-r3", repeats: { jobId: "debt-a-r2" } }]);
+    records.push(finished(parkedWithout(third, "x", "base-3")));
+    expect(await start().plan("base-4", DEBT_AGAIN)).toMatchObject({
+      jobs: [], neverAgain: [{ id: "debt-a", title: "debt-a", why: "3 jobs for this work ended without a pull request" }],
+    });
+  });
+
+  test.each<[string, Partial<JobState>, Partial<PullRequest>]>([
+    ["the crew", { outcome: "merged", mergeCommit: "merge-1" }, {}],
+    ["a person", {}, MERGED],
+  ])("gets a new job after a merge by %s, but only on a base commit that holds the merge", async (_name, state, pull) => {
+    const { rebuilds } = await setUp([finished(ready(DEBT, 1, state))], { 1: pull }, { merges: { "base-3": ["merge-1"] } });
+    expect(await rebuilds.plan("base-2", DEBT_AGAIN)).toMatchObject({ jobs: [], neverAgain: [] });
+    expect((await rebuilds.plan("base-3", DEBT_AGAIN)).jobs).toMatchObject([{ id: "debt-a-r2", repeats: { jobId: "debt-a", baseCommit: "base-3" } }]);
+  });
+
+  test("is counted anew after a merge", async () => {
+    const second = again(debtJob("debt-a-r2"), DEBT);
+    const third = again(debtJob("debt-a-r3"), second);
+    const before = [finished(parkedWithout(DEBT, "x", "base-1")), finished(parkedWithout(second)), finished(ready(third, 1))];
+    const { rebuilds } = await setUp(before, { 1: MERGED }, { merges: { "base-4": ["merge-1"] } });
+    expect((await rebuilds.plan("base-4", DEBT_AGAIN)).jobs).toMatchObject([{ id: "debt-a-r4", repeats: { jobId: "debt-a-r3" } }]);
+  });
+
+  test("never gets one while a pull request is open, or after a person closed it", async () => {
+    const open = await setUp([finished(ready(DEBT, 1))]);
+    expect(await open.rebuilds.plan("base-2", DEBT_AGAIN)).toMatchObject({ jobs: [], neverAgain: [] });
+    const closed = await setUp([finished(ready(DEBT, 1))], { 1: CLOSED });
+    for (const base of ["base-2", "base-3"]) {
+      expect(await closed.rebuilds.plan(base, DEBT_AGAIN)).toMatchObject({
+        jobs: [], neverAgain: [{ id: "debt-a", why: "a person closed its pull request, and a closed one stays closed" }],
+      });
+    }
+    expect((await closed.rebuilds.plan("base-4", found())).neverAgain).toEqual([]);
+  });
+
+  test("never gets one while an older pull request of the same work is still open", async () => {
+    const second = replacing(debtJob("debt-a-r2"), DEBT, 1);
+    const records = [finished(ready(DEBT, 1)), finished(ready(second, 2, { baseCommit: "base-2" }))];
+    const merges = { "base-3": ["merge-1"] };
+    const open = await setUp(records, { 2: MERGED }, { merges });
+    expect((await open.rebuilds.plan("base-3", DEBT_AGAIN)).jobs).toEqual([]);
+    const replaced = await setUp(records, { 1: CLOSED, 2: MERGED }, { merges });
+    expect((await replaced.rebuilds.plan("base-3", DEBT_AGAIN)).jobs).toMatchObject([{ id: "debt-a-r3", repeats: { jobId: "debt-a-r2" } }]);
+  });
+
+  test("a newer version of a package is other work, so the scout's own job for it is left alone", async () => {
+    const { rebuilds } = await setUp([finished(ready(OLD, 1))], { 1: CLOSED });
+    const newer = packageJob("deps-left-pad-1-4-0", "1.4.0");
+    expect(await rebuilds.plan("base-2", found({}, { jobs: [newer] }))).toEqual({ jobs: [], covered: new Set(), neverAgain: [] });
+  });
+
+  test("a job that merged and conflicts in its next round is rebuilt, and both kinds share one row of ids", async () => {
+    const second = again(debtJob("debt-a-r2"), DEBT);
+    const { rebuilds, records, github } = await setUp([finished(ready(DEBT, 1)), finished(ready(second, 2, { baseCommit: "base-2" }))], { 1: MERGED, 2: CONFLICT });
+    expect((await rebuilds.plan("base-3", DEBT_AGAIN)).jobs).toMatchObject([{ id: "debt-a-r3", replaces: { jobId: "debt-a-r2", number: 2 } }]);
+    records.push(finished(ready(replacing(debtJob("debt-a-r3"), second, 2, "base-3"), 3, { baseCommit: "base-3" })));
+    await rebuilds.settle();
+    expect(github.comments).toEqual({ 2: [commentFor(3)] });
+  });
+
+  test("a kill at any moment never makes two jobs for the same work", async () => {
+    const { start, records } = await setUp([finished(parkedWithout(DEBT, "x", "base-1"))]);
+    const planned = async (base: string) => (await start().plan(base, DEBT_AGAIN)).jobs;
+    // Killed after the plan and before the start: the same id again, also on a newer base.
+    const [job] = await planned("base-2");
+    expect((await planned("base-2")).map(({ id }) => id)).toEqual([job!.id]);
+    expect((await planned("base-3")).map(({ id }) => id)).toEqual([job!.id]);
+    // Killed at any step of the job: it continues as it was saved.
+    records.push(unfinished(job!));
+    expect(await planned("base-3")).toEqual([job]);
+    // Killed right after its end, before the queue knew.
+    records[1] = finished(parkedWithout(job!, "x", "base-2"));
+    expect(await planned("base-2")).toEqual([]);
+    records[1] = finished(ready(job!, 2, { baseCommit: "base-2" }));
+    expect(await planned("base-3")).toEqual([]);
+  });
+
+  test("the plan follows a job that ended meanwhile, without a new base commit", async () => {
+    const { rebuilds, records } = await setUp([finished(parkedWithout(DEBT, "x", "base-1"))]);
+    const [job] = (await rebuilds.plan("base-2", DEBT_AGAIN)).jobs;
+    records.push(finished(parkedWithout(job!)));
+    expect((await rebuilds.plan("base-2", DEBT_AGAIN)).jobs).toEqual([]);
+  });
+});
+
+describe("a saved state that cannot be read", () => {
+  const second = replacing(debtJob("debt-a-r2"), DEBT, 1);
+
+  test.each<[string, JobRecord[], string]>([
+    ["the rebuild", [finished(ready(DEBT, 1))], "debt-a-r2"],
+    ["the first job", [finished(ready(second, 2, { baseCommit: "base-2" }))], "debt-a"],
+  ])("of %s holds back that work, and only that", async (_name, records, damaged) => {
+    const other = ready(OLD, 7);
+    const { rebuilds } = await setUp([...records, finished(other)], { 1: CONFLICT, 2: CONFLICT, 7: CONFLICT }, { damaged: [damaged] });
+    const { jobs, covered } = await rebuilds.plan("base-3", found({ jobs: [DEBT] }, { jobs: [OLD] }));
+    expect(jobs.map(({ id }) => id)).toEqual([`${OLD.id}-r2`]);
+    expect(covered.has("debt-a")).toBe(true);
+  });
+
+  test("an unexpected error in one piece of work does not stop the others", async () => {
+    const broken = { ...finished(ready(DEBT, 1)), checkpoint: { state: { nodes: { log: { content: { prNumber: 1 } } } } } as unknown as JobRecord["checkpoint"] };
+    const { rebuilds, written } = await setUp([broken, finished(ready(OLD, 7))], { 1: CONFLICT, 7: CONFLICT });
+    const { jobs, covered } = await rebuilds.plan("base-3", found({ jobs: [DEBT] }, { jobs: [OLD] }));
+    expect(jobs.map(({ id }) => id)).toEqual([`${OLD.id}-r2`]);
+    expect(covered.has("debt-a")).toBe(true);
+    expect(written.some(({ event }) => event === "failed")).toBe(true);
   });
 });
 

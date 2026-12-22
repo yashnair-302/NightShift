@@ -1,6 +1,6 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { createFileCheckpointStore } from "./checkpoint-store.ts";
+import { readText } from "./atomic-file.ts";
+import { createFileCheckpointStore, type DamagedJob } from "./checkpoint-store.ts";
 import { FLAKY_FILE, readFlakyState } from "./flaky-check.ts";
 import { flakyFactsIn, type FlakyFacts } from "./flaky-story.ts";
 import { plainOrder } from "./foreman.ts";
@@ -11,7 +11,6 @@ import {
   type DebtCount, type Event, type Rejection, type RoleUse,
 } from "./log-story.ts";
 import { tryMerges, type MergeTry } from "./merge-order.ts";
-import { unlessMissing } from "./paths.ts";
 import type { PullRequestReport } from "./pull-request-watch.ts";
 import { READY } from "./pull-requests.ts";
 import { createFileQueue, type QueueEntry } from "./queue.ts";
@@ -20,7 +19,7 @@ import { describeReview, reviewOf } from "./review.ts";
 import type { Settings } from "./settings.ts";
 import { SetupError } from "./setup-error.ts";
 import { readShift, type ShiftRecord } from "./shift-record.ts";
-import type { Spent } from "./spending.ts";
+import { ASSUMED_PART, type Spent } from "./spending.ts";
 import { readLog, type LoggedEntry } from "./step-log.ts";
 import { finalStateOf } from "./workflow.ts";
 
@@ -72,6 +71,8 @@ export interface ReportFacts {
   /** When the pull requests were checked again, or null. */
   recheckedAt: string | null;
   parked: FinishedJob[];
+  /** Jobs that are held back, because their saved state cannot be read. */
+  damaged: DamagedJob[];
   merged: FinishedJob[];
   /** Pull requests of this shift that a person merged or closed. */
   decided: { job: Job; link: string; how: "merged" | "closed" }[];
@@ -87,6 +88,8 @@ export interface ReportFacts {
   roles: RoleUse[];
   spent: Spent;
   capReachedAt: string | null;
+  /** Whether the cap was only reached with an assumed amount for the runs of unknown cost. */
+  isCapAssumed: boolean;
   jobMs: number;
 }
 
@@ -96,7 +99,7 @@ interface Recheck {
 }
 
 export async function readJson(file: string): Promise<unknown> {
-  const text = await unlessMissing(readFile(file, "utf8"));
+  const text = await readText(file);
   try {
     return text === undefined ? undefined : (JSON.parse(text) as unknown);
   } catch {
@@ -166,6 +169,7 @@ function groupOfReason(reason: string): string {
     ["the agent", "left out by the debt scout, an AI model"],
     ["held back by the foreman", "held back by the foreman, an AI model, for a job on the same file"],
     ["stopped: ", "stopped with an error"],
+    ["its saved state cannot be read", "held back, because the saved state of the job cannot be read"],
   ];
   const known = groups.find(([start]) => reason.startsWith(start))?.[1];
   return known ?? (reason.includes("days old unless it fixes") ? "released too recently, or at an unknown time" : reason);
@@ -195,6 +199,12 @@ async function findLeftOut(stateFolder: string, entries: readonly LoggedEntry[],
       found.push({ name: job.id, reason: status === "queued" ? "still in the queue when the shift ended" : reason ?? "no reason given" });
     }
   }
+  // Work of finished jobs, as the latest plan decided. It is in no queue, so only the log knows.
+  const latestPlan = entries.findLast(({ step, event, data }) => step === "queue" && event === "finished" && data !== undefined);
+  const neverAgain = latestPlan?.data?.["neverAgain"];
+  for (const { title, why } of Array.isArray(neverAgain) ? (neverAgain as Record<string, unknown>[]) : []) {
+    found.push({ name: String(title), reason: String(why) });
+  }
   const groups = new Map<string, string[]>();
   for (const { name, reason } of found) {
     const group = groupOfReason(reason);
@@ -222,7 +232,8 @@ export async function collectFacts({ settings, stateFolder, runsFolder, git }: R
   const entries = await readLog(folder);
   const recheck = await readRecheck(folder);
   const queue = await createFileQueue({ file: path.join(stateFolder, "queue.json"), hasFinished: async () => false }).entries();
-  const records = await createFileCheckpointStore(stateFolder).list();
+  const checkpoints = createFileCheckpointStore(stateFolder);
+  const records = await checkpoints.list();
   const states = records.map(({ checkpoint }) => finalStateOf(checkpoint)).filter((state) => state !== undefined);
   const titles = new Map(records.map(({ job }) => [job.id, job.title]));
 
@@ -279,6 +290,7 @@ export async function collectFacts({ settings, stateFolder, runsFolder, git }: R
     open: ordered,
     recheckedAt: recheck?.time ?? null,
     parked: finished.filter(({ state }) => state.outcome === "parked" && state.prNumber === null),
+    damaged: await checkpoints.damaged(),
     merged: finished.filter(({ state }) => state.outcome === "merged"),
     decided,
     mergeOrder: await tryMerges(git, settings.targetRepo, baseIn(entries), ordered.map(({ job, commit }) => ({ id: job.id, commit }))),
@@ -297,6 +309,7 @@ export async function collectFacts({ settings, stateFolder, runsFolder, git }: R
     roles: useByRole(entries),
     spent: spentIn(entries),
     capReachedAt: entries.find(({ event }) => event === "cap")?.time ?? null,
+    isCapAssumed: entries.find(({ event }) => event === "cap")?.detail?.includes(ASSUMED_PART) === true,
     jobMs: jobTime(entries),
   };
 }

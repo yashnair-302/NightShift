@@ -62,7 +62,7 @@ function describeEnd({ record, stoppedBecause, lastSign }: ReportFacts): string 
 }
 
 function glance(facts: ReportFacts): string[] {
-  const { record, ranMs, finished, open, parked, merged, decided, spent, capReachedAt } = facts;
+  const { record, ranMs, finished, open, parked, merged, decided, spent, capReachedAt, isCapAssumed } = facts;
   const waiting = open.filter(({ isFromEarlierNight }) => !isFromEarlierNight).length;
   const earlier = open.length - waiting;
   return bullets([
@@ -72,7 +72,8 @@ function glance(facts: ReportFacts): string[] {
       decided.length === 0 ? "" : `, ${decided.length} already decided by a person`}.${
       earlier === 0 ? "" : ` From earlier nights, ${count(earlier, "pull request")} may still wait for you.`}`,
     `The models cost ${describeSpent(spent)}.`,
-    ...(capReachedAt === null ? [] : [`The spending cap was reached at ${localTime(capReachedAt)}, so no new job started after that.`]),
+    ...(capReachedAt === null ? [] : [`The spending cap was reached at ${localTime(capReachedAt)}, so no new job started after that.${
+      isCapAssumed ? " A part of the amount was assumed, for the runs with cost unknown." : ""}`]),
   ]);
 }
 
@@ -81,8 +82,8 @@ function describeOpen({ job, link, reasons, isFromEarlierNight }: OpenPull): str
   return `${describeJob(job, link)}${isFromEarlierNight ? ", from an earlier night" : ""}${why}`;
 }
 
-function needsYou({ open, parked, recheckedAt }: ReportFacts): string[] {
-  if (open.length + parked.length === 0) {
+function needsYou({ open, parked, damaged, recheckedAt }: ReportFacts): string[] {
+  if (open.length + parked.length + damaged.length === 0) {
     return ["Nothing needs you."];
   }
   const group = (name: string, lines: readonly string[]) => (lines.length === 0 ? [] : [`**${name}**`, "", ...foldRest(lines.map((line) => `- ${line}`)), ""]);
@@ -93,6 +94,7 @@ function needsYou({ open, parked, recheckedAt }: ReportFacts): string[] {
     ...group("Ready to merge", open.filter(isReady).map(describeOpen)),
     ...group("Look first", open.filter((pull) => !isReady(pull)).map(describeOpen)),
     ...group("Parked without a pull request", parked.map(({ state }) => `${describeJob(state.job, null)}: ${reasonText(state.parkReason ?? "no reason was saved")}`)),
+    ...group("Held back, with a file that cannot be read", damaged.map(({ jobId, reason }) => `\`${safeWords(jobId, LONGEST_TITLE)}\`: ${reasonText(reason)}`)),
   ].slice(0, -1);
 }
 

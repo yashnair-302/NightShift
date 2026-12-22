@@ -20,7 +20,10 @@ export interface AgentOptions {
   beforeAsking?: () => void;
 }
 
-export type AskAgent = (input: string, logged: Pick<StepLogEntry, "jobId" | "step" | "attempt">) => Promise<string>;
+/** `isUsable` says whether the asker can use an answer. Only an agent that remembers its answers needs it. */
+export type AskAgent = (
+  input: string, logged: Pick<StepLogEntry, "jobId" | "step" | "attempt">, isUsable?: (answer: string) => boolean,
+) => Promise<string>;
 
 /** One run of the model. What it did not report is null. */
 interface ModelRun {

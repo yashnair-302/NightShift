@@ -87,6 +87,9 @@ function describeFailure({ jobId, step, event, detail = "no reason given" }: Log
   if (event === "unfinished") {
     return jobId === "shift" ? `stopped by the end time or the cap: ${detail}` : undefined;
   }
+  if (event === "timeout") {
+    return `${jobId}: ${detail}`;
+  }
   if (event !== "failed") {
     return undefined;
   }

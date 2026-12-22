@@ -14,7 +14,7 @@ function withVerdict(state: JobState, verdict: Verdict): JobState {
 }
 
 function withCheck(state: JobState, name: "tests" | "skeptic", verdict: Verdict): JobState {
-  const checks = { ...state.checks, [name]: verdict.passed ? "passed" : "failed" };
+  const checks = { ...state.checks, [name]: verdict.passed ? "passed" : verdict.inWords ?? "failed" };
   return { ...withVerdict(state, verdict), checks };
 }
 
@@ -105,7 +105,7 @@ export function createSteps(ports: Ports): Record<StepName, Step> {
         : `Nothing, because it was rejected: ${result.reason}`;
       return { ...next, firstFailure: { ...firstFailure, secondTry } };
     },
-    tests: async (state) => withCheck(state, "tests", await ports.tests.run(changeOf(state))),
+    tests: async (state) => withCheck(state, "tests", await ports.tests.run(changeOf(state), state.attempt)),
     skeptic: async (state) => {
       const { review, ...verdict } = await ports.skeptic.review(changeOf(state), state.attempt);
       const earlier = (state.reviews ?? []).filter(({ attempt }) => attempt !== state.attempt);

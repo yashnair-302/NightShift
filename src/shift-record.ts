@@ -1,7 +1,6 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { writeFileAtomic } from "./atomic-file.ts";
-import { exists, unlessMissing } from "./paths.ts";
+import { readText, writeFileAtomic } from "./atomic-file.ts";
+import { exists } from "./paths.ts";
 import { SetupError } from "./setup-error.ts";
 import { readLog, type LoggedEntry } from "./step-log.ts";
 
@@ -39,7 +38,7 @@ function isRecord(value: unknown): value is ShiftRecord {
 
 export async function readShift(stateFolder: string): Promise<ShiftRecord | undefined> {
   const file = fileIn(stateFolder);
-  const text = await unlessMissing(readFile(file, "utf8"));
+  const text = await readText(file);
   if (text === undefined) {
     return undefined;
   }

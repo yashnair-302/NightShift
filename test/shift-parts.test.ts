@@ -2,19 +2,22 @@ import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
-import { createAgent, type AgentOptions } from "../src/agent.ts";
+import { createAgent, type AgentOptions, type AskAgent } from "../src/agent.ts";
 import { createFixer } from "../src/fixer.ts";
 import { HEARTBEAT_MS, startHeartbeat, systemTimer } from "../src/heartbeat.ts";
 import { useByRole } from "../src/log-story.ts";
 import { createPublicText } from "../src/public-text.ts";
 import { rememberAnswers, rememberForAnHour, withoutAges } from "../src/remembered.ts";
+import { debtJobId, scout } from "../src/scout.ts";
 import { CapReached, pauseUntil, ShiftOver } from "../src/shift-over.ts";
 import { finishShift, folderName, openShift, readShift } from "../src/shift-record.ts";
 import { createShiftWatch } from "../src/shift-watch.ts";
-import { createTally, describeSpent, dollars } from "../src/spending.ts";
+import type { SonarClient } from "../src/sonar.ts";
+import { createTally, describeSpent, dollars, whyCapped } from "../src/spending.ts";
 import { createFileStepLog, readLog, type StepLogEntry } from "../src/step-log.ts";
 import { createPatience, TemporaryProblem } from "../src/temporary-problem.ts";
 import type { TirionTask } from "../src/tirion.ts";
+import { askUntilUsable } from "../src/usable-answer.ts";
 import { fastClock } from "./fake-sonar.ts";
 import { readLines, temporaryDirectory } from "./helpers.ts";
 
@@ -135,6 +138,36 @@ describe("the spending", () => {
     expect(describeSpent({ usd, unknownRuns: 0 })).toBe(`${sum} (an estimate at list prices)`);
   });
 
+  test("assumes the average of the same agent's known runs for one without a cost, or a careful fixed amount", () => {
+    const tally = createTally();
+    const run = (agent: string, estimatedUsd: number | null, more: object = {}) => {
+      tally.add({ event: "asked", data: { agent } });
+      tally.add({ event: "agent", data: { agent, estimatedUsd, ...more } });
+    };
+    run("fixer", null);
+    run("skeptic", null);
+    expect(tally.assumedUsd()).toBeCloseTo(0.25);
+    run("fixer", 0.4);
+    run("fixer", 0.8);
+    expect(tally.assumedUsd()).toBeCloseTo(0.65);
+    // Two runs behind one question, of which one gave its cost.
+    run("skeptic", 0.1, { runs: 2, runsWithoutCost: 1 });
+    expect(tally.assumedUsd()).toBeCloseTo(0.6 + 0.2);
+    // A crash cut this one off.
+    tally.add({ event: "asked", data: { agent: "fixer" } });
+    tally.add({ event: "restarted" });
+    expect(tally.assumedUsd()).toBeCloseTo(1.2 + 0.2);
+    expect(tally.spent()).toEqual({ usd: 1.3, unknownRuns: 4 });
+  });
+
+  test("reaches the cap with an assumed part, and says so only if that part mattered", () => {
+    expect(whyCapped({ usd: 0.5, unknownRuns: 1 }, 0.4, 1)).toBeUndefined();
+    expect(whyCapped({ usd: 0.8, unknownRuns: 1 }, 0.2, 1)).toBe(
+      "the models cost about $0.80, plus 1 run with cost unknown (an estimate at list prices), and with $0.20 for the runs with cost unknown, which reaches the cap of $1.00; a part of that is assumed",
+    );
+    expect(whyCapped({ usd: 1, unknownRuns: 1 }, 0.2, 1)).not.toContain("assumed");
+  });
+
   test("goes on from the log of before a restart", async () => {
     const written: StepLogEntry[] = [];
     const earlier = [{ ...line({ event: "agent", data: { estimatedUsd: 2 } }), time: START.toISOString() }];
@@ -152,6 +185,9 @@ test("the watch says what is going on now", async () => {
     return watch.doing();
   };
   expect(watch.doing()).toBe("starting");
+  const waiting = createShiftWatch({ write: async () => {} }, [], () => later(12 * 60_000));
+  await waiting.log.write(line({ step: "tests", event: "paused", data: { waitsFor: "Docker or the container", since: START.toISOString() } }));
+  expect(waiting.doing()).toBe("paused since 2026-12-21T18:00:00.000Z, for 12 min, until Docker or the container answers again (job job-1, step tests, try 1)");
   expect(await after({})).toBe("job job-1, step fix, try 1");
   expect(await after({ event: "paused", data: { until: "later" } })).toBe("paused until later (job job-1, step fix, try 1)");
   expect(await after({ jobId: "shift", step: "shift", event: "heartbeat" })).toContain("paused until later");
@@ -314,7 +350,7 @@ describe("what is remembered", () => {
 
   test("an agent is asked again only when its facts changed", async () => {
     const ask = vi.fn(async (input: string) => `about ${input}`);
-    const remembered = rememberAnswers(ask, withoutAges);
+    const remembered = rememberAnswers(ask, fastClock(), withoutAges);
     const facts = (age: number, name = "x") => JSON.stringify({ name, ageInDays: age });
     for (let round = 0; round < 10; round += 1) {
       expect(await remembered("base-1")(facts(round), LOGGED)).toBe(`about ${facts(0)}`);
@@ -327,9 +363,58 @@ describe("what is remembered", () => {
 
   test("a question that failed is asked again", async () => {
     const ask = vi.fn(async () => "Answer").mockRejectedValueOnce(new Error("strange"));
-    const remembered = rememberAnswers(ask)();
+    const remembered = rememberAnswers(ask, fastClock())();
     await expect(remembered("x", LOGGED)).rejects.toThrow("strange");
     expect(await remembered("x", LOGGED)).toBe("Answer");
+  });
+
+  const isGood = (answer: string): boolean => answer.startsWith("good");
+
+  test("a refused answer is kept for 30 minutes only, and a usable one for good", async () => {
+    const clock = fastClock(START.getTime());
+    const answers = ["bad", "good"];
+    const ask = vi.fn(async () => answers.shift()!);
+    const remembered = rememberAnswers(ask, clock)();
+    expect(await remembered("x", LOGGED, isGood)).toBe("bad");
+    await clock.sleep(HOUR / 2 - 1);
+    expect(await remembered("x", LOGGED, isGood)).toBe("bad");
+    expect(ask).toHaveBeenCalledTimes(1);
+    await clock.sleep(1);
+    expect(await remembered("x", LOGGED, isGood)).toBe("good");
+    await clock.sleep(10 * HOUR);
+    expect(await remembered("x", LOGGED, isGood)).toBe("good");
+    expect(ask).toHaveBeenCalledTimes(2);
+  });
+
+  test("a corrected answer is kept for the first question, so it is not asked again", async () => {
+    const clock = fastClock(START.getTime());
+    const answers = ["bad", "good"];
+    const ask = vi.fn(async () => answers.shift()!);
+    const remembered = rememberAnswers(ask, clock)("base-1");
+    const read = (answer: string) => (isGood(answer) ? { answer } : "it was bad");
+    const useful: AskAgent = (input, logged) => remembered(input, logged, isGood);
+    expect(await askUntilUsable(useful, "x", LOGGED, read)).toEqual({ answer: "good" });
+    await clock.sleep(HOUR);
+    expect(await askUntilUsable(useful, "x", LOGGED, read)).toEqual({ answer: "good" });
+    expect(ask).toHaveBeenCalledTimes(2);
+  });
+
+  test("one bad moment costs a scout no more than half an hour", async () => {
+    const clock = fastClock(START.getTime());
+    const good = JSON.stringify({ decisions: [{ id: debtJobId("a.ts", "typescript:S7773"), decision: "keep", reason: "Small." }] });
+    const answers = ["Sorry", "Sorry", good];
+    const ask = vi.fn(async () => answers.shift()!);
+    const remembered = rememberAnswers(ask, clock);
+    const sonar = {
+      latestAnalysis: async () => ({ key: "1", commit: "base-1" }), openIssues: async () => [{ key: "1", file: "a.ts", rule: "typescript:S7773", type: "CODE_SMELL", line: 1, message: "m" }],
+    } as unknown as SonarClient;
+    const look = () => scout({ sonar, base: { commit: "base-1", files: new Map([["a.ts", "100644"]]) }, ask: remembered("base-1"), log: { write: async () => {} } });
+    await expect(look()).rejects.toThrow("invalid answer 2 times");
+    await clock.sleep(HOUR / 6);
+    await expect(look()).rejects.toThrow("invalid answer 2 times");
+    expect(ask).toHaveBeenCalledTimes(2);
+    await clock.sleep(HOUR / 3);
+    expect((await look()).jobs).toHaveLength(1);
   });
 
   test("npm is asked once an hour for the same commit", async () => {

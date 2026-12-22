@@ -1,3 +1,4 @@
+import { duration } from "./log-story.ts";
 import { createTally, type Spent } from "./spending.ts";
 import type { LoggedEntry, StepLog, StepLogEntry } from "./step-log.ts";
 
@@ -5,6 +6,8 @@ export interface ShiftWatch {
   /** Writes to the given log and keeps count on the way. */
   log: StepLog;
   spent(): Spent;
+  /** What the runs of unknown cost may have cost, for the cap alone. */
+  assumedUsd(): number;
   /** What is going on now, in words. */
   doing(): string;
 }
@@ -19,8 +22,12 @@ function placeOf({ jobId, step, attempt, event }: StepLogEntry): string {
   return jobId === step || jobId === "scout" ? step : `job ${jobId}, step ${step}, try ${attempt}`;
 }
 
-function describeNow(entry: StepLogEntry): string {
+function describeNow(entry: StepLogEntry, now: Date): string {
   const { event, data } = entry;
+  if (event === "paused" && typeof data?.["waitsFor"] === "string") {
+    const since = String(data["since"]);
+    return `paused since ${since}, for ${duration(now.getTime() - Date.parse(since))}, until ${data["waitsFor"]} answers again (${placeOf(entry)})`;
+  }
   const until = String(data?.["until"] ?? "an unknown time");
   if (event === "paused") {
     return `paused until ${until} (${placeOf(entry)})`;
@@ -32,21 +39,22 @@ function describeNow(entry: StepLogEntry): string {
 }
 
 /** Follows the log of a shift. `earlier` is what the log held before a restart, so that the sum goes on. */
-export function createShiftWatch(inner: StepLog, earlier: readonly LoggedEntry[] = []): ShiftWatch {
+export function createShiftWatch(inner: StepLog, earlier: readonly LoggedEntry[] = [], now: () => Date = () => new Date()): ShiftWatch {
   const tally = createTally();
   earlier.forEach((entry) => tally.add(entry));
-  let now = "starting";
+  let latest: StepLogEntry | undefined;
   return {
     log: {
       async write(entry) {
         tally.add(entry);
         if (entry.event !== "heartbeat") {
-          now = describeNow(entry);
+          latest = entry;
         }
         await inner.write(entry);
       },
     },
     spent: () => tally.spent(),
-    doing: () => now,
+    assumedUsd: () => tally.assumedUsd(),
+    doing: () => (latest === undefined ? "starting" : describeNow(latest, now())),
   };
 }

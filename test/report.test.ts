@@ -13,6 +13,7 @@ import { collectFacts } from "../src/report-facts.ts";
 import { localTime } from "../src/report.ts";
 import { checkParagraph } from "../src/reporter.ts";
 import { ShiftOver } from "../src/shift-over.ts";
+import { whyCapped } from "../src/spending.ts";
 import { finishShift, openShift } from "../src/shift-record.ts";
 import { createFileStepLog, type StepLogEntry } from "../src/step-log.ts";
 import { fastClock } from "./fake-sonar.ts";
@@ -263,6 +264,28 @@ test("a full night fills every section", async () => {
   expect(numbers).toContain("Average time per job, with its pauses: 5 min.");
 
   expect((await collectFacts(place)).open.map(({ job: { id } }) => id)[0]).toBe("deps-bad");
+});
+
+test("a job whose saved state cannot be read is named, and the rest of the report is there", async () => {
+  const { read, place } = await setUp({ states: [ready(job("debt-a"), 1)], recheck: [openReport(ready(job("debt-a"), 1))] });
+  await writeFile(path.join(place.stateFolder, "job-debt-b.json"), "{");
+  const needs = section(await read(), "Needs you");
+  expect(needs).toContain("**Ready to merge**");
+  expect(needs).toMatch(/\*\*Held back, with a file that cannot be read\*\*\n\n- `debt-b`: its saved state cannot be read/);
+});
+
+test("finished work that is never done again is left out, as the latest plan says", async () => {
+  const plan = (minute: number, titles: string[]): Line => [minute, {
+    step: "queue", event: "finished", data: { neverAgain: titles.map((title) => ({ id: title, title, why: "a person closed its pull request, and a closed one stays closed" })) },
+  }];
+  const { read } = await setUp({ lines: [plan(1, ["Fix old"]), plan(2, ["Fix a", "Fix b"])] });
+  expect(section(await read(), "Left out")).toBe("- 2: a person closed its pull request, and a closed one stays closed (Fix a, Fix b)");
+});
+
+test("a cap that was reached with an assumed amount says so", async () => {
+  const capped = async (detail: string) => section(await (await setUp({ lines: [[1, { event: "cap", detail }]] })).read(), "At a glance");
+  expect(await capped(whyCapped({ usd: 0.9, unknownRuns: 2 }, 0.4, 1)!)).toContain("A part of the amount was assumed");
+  expect(await capped(whyCapped({ usd: 1, unknownRuns: 2 }, 0.4, 1)!)).not.toContain("assumed");
 });
 
 test("every item that needs a person is in the report, with the ones after the first 15 folded", async () => {

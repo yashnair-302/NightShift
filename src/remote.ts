@@ -3,11 +3,16 @@ import { SetupError } from "./setup-error.ts";
 import { TemporaryProblem } from "./temporary-problem.ts";
 
 const NETWORK_LIMIT_MS = 5 * 60_000;
+/** For a look that is worth no long wait. */
+const QUICK_LIMIT_MS = 30_000;
 /** The errors below are recognised by their English words. */
 const ENGLISH = { LC_ALL: "C.UTF-8", LANGUAGE: "en" };
 
 const SIGN_IN_TROUBLE = /authentication failed|could not read (username|password)|permission denied|terminal prompts disabled|returned error: 40[13]/i;
 const NETWORK_TROUBLE = /could not resolve|failed to connect|couldn't connect|connection (was |timed |refused|reset|closed)|timed out|early eof|hung up|rpc failed|ssl_error|tls handshake|returned error: (429|5\d\d)/i;
+
+/** Another NightShift command, such as `scout`, fetches the same branch at this moment. */
+const LOCKED_REF = /cannot lock ref/i;
 
 export type IsExpectedAddress = (address: string, repo: string) => boolean;
 
@@ -34,6 +39,8 @@ export interface Remote {
   checkAddress(): Promise<void>;
   /** Fetches the base branch, without touching the owner's own branches, and returns its commit. */
   fetchBase(): Promise<string>;
+  /** One quick look at the base branch's commit on GitHub. It fetches nothing. */
+  peekBase(): Promise<string | undefined>;
   /** The commit of a branch on GitHub, or undefined if there is no such branch. */
   headOf(branch: string): Promise<string | undefined>;
   /** Pushes one commit, never by force. Returns why it was refused, or undefined if it worked. */
@@ -51,15 +58,15 @@ function explain(error: unknown): Error {
   if (SIGN_IN_TROUBLE.test(message)) {
     return new SetupError(`Git cannot sign in to GitHub. Run "gh auth setup-git", or sign in to git again. ${message}`);
   }
-  return NETWORK_TROUBLE.test(message) ? new TemporaryProblem(message) : (error as Error);
+  return NETWORK_TROUBLE.test(message) || LOCKED_REF.test(message) ? new TemporaryProblem(message) : (error as Error);
 }
 
 export function createRemote(options: RemoteOptions): Remote {
   const { git, targetRepo, githubRepo, baseBranch, isExpectedAddress = isGitHubAddress } = options;
   const run = (args: string[]) => git(args, { cwd: targetRepo });
-  const online = async (args: string[]): Promise<string> => {
+  const online = async (args: string[], timeLimitMs = NETWORK_LIMIT_MS): Promise<string> => {
     try {
-      return await git(args, { cwd: targetRepo, env: ENGLISH, timeLimitMs: NETWORK_LIMIT_MS });
+      return await git(args, { cwd: targetRepo, env: ENGLISH, timeLimitMs });
     } catch (error) {
       throw explain(error);
     }
@@ -79,6 +86,12 @@ export function createRemote(options: RemoteOptions): Remote {
     }
   };
 
+  const headOf = async (branch: string, timeLimitMs?: number): Promise<string | undefined> => {
+    const ref = `refs/heads/${branch}`;
+    const lines = (await online(["ls-remote", "origin", ref], timeLimitMs)).split(/\r?\n/);
+    return lines.map((line) => line.split("\t")).find(([, name]) => name === ref)?.[0];
+  };
+
   return {
     checkAddress,
     async fetchBase() {
@@ -96,11 +109,11 @@ export function createRemote(options: RemoteOptions): Remote {
       }
       return (await run(["rev-parse", "--verify", `${ref}^{commit}`])).trim();
     },
-    async headOf(branch) {
-      const ref = `refs/heads/${branch}`;
-      const lines = (await online(["ls-remote", "origin", ref])).split(/\r?\n/);
-      return lines.map((line) => line.split("\t")).find(([, name]) => name === ref)?.[0];
+    async peekBase() {
+      await checkAddress();
+      return headOf(baseBranch, QUICK_LIMIT_MS);
     },
+    headOf: (branch) => headOf(branch),
     async push(commit, branch) {
       if (branch === baseBranch) {
         throw new Error("The crew never pushes to the base branch.");

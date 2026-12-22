@@ -6,6 +6,7 @@ import { createClaudeProvider } from "./claude-provider.ts";
 import { systemClock } from "./clock.ts";
 import { createTestRunner } from "./container-tests.ts";
 import { createContainerFolders } from "./container-folder.ts";
+import { createContainerPatience } from "./container-wait.ts";
 import { runJob, startCrew, type JobResult } from "./crew.ts";
 import { createBaseTests } from "./base-tests.ts";
 import { countVulnerable, DEPENDENCY_SCOUT_INSTRUCTIONS, scoutDependencies, type FactsOptions } from "./dependency-scout.ts";
@@ -20,14 +21,15 @@ import { REPORTER_INSTRUCTIONS } from "./reporter.ts";
 import { CapReached } from "./shift-over.ts";
 import { finishShift, openShift } from "./shift-record.ts";
 import { createShiftWatch } from "./shift-watch.ts";
-import { describeSpent, dollars } from "./spending.ts";
+import { describeSpent, whyCapped as whyCappedAt } from "./spending.ts";
+import { lockState } from "./state-lock.ts";
 import { createFileQueue } from "./queue.ts";
 import { parseUntil, runShift, type ShiftReport, type ShiftScouts } from "./shift.ts";
 import { finalStateOf } from "./workflow.ts";
 import { createChangeReader, type ChangeReader } from "./diff.ts";
 import { createFixer } from "./fixer.ts";
 import { createGateCheck } from "./gate.ts";
-import { createGit, listFiles } from "./git.ts";
+import { containsCommit, createGit, listFiles } from "./git.ts";
 import type { JobQueue, Ports } from "./ports.ts";
 import { describeReport, watchPullRequests, type PullRequestReport } from "./pull-request-watch.ts";
 import { createPullRequests } from "./pull-requests.ts";
@@ -40,6 +42,7 @@ import { createSonarClient, readSonarToken } from "./sonar.ts";
 import { createFileStepLog, type StepLog } from "./step-log.ts";
 import { createStubPorts } from "./stub-ports.ts";
 import { createSummaries } from "./summary.ts";
+import { createTestRecords } from "./test-record.ts";
 import { createTirionRunner } from "./tirion.ts";
 import { createWorktrees } from "./worktrees.ts";
 
@@ -93,15 +96,20 @@ export function createPorts(options: RealPortOptions): Ports {
   const clock = seams.clock === undefined ? {} : { clock: seams.clock };
   const sonar = createSonarClient({ projectKey: sonarProjectKey, token: readSonarToken(), ...clock });
   const archives = path.join(stateFolder, "archives");
+  // Only a shift waits for a container that is away.
+  const inShift = endsAt === undefined ? {} : { endsAt, withContainer: createContainerPatience({ container, clock: seams.clock ?? systemClock, log, endsAt }) };
   const lockfiles = createLockfileMaker({ folders: createContainerFolders(container, archives), git, targetRepo, installTimeLimitSeconds });
   return {
     ...createStubPorts(),
     ...(queue === undefined ? {} : { queue }),
     worktrees,
     fixer: createFixer({
-      worktrees, runTirion, log, stateFolder: path.join(stateFolder, "fixer"), waitSeconds, lockfiles, ...clock, ...(endsAt === undefined ? {} : { endsAt }),
+      worktrees, runTirion, log, stateFolder: path.join(stateFolder, "fixer"), waitSeconds, lockfiles, ...clock, ...inShift,
     }),
     tests: createTestRunner({
+      ...inShift,
+      records: createTestRecords(path.join(stateFolder, "tests")),
+      log,
       container,
       git,
       targetRepo,
@@ -221,8 +229,23 @@ async function babysitCommand([settingsFile]: readonly string[], root: string, s
     throw new SetupError(USAGE);
   }
   const settings = await loadSettings(settingsFile);
-  const reports = await runBabysit({ settings, stateFolder: path.join(root, "state"), seams });
-  return reports.some(({ state }) => state === "unreadable") ? 1 : 0;
+  const stateFolder = path.join(root, "state");
+  const reports = await runBabysit({ settings, stateFolder, seams });
+  const damaged = await createFileCheckpointStore(stateFolder).damaged();
+  for (const { jobId, reason } of damaged) {
+    console.log(`${jobId}: ${reason}`);
+  }
+  return damaged.length > 0 || reports.some(({ state }) => state === "unreadable") ? 1 : 0;
+}
+
+/** Works with the state folder while no other process may. The lock is taken before any file is changed. */
+async function withLockedState<T>(stateFolder: string, seams: TestSeams, work: () => Promise<T>): Promise<T> {
+  const lock = await (seams.lockState ?? lockState)(stateFolder);
+  try {
+    return await work();
+  } finally {
+    await lock.release();
+  }
 }
 
 async function run([settingsFile, jobFile]: readonly string[], root: string, seams: TestSeams): Promise<number> {
@@ -231,13 +254,15 @@ async function run([settingsFile, jobFile]: readonly string[], root: string, sea
   }
   const settings = await loadSettings(settingsFile);
   const jobs = jobFile === undefined ? [] : [await loadJob(jobFile)];
-  await checkServices(settings, createServices(settings, seams));
   const stateFolder = path.join(root, "state");
-  const log = createFileStepLog(path.join(root, "runs"));
-  const results = await startCrew(jobs, {
-    ports: createPorts({ settings, settingsFile, stateFolder, log, seams }),
-    checkpoints: createFileCheckpointStore(stateFolder),
-    log,
+  const results = await withLockedState(stateFolder, seams, async () => {
+    await checkServices(settings, createServices(settings, seams));
+    const log = createFileStepLog(path.join(root, "runs"));
+    return startCrew(jobs, {
+      ports: createPorts({ settings, settingsFile, stateFolder, log, seams }),
+      checkpoints: createFileCheckpointStore(stateFolder),
+      log,
+    });
   });
   for (const result of results) {
     console.log(describe(result));
@@ -265,12 +290,10 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
   const { clock = systemClock, claudeArguments: leadingArguments = [] } = seams;
   const { claudeExecutable, scoutModel, timeLimitSeconds, waitSeconds, sonarProjectKey, maxShiftUsd } = settings;
   const shift = await openShift({ stateFolder, runsFolder, until, now: clock.now() });
-  const watch = createShiftWatch(createFileStepLog(shift.folder, () => clock.now()), shift.earlier);
+  const watch = createShiftWatch(createFileStepLog(shift.folder, () => clock.now()), shift.earlier, () => clock.now());
   const { log } = watch;
   const say = (line: string): void => console.log(line);
-  const whyCapped = (): string | undefined => (watch.spent().usd < maxShiftUsd
-    ? undefined
-    : `the models cost ${describeSpent(watch.spent())}, which reaches the cap of ${dollars(maxShiftUsd)}`);
+  const whyCapped = (): string | undefined => whyCappedAt(watch.spent(), watch.assumedUsd(), maxShiftUsd);
   const beforeAsking = (): void => {
     const why = whyCapped();
     if (why !== undefined) {
@@ -288,11 +311,15 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
     });
     return createAgent({ id, name, instructions, provider, log, waitSeconds, clock, endsAt, beforeAsking });
   };
-  const debtScout = rememberAnswers(agent("debt-scout", "Debt scout", SCOUT_INSTRUCTIONS));
-  const dependencyScout = rememberAnswers(agent("dependency-scout", "Dependency scout", DEPENDENCY_SCOUT_INSTRUCTIONS), withoutAges);
-  const foreman = rememberAnswers(agent("foreman", "Foreman", FOREMAN_INSTRUCTIONS));
+  const debtScout = rememberAnswers(agent("debt-scout", "Debt scout", SCOUT_INSTRUCTIONS), clock);
+  const dependencyScout = rememberAnswers(agent("dependency-scout", "Dependency scout", DEPENDENCY_SCOUT_INSTRUCTIONS), clock, withoutAges);
+  const foreman = rememberAnswers(agent("foreman", "Foreman", FOREMAN_INSTRUCTIONS), clock);
   const { git, container, github, remote, patiently } = createServices(settings, seams, until);
-  const rebuilds = createRebuilds({ checkpoints, github, place: settings, patiently, clock, log, file: path.join(stateFolder, "rebuilds.json") });
+  const withContainer = createContainerPatience({ container, clock, log, endsAt: until });
+  const rebuilds = createRebuilds({
+    checkpoints, github, place: settings, patiently, clock, log, file: path.join(stateFolder, "rebuilds.json"),
+    contains: (commit, base) => containsCommit(git, settings.targetRepo, commit, base),
+  });
   const flaky = createFlakyChecks({
     file: path.join(stateFolder, FLAKY_FILE),
     everySeconds: settings.flakyCheckSeconds,
@@ -300,6 +327,7 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
     clock,
     log,
     fetchBase: () => patiently(() => remote.fetchBase()),
+    withContainer,
     tests: createBaseTests({
       container,
       git,
@@ -322,9 +350,11 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
     installTimeLimitSeconds: settings.installTimeLimitSeconds,
     base,
     remember,
+    withContainer,
   });
   const scouts: ShiftScouts = {
     base: () => readBase(settings, seams, until),
+    peekBase: () => remote.peekBase(),
     async debt(base) {
       const result = await scout({ sonar, base, ask: debtScout(base.commit), log });
       await writeScoutResult(path.join(stateFolder, "scouts", "debt"), result);
@@ -427,10 +457,13 @@ async function shiftCommand(args: readonly string[], root: string, seams: TestSe
   const settings = await loadSettings(settingsFile);
   const clock = seams.clock ?? systemClock;
   const until = parseUntil(time, clock.now());
-  // The setup is checked once; a problem later stops the shift in the same way.
-  await checkServices(settings, createServices(settings, seams));
-  await runNightShift({ settings, settingsFile, stateFolder: path.join(root, "state"), runsFolder: path.join(root, "runs"), until, seams });
-  return 0;
+  const stateFolder = path.join(root, "state");
+  return withLockedState(stateFolder, seams, async () => {
+    // Checked once. Later the shift waits for a container that is away, and any other problem stops it in the same way.
+    await checkServices(settings, createServices(settings, seams));
+    await runNightShift({ settings, settingsFile, stateFolder, runsFolder: path.join(root, "runs"), until, seams });
+    return 0;
+  });
 }
 
 /** Writes the latest shift's report again from the files on disk. It asks no model and no service. */

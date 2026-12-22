@@ -275,6 +275,9 @@ export async function loadJob(file: string): Promise<Job> {
   if (values["replaces"] !== undefined) {
     throw new SetupError(`Job file ${file} must not have "replaces": only a shift decides which pull request a job replaces.`);
   }
+  if (values["repeats"] !== undefined) {
+    throw new SetupError(`Job file ${file} must not have "repeats": only a shift decides which work is done again.`);
+  }
   for (const name of ["file", "rule", "sonarType"]) {
     if (values[name] !== undefined && typeof values[name] !== "string") {
       throw new SetupError(`Job file ${file} needs a text for "${name}".`);

@@ -63,7 +63,7 @@ test("the queue, the checkpoints, the pull requests and the shift of an earlier 
   expect(text).toContain("No flaky test check ran to its end: the log of this shift says nothing about such checks");
   expect(text).not.toContain("## Rebuilt pull requests");
 
-  const rebuilds = createRebuilds({ checkpoints, github, place, patiently: (work) => work(), clock, log, file: path.join(stateFolder, "rebuilds.json") });
+  const rebuilds = createRebuilds({ checkpoints, github, place, patiently: (work) => work(), clock, log, file: path.join(stateFolder, "rebuilds.json"), contains: async () => false });
   await rebuilds.settle();
   const [old] = (await queue.entries()).filter(({ job }) => job.id === DONE).map(({ job }) => job);
   const { jobs } = await rebuilds.plan("a-new-base", { debt: undefined, deps: { jobs: [old!], skipped: [] } });

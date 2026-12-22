@@ -3,6 +3,7 @@ import type { AskAgent } from "./agent.ts";
 import type { Clock } from "./clock.ts";
 import { archiveFiles, type ContainerFolders, type WorkFolder } from "./container-folder.ts";
 import { CLEAN_INSTALL, describeRun } from "./container-tests.ts";
+import { withoutWaiting, type WithContainer } from "./container-wait.ts";
 import type { Container } from "./docker.ts";
 import type { Git } from "./git.ts";
 import { assertJobId, SEVERITIES, type Job, type LockfileUpdate, type PackageUpdate, type Severity, type UpdateLevel } from "./job.ts";
@@ -12,6 +13,7 @@ import { slug, type Base } from "./scout.ts";
 import type { RememberFacts } from "./remembered.ts";
 import type { StepLog } from "./step-log.ts";
 import { compareText, withoutCodeBlock } from "./text.ts";
+import { questionAfter } from "./usable-answer.ts";
 
 const ID_PREFIX = "deps-";
 const HASH_LENGTH = 16;
@@ -62,6 +64,8 @@ export interface DependencyScoutOptions {
   clock: Clock;
   /** May give the facts of an earlier look at the same commit. Without it, npm is asked every time. */
   remember?: RememberFacts;
+  /** Waits for a container that is away. Without it, that is an error. */
+  withContainer?: WithContainer;
 }
 
 export type FactsOptions = Omit<DependencyScoutOptions, "ask" | "log" | "clock">;
@@ -299,8 +303,8 @@ async function judge(candidates: readonly Candidate[], ask: AskAgent, log: StepL
   });
   let problem = "";
   for (let attempt = 1; attempt <= ANSWER_TRIES; attempt += 1) {
-    const input = problem === "" ? data : `${data}\n\nYour last answer was refused: ${problem}. Answer with the JSON only.`;
-    const verdicts = readVerdicts(await ask(input, { ...LOGGED, attempt }));
+    const isUsable = (answer: string): boolean => typeof readVerdicts(answer) !== "string";
+    const verdicts = readVerdicts(await ask(questionAfter(data, problem), { ...LOGGED, attempt }, isUsable));
     if (typeof verdicts !== "string") {
       return verdicts;
     }
@@ -402,6 +406,9 @@ async function readFacts(options: FactsOptions, manifest: Json, lockfileText: st
       const run = await folder.run(command, NPM_LIMIT_MS);
       // Without a date, the release counts as too young, which is the careful side.
       releaseTimes.set(name, run.exitCode === 0 ? parseObject(run.stdout) ?? {} : {});
+      if (run.exitCode !== 0) {
+        await folder.assertSameContainer();
+      }
     }
     return { direct, installed, outdated, vulnerabilities, releaseTimes };
   });
@@ -421,15 +428,17 @@ async function readBaseFile(options: FactsOptions, name: string): Promise<string
 
 /** Undefined if the base commit has no package.json or lockfile in its top folder. */
 function readPackageFacts(options: FactsOptions): Promise<Facts | undefined> {
-  const { base, container, remember = (_commit, read) => read() } = options;
+  const { base, container, remember = (_commit, read) => read(), withContainer = withoutWaiting } = options;
   return remember(base.commit, async () => {
     const [manifestText, lockfileText] = [await readBaseFile(options, MANIFEST), await readBaseFile(options, LOCKFILE)];
     const manifest = parseObject(manifestText ?? "");
     if (manifest === undefined || lockfileText === undefined) {
       return undefined;
     }
-    await container.startedAt();
-    return readFacts(options, manifest, lockfileText);
+    return withContainer({ ...LOGGED, attempt: 1 }, async () => {
+      await container.startedAt();
+      return readFacts(options, manifest, lockfileText);
+    });
   });
 }
 

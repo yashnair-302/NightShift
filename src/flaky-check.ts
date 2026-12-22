@@ -1,9 +1,9 @@
-import { readFile } from "node:fs/promises";
-import { writeFileAtomic } from "./atomic-file.ts";
+import { readText, writeFileAtomic } from "./atomic-file.ts";
 import type { BaseTests, CommandResult } from "./base-tests.ts";
 import type { Clock } from "./clock.ts";
-import { unlessMissing } from "./paths.ts";
+import { withoutWaiting, type WithContainer } from "./container-wait.ts";
 import { SetupError } from "./setup-error.ts";
+import { endsWork } from "./shift-over.ts";
 import type { StepLog } from "./step-log.ts";
 
 const MOST_COMMITS = 20;
@@ -44,7 +44,7 @@ function isCount(value: unknown): value is CommandCount {
 /** The saved counts. They are only statistics, so a file that cannot be used counts as an empty one. */
 export async function readFlakyState(file: string): Promise<FlakyState> {
   const empty: FlakyState = { version: 1, lastStartedAt: null, counts: [] };
-  const text = await unlessMissing(readFile(file, "utf8"));
+  const text = await readText(file);
   try {
     const { version, lastStartedAt, counts } = JSON.parse(text ?? "{}") as Partial<FlakyState>;
     const isTime = lastStartedAt === null || (isText(lastStartedAt) && !Number.isNaN(Date.parse(lastStartedAt)));
@@ -100,11 +100,16 @@ export interface FlakyCheckOptions {
   /** Fetches the base branch and returns its commit. */
   fetchBase: () => Promise<string>;
   log: StepLog;
+  /** Waits for a container that is away. Without it, that is an error. */
+  withContainer?: WithContainer;
 }
 
 /** Runs the same tests on the same commit again and again while there is nothing else to do. It asks no model. */
-export function createFlakyChecks({ file, everySeconds, until, clock, tests, fetchBase, log }: FlakyCheckOptions): FlakyChecks {
+export function createFlakyChecks(options: FlakyCheckOptions): FlakyChecks {
+  const { file, everySeconds, until, clock, tests, fetchBase, log, withContainer = withoutWaiting } = options;
   const isOff = everySeconds === 0;
+  /** Also remembered here, so that a file that cannot be written does not make the checks start again and again. */
+  let lastTriedAt = -Infinity;
   const said = new Set<string>();
 
   const say = async (why: string): Promise<void> => {
@@ -119,11 +124,12 @@ export function createFlakyChecks({ file, everySeconds, until, clock, tests, fet
   );
   const dueAt = async (): Promise<Date> => {
     const { lastStartedAt } = await readFlakyState(file);
-    const due = lastStartedAt === null ? 0 : Date.parse(lastStartedAt) + everySeconds * 1_000;
-    return new Date(Math.max(due, clock.now().getTime()));
+    const last = Math.max(lastStartedAt === null ? -Infinity : Date.parse(lastStartedAt), lastTriedAt);
+    return new Date(Math.max(last + everySeconds * 1_000, clock.now().getTime()));
   };
 
   const check = async (): Promise<void> => {
+    lastTriedAt = clock.now().getTime();
     // Saved first, so that a crash or a problem with the container does not make it start again at once.
     await writeState({ ...(await readFlakyState(file)), lastStartedAt: clock.now().toISOString() });
     const commit = await fetchBase();
@@ -133,7 +139,13 @@ export function createFlakyChecks({ file, everySeconds, until, clock, tests, fet
       return;
     }
     await log.write({ ...LOGGED, event: "started", detail: `the tests run again on base commit ${commit}` });
-    const results = await tests.run(commit);
+    const results = await withContainer(LOGGED, async () => {
+      // The container may have been away for a while.
+      if (!fits(clock.now())) {
+        throw new Error("after a pause, too little time was left before the end of the shift");
+      }
+      return tests.run(commit);
+    });
     const state = await readFlakyState(file);
     await writeState({ ...state, counts: addResults(state.counts, commit, results, clock.now().toISOString()) });
     const failed = results.filter(({ passed }) => !passed);
@@ -157,20 +169,22 @@ export function createFlakyChecks({ file, everySeconds, until, clock, tests, fet
       if (isOff) {
         return;
       }
-      const start = await dueAt();
-      if (!fits(start)) {
-        await skipLate();
-        return;
-      }
-      if (start > clock.now()) {
-        await say(`the last check had started less than ${everySeconds} seconds before`);
-        return;
-      }
       try {
-        await check();
+        const start = await dueAt();
+        if (!fits(start)) {
+          await skipLate();
+        } else if (start > clock.now()) {
+          await say(`the last check had started less than ${everySeconds} seconds before`);
+        } else {
+          await check();
+        }
       } catch (error) {
         if (error instanceof SetupError) {
           throw error;
+        }
+        if (endsWork(error)) {
+          await log.write({ ...LOGGED, event: "unfinished", detail: error.message });
+          return;
         }
         // As in a job, this says nothing about the tests, so it is not counted.
         await log.write({ ...LOGGED, event: "failed", detail: `a check gave no result: ${(error as Error).message}` });

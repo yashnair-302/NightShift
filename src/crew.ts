@@ -80,16 +80,20 @@ export async function runJob(job: Job, options: CrewOptions): Promise<JobResult>
   return continueJob(record, options);
 }
 
-/** Continues unfinished jobs first, then runs the new ones, one at a time. A setup problem ends the run. */
+/**
+ * Continues unfinished jobs first, then runs the new ones, one at a time. A setup problem ends the run. A job whose saved
+ * state cannot be read is only named.
+ */
 export async function startCrew(jobs: readonly Job[], options: CrewOptions): Promise<JobResult[]> {
   const saved = await options.checkpoints.list();
+  const damaged = await options.checkpoints.damaged();
   const unfinished = saved.filter((record) => finalStateOf(record.checkpoint) === undefined);
-  const resumedIds = new Set(unfinished.map((record) => record.job.id));
+  const resumedIds = new Set([...unfinished.map((record) => record.job.id), ...damaged.map(({ jobId }) => jobId)]);
   const runs = [
     ...unfinished.map((record) => () => continueJob(record, options)),
     ...jobs.filter(({ id }) => !resumedIds.has(id)).map((job) => () => runJob(job, options)),
   ];
-  const results: JobResult[] = [];
+  const results: JobResult[] = damaged.map(({ jobId, reason }) => ({ finished: false, jobId, error: reason, stopsCrew: false }));
   for (const run of runs) {
     const result = await run();
     results.push(result);

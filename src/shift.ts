@@ -1,12 +1,13 @@
+import { DamagedCheckpoint } from "./checkpoint-store.ts";
 import { sleepUntil, type Clock } from "./clock.ts";
 import type { JobResult } from "./crew.ts";
 import type { DependencyScoutResult } from "./dependency-scout.ts";
 import type { FlakyChecks } from "./flaky-check.ts";
-import type { ForemanResult } from "./foreman.ts";
+import { plainOrder, type ForemanResult } from "./foreman.ts";
 import type { Job } from "./job.ts";
 import { describeGone } from "./log-story.ts";
 import type { Queue } from "./queue.ts";
-import type { Rebuilds } from "./rebuild.ts";
+import type { RebuildPlan, Rebuilds } from "./rebuild.ts";
 import { ScanNotReady, type Base, type ScoutResult } from "./scout.ts";
 import { SetupError } from "./setup-error.ts";
 import { endsWork } from "./shift-over.ts";
@@ -47,6 +48,8 @@ export interface ShiftScouts {
   /** Throws ScanNotReady while SonarQube has not scanned the base commit. */
   debt(base: Base): Promise<ScoutResult>;
   dependencies(base: Base): Promise<DependencyScoutResult>;
+  /** One cheap look at the base branch's latest commit on GitHub. */
+  peekBase?(): Promise<string | undefined>;
 }
 
 export interface ShiftOptions {
@@ -94,6 +97,8 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
   const last: { debt?: { commit: string; result: ScoutResult } | undefined; deps?: { commit: string; result: DependencyScoutResult } | undefined } = {};
   /** Jobs that stopped with an error. They are not queued again before the next wait, so that none runs in a tight loop. */
   const resting = new Set<string>();
+  /** The base commit that the queue was planned for. */
+  let plannedBase: string | undefined;
 
   const note = async ({ step, event, detail, data }: Note): Promise<void> => {
     await log.write({ jobId: "shift", step, attempt: 1, event, ...(detail === undefined ? {} : { detail }), ...(data === undefined ? {} : { data }) });
@@ -113,6 +118,47 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
       await note({ step: "shift", event: "failed", detail: `${name}: ${(error as Error).message}` });
       return error instanceof ScanNotReady ? undefined : earlier;
     }
+  };
+
+  /** Whether an error is about this one piece of work, so that the shift can go on without it. */
+  const isOwnTrouble = (error: unknown): boolean => !endsWork(error) && !(error instanceof SetupError);
+
+  /** Undefined if it failed. Without it nobody knows what is done already, so the queue must stay as it is. */
+  const planRebuilds = async (base: Base, found: { debt: ScoutResult | undefined; deps: DependencyScoutResult | undefined }): Promise<RebuildPlan | undefined> => {
+    try {
+      return (await rebuilds?.plan(base.commit, found)) ?? { jobs: [], covered: new Set(), neverAgain: [] };
+    } catch (error) {
+      if (!isOwnTrouble(error)) {
+        throw error;
+      }
+      await note({ step: "shift", event: "failed", detail: `planning the rebuilds, so the queue stays as it is: ${(error as Error).message}` });
+      return undefined;
+    }
+  };
+
+  const askForeman = async (jobs: Job[]): Promise<ForemanResult> => {
+    try {
+      return await options.foreman(jobs);
+    } catch (error) {
+      if (!isOwnTrouble(error)) {
+        throw error;
+      }
+      await note({ step: "shift", event: "failed", detail: `the foreman, so the plain order is used: ${(error as Error).message}` });
+      return { order: plainOrder(jobs), held: [] };
+    }
+  };
+
+  /** Whether a person pushed or merged something since the last plan. A look that fails changes nothing. */
+  const hasNewBase = async (): Promise<boolean> => {
+    if (plannedBase === undefined) {
+      return false;
+    }
+    const latest = await scouts.peekBase?.().catch(() => undefined);
+    if (latest === undefined || latest === plannedBase) {
+      return false;
+    }
+    await note({ step: "shift", event: "started", detail: "the base branch has a new commit, so the shift plans again" });
+    return true;
   };
 
   /** Returns true while the debt scout waits for SonarQube. */
@@ -135,20 +181,24 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     const deps = await attempt("the dependency scout", () => scouts.dependencies(base), same(last.deps));
     last.debt = debt === undefined ? undefined : { commit: base.commit, result: debt };
     last.deps = deps === undefined ? undefined : { commit: base.commit, result: deps };
-    const rebuilt = await rebuilds?.plan(base.commit, { debt, deps });
+    const rebuilt = await planRebuilds(base, { debt, deps });
+    if (rebuilt === undefined) {
+      return waitsForScan;
+    }
     const scouted = [...(debt?.jobs ?? []), ...(deps?.jobs ?? []), ...(debt?.risky ?? [])];
-    const jobs = [...(rebuilt?.jobs ?? []), ...scouted.filter(({ id }) => rebuilt?.covered.has(id) !== true)];
-    const foreman = await options.foreman(jobs);
+    const jobs = [...rebuilt.jobs, ...scouted.filter(({ id }) => !rebuilt.covered.has(id))];
+    const foreman = await askForeman(jobs);
     const held = [
       ...foreman.held.map(({ job, reason }) => ({ job, reason: `held back by the foreman: ${reason}` })),
       ...foreman.order.filter(({ id }) => resting.has(id)).map((job) => ({ job, reason: "it stopped with an error, so it waits until the shift has waited once" })),
     ];
     const order = foreman.order.filter(({ id }) => !resting.has(id));
     const { queued, finishedBefore } = await queue.plan(order, held);
+    plannedBase = base.commit;
     await note({
       step: "queue", event: "finished",
       detail: `${queued.length} queued, ${held.length} held back, ${finishedBefore.length} finished before`,
-      data: { base: base.commit, queued, held: held.map(({ job }) => job.id), finishedBefore, waitsForScan },
+      data: { base: base.commit, queued, held: held.map(({ job }) => job.id), finishedBefore, neverAgain: rebuilt.neverAgain, waitsForScan },
     });
     return waitsForScan;
   };
@@ -171,19 +221,35 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     try {
       await rebuilds?.settle();
     } catch (error) {
-      if (!endsWork(error)) {
+      if (error instanceof SetupError) {
         throw error;
       }
-      await note({ step: "shift", event: "unfinished", detail: `closing the replaced pull requests: ${error.message}` });
+      await note({ step: "shift", event: endsWork(error) ? "unfinished" : "failed", detail: `closing the replaced pull requests: ${(error as Error).message}` });
+    }
+  };
+
+  /** The checks only fill the time, so nothing but a setup problem in them may stop the shift. */
+  const checkSafely = async <T>(work: (checks: FlakyChecks) => Promise<T>): Promise<T | undefined> => {
+    try {
+      return flaky && (await work(flaky));
+    } catch (error) {
+      if (error instanceof SetupError) {
+        throw error;
+      }
+      await note({ step: "shift", event: "failed", detail: `a flaky test check: ${(error as Error).message}` });
+      return undefined;
     }
   };
 
   /** Nothing but flaky test checks until the end time. */
   const checkUntilEnd = async (): Promise<void> => {
     while (!isOver()) {
-      await flaky?.runIfDue();
-      const next = await flaky?.nextAt();
-      await sleepUntil(next ?? until, clock);
+      await checkSafely((checks) => checks.runIfDue());
+      const next = await checkSafely(async (checks) => (await checks.nextAt()) ?? until);
+      // Without an answer, although there are checks, it asks again after a while.
+      const later = new Date(clock.now().getTime() + options.idleWaitSeconds * 1_000);
+      const wake = next ?? (flaky === undefined ? until : later);
+      await sleepUntil(wake < until ? wake : until, clock);
     }
   };
 
@@ -191,9 +257,9 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
   const idle = async (isWaitingForScan: boolean): Promise<void> => {
     const wake = new Date(Math.min(clock.now().getTime() + options.idleWaitSeconds * 1_000, until.getTime()));
     if (isWaitingForScan) {
-      await flaky?.skip("SonarQube had not scanned the latest commit of the base branch yet, so the shift was waiting for that");
+      await checkSafely((checks) => checks.skip("SonarQube had not scanned the latest commit of the base branch yet, so the shift was waiting for that"));
     } else {
-      await flaky?.runIfDue();
+      await checkSafely((checks) => checks.runIfDue());
     }
     if (clock.now() < wake) {
       await note({ step: "shift", event: "waiting", detail: `nothing to do, so it looks again at ${wake.toISOString()}`, data: { until: wake.toISOString() } });
@@ -210,6 +276,12 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     } catch (error) {
       if (error instanceof SetupError) {
         throw error;
+      }
+      if (error instanceof DamagedCheckpoint) {
+        // It never starts from the beginning again, and it is no failure of tonight.
+        await queue.skip(job.id, error.message);
+        await note({ step: "shift", event: "failed", detail: `job ${job.id}: ${error.message}` });
+        return;
       }
       result = { finished: false, jobId: job.id, error: (error as Error).message, stopsCrew: false };
     }
@@ -245,7 +317,7 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     });
   }
   await note({ step: "shift", event: "started", detail: `the shift runs until ${until.toISOString()}` });
-  await flaky?.begin();
+  await checkSafely((checks) => checks.begin());
   await countDebt("start");
   // A crash may have come between a finished rebuild and the closing of the old pull request.
   await settle();
@@ -281,8 +353,8 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     }
     const mergesBefore = report.merged.length;
     await run(next.job);
-    // A merge changes the base branch, and with it what the scouts find.
-    scanNeeded ||= report.merged.length > mergesBefore;
+    // A merge changes the base branch, and with it what the scouts find. A person may have changed it too.
+    scanNeeded ||= report.merged.length > mergesBefore || (await hasNewBase());
   }
   await note({ step: "shift", event: "started", detail: "the end time has come, so no new job starts; the pull requests are checked again" });
   try {

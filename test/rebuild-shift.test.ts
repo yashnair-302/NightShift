@@ -164,7 +164,7 @@ test.each(["before open", "after open", "after comment", "after close"] as const
   await night.changeGitHub({ hang });
 
   // The first shift never gets an answer from GitHub and never wakes up again, as if its process had died.
-  void night.shift(NIGHT_2, 30, { clock: { now: () => new Date(NIGHT_2), sleep: () => new Promise(() => {}) }, timer: () => () => {} });
+  void night.shift(NIGHT_2, 30, { clock: { now: () => new Date(NIGHT_2), sleep: () => new Promise(() => {}) }, timer: () => () => {}, lockState: async () => ({ release: async () => {} }) });
   await vi.waitFor(() => expect(existsSync(path.join(night.services, "hanging.txt"))).toBe(true), { timeout: 90_000, interval: 50 });
 
   expect(await night.shift(NIGHT_2, 30, { clock: fastClock(NIGHT_2 + 10 * 60_000) })).toBe(0);

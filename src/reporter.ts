@@ -16,7 +16,7 @@ Answer with the sentences only, without a title, a list or any Markdown.`;
 
 /** The facts for the reporter. The cost is left out, because the reporter's own question still changes it. */
 export function reporterData(facts: ReportFacts): string {
-  const { record, finished, open, parked, merged, rejected, secondTry, troubles, leftOut, rebuilds, flaky, debt, capReachedAt, stoppedBecause } = facts;
+  const { record, finished, open, parked, damaged, merged, rejected, secondTry, troubles, leftOut, rebuilds, flaky, debt, capReachedAt, stoppedBecause } = facts;
   const short = (text: string): string => oneLine(text, 200);
   const ready = open.filter(isReady);
   return JSON.stringify({
@@ -29,6 +29,7 @@ export function reporterData(facts: ReportFacts): string {
     readyToMerge: ready.length,
     lookFirst: open.length - ready.length,
     parkedWithoutPullRequest: parked.length,
+    heldBackWithAnUnreadableFile: damaged.length,
     mergedByTheCrew: merged.length,
     changesRejected: rejected.length,
     fixedOnTheSecondTry: secondTry.length,

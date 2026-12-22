@@ -1,5 +1,6 @@
 import { appendFile, mkdir, open, readFile } from "node:fs/promises";
 import path from "node:path";
+import { whileBusy } from "./atomic-file.ts";
 import type { JobState, StepName } from "./job.ts";
 import { unlessMissing } from "./paths.ts";
 import { createPublicText } from "./public-text.ts";
@@ -15,11 +16,11 @@ export interface StepLogEntry {
    * `asked` comes before every run of a model. `tirion` and `changed` report a fixer run, `agent` an agent's answer,
    * `reviewed` the Skeptic's verdict; `paused` and `resumed` surround a wait. `unfinished` is a step that the end of
    * the shift stopped, which is not a failure. `rebuild` says what became of a conflicting pull request, and `flaky`
-   * how a flaky test check went or why there was none.
+   * how a flaky test check went or why there was none. `timeout` means that a job's tests only ran out of time.
    */
   event: "started" | "finished" | "failed" | "unfinished" | "asked" | "tirion" | "changed" | "npm" | "agent" | "reviewed"
     | "paused" | "resumed" | "waiting" | "changed-order" | "restarted" | "heartbeat" | "numbers" | "cap"
-    | "rebuild" | "flaky";
+    | "rebuild" | "flaky" | "timeout";
   detail?: string;
   data?: Record<string, unknown>;
 }
@@ -47,17 +48,22 @@ async function endsInsideLine(file: string): Promise<boolean> {
   }
 }
 
+type Append = (file: string, text: string) => Promise<void>;
+
 /** Appends one JSON line per entry to `steps.jsonl` in `directory`. The log is public, so every line is cleaned first. */
 export function createFileStepLog(
   directory: string, now: () => Date = () => new Date(), makePublic: (text: string) => string = createPublicText(),
+  appendText: Append = (file, text) => appendFile(file, text, "utf8"),
 ): StepLog {
   const file = path.join(directory, LOG_FILE);
   // The heartbeat writes next to a job, so the lines wait for each other.
   let earlier: Promise<unknown> = Promise.resolve();
   const append = async (line: string): Promise<void> => {
     await mkdir(directory, { recursive: true });
-    const start = (await endsInsideLine(file)) ? "\n" : "";
-    await appendFile(file, `${start}${line}\n`, "utf8");
+    await whileBusy(async () => {
+      const start = (await endsInsideLine(file)) ? "\n" : "";
+      await appendText(file, `${start}${line}\n`);
+    });
   };
   return {
     write(entry) {

@@ -54,6 +54,13 @@ export type ReplacedPull = {
   baseCommit: string;
 };
 
+/** An earlier job for the same work that is over without an open pull request, so that another job does it again. */
+export type RepeatedJob = {
+  jobId: string;
+  /** The base commit that the new job was planned for. */
+  baseCommit: string;
+};
+
 export type Job = {
   id: string;
   title: string;
@@ -73,6 +80,8 @@ export type Job = {
   package?: PackageChange;
   /** The pull request that this job's own one replaces. Only code sets it, and most jobs have none. */
   replaces?: ReplacedPull;
+  /** The earlier job whose work this one does again. Only code sets it, and never next to `replaces`. */
+  repeats?: RepeatedJob;
 };
 
 /** What became of each check of the latest commit, in words. A check that did not run yet is absent. */
@@ -184,10 +193,15 @@ export function isReplacedPull(value: unknown): value is ReplacedPull {
   return [jobId, url, baseCommit].every(isText) && Number.isSafeInteger(number);
 }
 
+export function isRepeatedJob(value: unknown): value is RepeatedJob {
+  const { jobId, baseCommit } = (value ?? {}) as Record<string, unknown>;
+  return isText(jobId) && isText(baseCommit);
+}
+
 /** Only the known fields that have a value. */
 export function cleanJob({ id, title, instructions, ...rest }: Job): Job {
-  const { mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces } = rest;
-  const optional = Object.entries({ mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces })
+  const { mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats } = rest;
+  const optional = Object.entries({ mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats })
     .filter(([, value]) => value !== undefined);
   return { id, title, instructions, ...Object.fromEntries(optional) };
 }

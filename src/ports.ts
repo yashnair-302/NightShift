@@ -5,8 +5,11 @@ import type { Brief, CheckResults, FirstFailure, Job, NewIssues, Review } from "
  * again, so every method here must be safe to repeat with the same arguments.
  */
 
-/** `isFinal` marks a failure that no change to the code can put right, so there is no second try. */
-export type Verdict = { passed: true } | { passed: false; reason: string; isFinal?: boolean };
+/**
+ * `isFinal` marks a failure that no change to the code can put right, so there is no second try. `inWords` says what
+ * became of the check if that is not simply "failed".
+ */
+export type Verdict = { passed: true } | { passed: false; reason: string; isFinal?: boolean; inWords?: string };
 
 export interface JobQueue {
   claim(job: Job): Promise<void>;
@@ -49,7 +52,8 @@ export interface Change {
 }
 
 export interface TestRunner {
-  run(change: Change): Promise<Verdict>;
+  /** The attempt is only for the log. */
+  run(change: Change, attempt: number): Promise<Verdict>;
 }
 
 /** Without a review, a rule in code rejected the change and the agent was not asked. */

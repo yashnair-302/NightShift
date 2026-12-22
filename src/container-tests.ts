@@ -2,14 +2,22 @@ import path from "node:path";
 import { PACKAGE_FILE } from "./change-policy.ts";
 import { archiveFiles, createContainerFolders, type WorkFolder } from "./container-folder.ts";
 import type { ChangeReader } from "./diff.ts";
-import type { Container } from "./docker.ts";
+import { withoutWaiting, type WithContainer } from "./container-wait.ts";
+import { ANSWER_LIMIT_MS, type Container } from "./docker.ts";
 import { listFiles, type Git } from "./git.ts";
 import { assertJobId } from "./job.ts";
 import { lastLines } from "./outcome.ts";
-import type { TestRunner, Verdict } from "./ports.ts";
+import type { Change, TestRunner, Verdict } from "./ports.ts";
 import type { ProgramRun } from "./program.ts";
 import { SetupError } from "./setup-error.ts";
+import type { StepLog } from "./step-log.ts";
+import type { TestRecords } from "./test-record.ts";
 
+export const LOCKFILE = "package-lock.json";
+/** How often the packages of a job that changed none of them are installed, if that fails. */
+const MOST_INSTALLS = 3;
+/** The first run, and one more if it only ran out of time. */
+const MOST_TIMEOUTS = 2;
 const KEPT_BYTES = 1024 * 1024;
 /** The reason becomes part of Tirion's task, so it must not grow without limit. */
 const REASON_LINES = 60;
@@ -22,15 +30,22 @@ export interface TestRunnerOptions {
   container: Container;
   git: Git;
   targetRepo: string;
-  changes: ChangeReader;
   /** The project folder inside the container, with its installed packages. */
   projectFolder: string;
   commands: readonly (readonly string[])[];
   timeLimitSeconds: number;
-  /** Only for a commit that changes the package files, which are then installed first. */
+  /** Only for a commit whose lockfile is not the installed one. Its packages are installed first. */
   installTimeLimitSeconds: number;
   /** For the archive on its way to the container. */
   temporaryFolder: string;
+}
+
+export interface JobTestOptions extends TestRunnerOptions {
+  changes: ChangeReader;
+  records: TestRecords;
+  log: StepLog;
+  /** Waits for a container that is away. Without it, that is an error. */
+  withContainer?: WithContainer;
 }
 
 export function describeRun(command: readonly string[], run: ProgramRun): string {
@@ -50,6 +65,21 @@ export async function hasArchiveAttributes(git: Git, targetRepo: string, commit:
   return false;
 }
 
+/**
+ * Whether the container's shared packages are not those of the commit. They could make its tests fail, which would say
+ * nothing about the code. The packages must then be installed in a folder of its own.
+ */
+export async function needsInstall(
+  { container, git, targetRepo, projectFolder }: Pick<TestRunnerOptions, "container" | "git" | "targetRepo" | "projectFolder">, commit: string,
+): Promise<boolean> {
+  if (!(await listFiles(git, targetRepo, commit)).has(LOCKFILE)) {
+    return false;
+  }
+  const wanted = await git(["cat-file", "blob", `${commit}:${LOCKFILE}`], { cwd: targetRepo });
+  const installed = await container.exec({ command: ["cat", "--", `${projectFolder}/${LOCKFILE}`], timeLimitMs: ANSWER_LIMIT_MS });
+  return installed.exitCode !== 0 || installed.stdout !== wanted;
+}
+
 export interface CommandRun {
   command: readonly string[];
   run: ProgramRun;
@@ -58,31 +88,27 @@ export interface CommandRun {
 /** The run of each test command, or of the install if that failed, so that no test ran. */
 export type CommandRuns = { failedInstall: ProgramRun } | { runs: CommandRun[] };
 
-export type CommandOptions = Pick<TestRunnerOptions, "container" | "commands" | "timeLimitSeconds" | "installTimeLimitSeconds">;
+export type CommandOptions = Pick<TestRunnerOptions, "commands" | "timeLimitSeconds" | "installTimeLimitSeconds">;
 
 /** Runs the test commands in a folder, all at the same time. It throws if the container is the problem and not the code. */
-export async function runTestCommands(options: CommandOptions, folder: WorkFolder, install: boolean): Promise<CommandRuns> {
-  const { container, commands, timeLimitSeconds, installTimeLimitSeconds } = options;
-  const startedAt = await container.startedAt();
-  /** A container that went away also ends the commands, but that says nothing about the code. */
-  const assertSameContainer = async (): Promise<void> => {
-    if ((await container.startedAt()) !== startedAt) {
-      throw new Error("The container was restarted while the tests ran.");
-    }
-  };
+export async function runTestCommands(
+  options: CommandOptions, folder: WorkFolder, install: boolean, afterInstall: () => Promise<void> = async () => {},
+): Promise<CommandRuns> {
+  const { commands, timeLimitSeconds, installTimeLimitSeconds } = options;
   if (install) {
     const run = await folder.run(CLEAN_INSTALL, installTimeLimitSeconds * 1_000, KEPT_BYTES);
     if (run.exitCode !== 0) {
-      await assertSameContainer();
+      await folder.assertSameContainer();
       return { failedInstall: run };
     }
+    await afterInstall();
   }
   const runs = await Promise.all(commands.map(async (command) => ({ command, run: await folder.run(command, timeLimitSeconds * 1_000, KEPT_BYTES) })));
   const failed = runs.filter(({ run }) => run.exitCode !== 0);
   if (failed.length === 0) {
     return { runs };
   }
-  await assertSameContainer();
+  await folder.assertSameContainer();
   const missing = failed.find(({ run }) => (run.exitCode === 126 || run.exitCode === 127)
     && `${run.stdout}${run.stderr}`.includes("OCI runtime exec failed"));
   if (missing !== undefined) {
@@ -91,42 +117,111 @@ export async function runTestCommands(options: CommandOptions, folder: WorkFolde
   return { runs };
 }
 
+const failuresIn = (result: CommandRuns): CommandRun[] =>
+  ("failedInstall" in result ? [{ command: CLEAN_INSTALL, run: result.failedInstall }] : result.runs.filter(({ run }) => run.exitCode !== 0));
+
+const describeRuns = (failed: readonly CommandRun[]): string => failed.map(({ run, command }) => describeRun(command, run)).join("\n\n");
+
+/** What the runs say about the change, or why nobody knows, because every failed command only ran out of time. */
+function judge(result: CommandRuns): Verdict | { onlyLate: string } {
+  const failed = failuresIn(result);
+  if (failed.length === 0) {
+    return { passed: true };
+  }
+  const reason = describeRuns(failed);
+  if (failed.every(({ run }) => run.timedOut)) {
+    return { onlyLate: reason };
+  }
+  return { passed: false, reason: `${"failedInstall" in result ? "The packages could not be installed." : "The tests failed."}\n\n${reason}` };
+}
+
+/** Nothing is wrong with the fix, so neither the babysitter nor Tirion is asked. */
+const notInstalled = (failure: string): Verdict => ({
+  passed: false, isFinal: true, inWords: "not run, because the packages could not be installed",
+  reason: `the packages could not be installed in ${MOST_INSTALLS} tries, so the tests never ran, which says nothing about the fix.\n\n${failure || "A crash cut off the last try."}`,
+});
+
+const outOfTime = (reason: string): Verdict => ({
+  passed: false, isFinal: true, inWords: "ran out of time",
+  reason: `the tests only ran out of time, ${MOST_TIMEOUTS} times, and no command failed for another reason, so there is nothing to fix.\n\n${reason}`,
+});
+
 /** Runs the target's tests, always inside the container and never on this machine. */
-export function createTestRunner(options: TestRunnerOptions): TestRunner {
-  const { container, git, targetRepo, changes, projectFolder, temporaryFolder } = options;
+export function createTestRunner(options: JobTestOptions): TestRunner {
+  const { container, git, targetRepo, changes, projectFolder, temporaryFolder, records, log, withContainer = withoutWaiting } = options;
   const folders = createContainerFolders(container, temporaryFolder);
 
-  const runAll = async (folder: WorkFolder, install: boolean): Promise<Verdict> => {
-    const result = await runTestCommands(options, folder, install);
-    if ("failedInstall" in result) {
-      return { passed: false, reason: `The packages could not be installed.\n\n${describeRun(CLEAN_INSTALL, result.failedInstall)}` };
+  const runInFolder = ({ job, commit }: Change, install: boolean, afterInstall?: () => Promise<void>): Promise<CommandRuns> => folders.use({
+    name: job.id,
+    archive: (file) => archiveFiles(git, targetRepo, commit, file),
+    // Other packages are installed in the job's own folder, never in the shared one.
+    linkPackagesFrom: install ? null : projectFolder,
+  }, (folder) => runTestCommands(options, folder, install, afterInstall));
+
+  /** The base branch asks for other packages than the shared ones. If they cannot be installed, that is not the fix's fault. */
+  const runWithBasePackages = async (change: Change): Promise<CommandRuns | Verdict> => {
+    const { id } = change.job;
+    const { installs, installFailure } = await records.read(id);
+    if (installs >= MOST_INSTALLS) {
+      return notInstalled(installFailure);
     }
-    const failed = result.runs.filter(({ run }) => run.exitCode !== 0);
-    return failed.length === 0
-      ? { passed: true }
-      : { passed: false, reason: ["The tests failed.", ...failed.map(({ run, command }) => describeRun(command, run))].join("\n\n") };
+    // Saved first, so that a crash during the install counts too. What did not fail is taken back.
+    await records.change(id, { installs: installs + 1 });
+    const takeBack = () => records.change(id, { installs });
+    let result: CommandRuns;
+    try {
+      result = await runInFolder(change, true, takeBack);
+    } catch (error) {
+      await takeBack();
+      throw error;
+    }
+    if (!("failedInstall" in result)) {
+      return result;
+    }
+    const failure = describeRuns(failuresIn(result));
+    await records.change(id, { installFailure: failure });
+    if (installs + 1 >= MOST_INSTALLS) {
+      return notInstalled(failure);
+    }
+    throw new Error(`The packages of the base branch could not be installed, try ${installs + 1} of ${MOST_INSTALLS}. ${failure}`);
+  };
+
+  /** Tests that only ran out of time run once more. The count is on disk, so a crash gives no further run. */
+  const runTests = async (change: Change, changesPackages: boolean, attempt: number): Promise<Verdict> => {
+    const { job, commit } = change;
+    for (;;) {
+      const { timeouts } = await records.read(job.id);
+      const earlier = timeouts?.commit === commit ? timeouts : { runs: 0, reason: "" };
+      if (earlier.runs >= MOST_TIMEOUTS) {
+        return outOfTime(earlier.reason);
+      }
+      await container.startedAt();
+      const isOutdated = !changesPackages && (await needsInstall(options, commit));
+      const result = isOutdated ? await runWithBasePackages(change) : await runInFolder(change, changesPackages);
+      const verdict = "passed" in result ? result : judge(result);
+      if ("passed" in verdict) {
+        return verdict;
+      }
+      const runs = earlier.runs + 1;
+      await records.change(job.id, { timeouts: { commit, runs, reason: verdict.onlyLate } });
+      await log.write({ jobId: job.id, step: "tests", attempt, event: "timeout", detail: `the tests only ran out of time, in run ${runs} of ${MOST_TIMEOUTS}` });
+    }
   };
 
   return {
-    async run(change) {
+    async run(change, attempt) {
       const { job, baseCommit, commit } = change;
       assertJobId(job.id);
-      const install = (await changes.files(baseCommit, commit)).some((file) => PACKAGE_FILE.test(file.path));
+      const changesPackages = (await changes.files(baseCommit, commit)).some((file) => PACKAGE_FILE.test(file.path));
       // The fixer already checked this, but a package change must never reach the container unchecked.
-      const forbidden = install ? await changes.forbidden(baseCommit, commit, job) : undefined;
+      const forbidden = changesPackages ? await changes.forbidden(baseCommit, commit, job) : undefined;
       if (forbidden !== undefined) {
         return { passed: false, reason: `This change is not allowed: ${forbidden}.` };
       }
       if (await hasArchiveAttributes(git, targetRepo, commit)) {
         return { passed: false, isFinal: true, reason: "A .gitattributes file uses export-ignore or export-subst, so the tests would not see exactly this commit." };
       }
-      await container.startedAt();
-      return folders.use({
-        name: job.id,
-        archive: (file) => archiveFiles(git, targetRepo, commit, file),
-        // Changed packages are installed in the job's own folder, never in the shared one.
-        linkPackagesFrom: install ? null : projectFolder,
-      }, (folder) => runAll(folder, install));
+      return withContainer({ jobId: job.id, step: "tests", attempt }, () => runTests(change, changesPackages, attempt));
     },
   };
 }

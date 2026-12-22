@@ -2,6 +2,15 @@ import type { AskAgent } from "./agent.ts";
 import { withoutCodeBlock } from "./text.ts";
 
 const ANSWER_TRIES = 2;
+/** The question before it is JSON on one line, so this cannot be a part of that. */
+const CORRECTION = "\n\nYour last answer was refused: ";
+
+/** The same question once more, with what was wrong with the last answer, or unchanged if nothing was. */
+export const questionAfter = (data: string, problem: string): string =>
+  (problem === "" ? data : `${data}${CORRECTION}${problem}. Answer with the JSON only.`);
+
+/** The question without what was wrong with an earlier answer. */
+export const firstQuestion = (input: string): string => input.split(CORRECTION)[0]!;
 
 /** The fields of a JSON answer, or undefined if it is not JSON. */
 export function fieldsOf(answer: string): Record<string, unknown> | undefined {
@@ -18,8 +27,7 @@ export async function askUntilUsable<T extends object>(
 ): Promise<T> {
   let problem = "";
   for (let answers = 1; answers <= ANSWER_TRIES; answers += 1) {
-    const input = problem === "" ? data : `${data}\n\nYour last answer was refused: ${problem}. Answer with the JSON only.`;
-    const result = read(await ask(input, logged));
+    const result = read(await ask(questionAfter(data, problem), logged));
     if (typeof result !== "string") {
       return result;
     }

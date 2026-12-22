@@ -466,11 +466,15 @@ describe("the container", () => {
     expect(parkReason!.length).toBeLessThan(3_300);
   }, LIMIT);
 
-  test("a timeout rejects the change and cleans up", async () => {
-    const { finish, services } = await setUp({
-      runs: [GOOD, GOOD], settings: { testTimeLimitSeconds: 3 }, docker: { commands: { "check-types": { hang: true } } },
+  test("tests that only run out of time run once more, then the job is parked, and nobody is asked to fix anything", async () => {
+    const { finish, services, recorded, briefs, dockerCalls } = await setUp({
+      settings: { testTimeLimitSeconds: 3 }, docker: { commands: { "check-types": { hang: true } } },
     });
-    expect(await finish()).toMatchObject({ outcome: "parked", attempt: 2, parkReason: expect.stringContaining("did not finish in time") });
+    expect(await finish()).toMatchObject({
+      outcome: "parked", attempt: 1, prNumber: null, checks: { tests: "ran out of time" }, parkReason: expect.stringMatching(/^the tests only ran out of time, 2 times[^]*did not finish in time/),
+    });
+    expect([await recorded(), await briefs()].map((calls) => calls.length)).toEqual([1, 0]);
+    expect((await dockerCalls()).filter(({ args }) => args.includes("check-types"))).toHaveLength(2);
     expect(existsSync(path.join(services, "fs", "tmp", "nightshift-job-1"))).toBe(false);
   }, LIMIT);
 

@@ -17,6 +17,8 @@ import { readLines } from "./helpers.ts";
 import { createTarget, gitIn, planRuns, settingsFor } from "./target-repo.ts";
 
 const LIMIT = 120_000;
+/** For a shift that only pretends to have died. A real one would have given its lock back. */
+const noLock = async () => ({ release: async () => {} });
 const NOW = Date.parse("2026-12-21T18:00:00Z");
 const manifest = (range: string) => `${JSON.stringify({ name: "target", dependencies: { "left-pad": range } }, null, 2)}\n`;
 const LOCKFILE = JSON.stringify({
@@ -133,7 +135,7 @@ test("a shift that dies in a job and starts again keeps one folder, one sum and 
   const { shiftWith, runs, log, report, recorded, entries } = await setUp({ tirion: [limitedFor("10m"), GOOD] });
   const until = "2026-12-21T19:00:00Z";
   // The first shift never wakes up from its pause, so it writes nothing more, as if its process had died.
-  void shiftWith(until, { clock: { now: () => new Date(NOW), sleep: () => new Promise(() => {}) }, timer: () => () => {} });
+  void shiftWith(until, { clock: { now: () => new Date(NOW), sleep: () => new Promise(() => {}) }, timer: () => () => {}, lockState: noLock });
   await vi.waitFor(async () => expect((await log()).at(-1)?.event).toBe("paused"), { timeout: 60_000, interval: 50 });
 
   expect(await shiftWith(until, { clock: fastClock(NOW + 20 * 60_000) })).toBe(0);
@@ -171,6 +173,30 @@ test("a limit that resets after the end time leaves the job to the next shift, w
   expect(await recorded()).toHaveLength(2);
   expect(await entries()).toMatchObject([{ status: "finished" }]);
   expect((await log(next)).filter(({ jobId }) => jobId === JOB_ID).every(({ attempt }) => attempt === 1)).toBe(true);
+}, LIMIT);
+
+test("a container that stops during the tests pauses the shift, and the job goes on with the same try", async () => {
+  const { shiftWith, services, log, report, recorded, entries } = await setUp({ docker: { stopOn: "check-a" }, settings: { autoMerge: false } });
+  const jumping = fastClock(NOW);
+  const file = path.join(services, "docker.json");
+  const clock = {
+    now: jumping.now,
+    // A person starts the container again while the shift waits.
+    sleep: async (ms: number) => {
+      await jumping.sleep(ms);
+      const { stopOn: _stopOn, ...docker } = JSON.parse(await readFile(file, "utf8")) as FakeDocker;
+      if (!docker.running) {
+        await writeFile(file, JSON.stringify({ ...docker, running: true }));
+      }
+    },
+  };
+  expect(await shiftWith("2026-12-21T18:30:00Z", { clock })).toBe(0);
+  expect(await recorded()).toHaveLength(1);
+  expect(await entries()).toMatchObject([{ status: "finished", reason: expect.stringContaining("pull/1") }]);
+  const lines = (await log()).filter(({ jobId }) => jobId === JOB_ID);
+  expect(lines.filter(({ event }) => event === "paused")).toMatchObject([{ step: "tests", data: { waitsFor: "Docker or the container" } }]);
+  expect(lines.every(({ attempt }) => attempt === 1)).toBe(true);
+  expect(await report()).toContain("it waits for Docker or the container");
 }, LIMIT);
 
 test("the heartbeat beats during a long step and during a pause, and stops with the shift", async () => {

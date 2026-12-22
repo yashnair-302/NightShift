@@ -9,6 +9,7 @@ import { SetupError } from "./setup-error.ts";
 import type { SonarClient, SonarIssue } from "./sonar.ts";
 import type { StepLog } from "./step-log.ts";
 import { compareText, withoutCodeBlock } from "./text.ts";
+import { questionAfter } from "./usable-answer.ts";
 
 const ID_PREFIX = "debt-";
 const HASH_LENGTH = 16;
@@ -195,8 +196,8 @@ async function judge(candidates: readonly Candidate[], ask: AskAgent, log: StepL
   });
   let problem = "";
   for (let attempt = 1; attempt <= ANSWER_TRIES; attempt += 1) {
-    const input = problem === "" ? data : `${data}\n\nYour last answer was refused: ${problem}. Answer with the JSON only.`;
-    const decisions = readDecisions(await ask(input, { ...LOGGED, attempt }));
+    const isUsable = (answer: string): boolean => typeof readDecisions(answer) !== "string";
+    const decisions = readDecisions(await ask(questionAfter(data, problem), { ...LOGGED, attempt }, isUsable));
     if (typeof decisions !== "string") {
       return decisions;
     }
@@ -266,9 +267,9 @@ export async function scout({ sonar, base, ask, log }: ScoutOptions): Promise<Sc
   return { jobs, skipped, risky };
 }
 
-/** Also matches a temporary file that a crash left behind. */
+/** Also matches a temporary file that a crash left behind, whose name holds the id of its process. */
 function isScoutFile(name: string, prefix: string): boolean {
-  return name.startsWith(prefix) && /-[0-9a-f]{16}\.json(\.tmp)?$/.test(name);
+  return name.startsWith(prefix) && /-[0-9a-f]{16}\.json(\.\d{1,10})?(\.tmp)?$/.test(name);
 }
 
 export interface WrittenResult {

@@ -3,6 +3,7 @@ import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomic } from "./atomic-file.ts";
 import { resumeTime, systemClock, type Clock } from "./clock.ts";
+import { withoutWaiting, type WithContainer } from "./container-wait.ts";
 import type { Brief } from "./job.ts";
 import { classify, lastLines, parseReport, type Outcome, type TirionReport, type TirionRun } from "./outcome.ts";
 import { unlessMissing } from "./paths.ts";
@@ -26,6 +27,8 @@ export interface FixerOptions {
   waitSeconds: number;
   /** Makes the lockfile of a package job in the container. */
   lockfiles?: LockfileMaker;
+  /** Waits for a container that is away. Without it, that is an error. */
+  withContainer?: WithContainer;
   clock?: Clock;
   /** The shift's end time. A pause that would last longer ends there with a ShiftOver. */
   endsAt?: Date;
@@ -86,7 +89,7 @@ function runData(run: TirionRun, report: TirionReport): Record<string, unknown> 
 }
 
 export function createFixer(options: FixerOptions): Fixer {
-  const { worktrees, runTirion, log, stateFolder, waitSeconds, lockfiles, clock = systemClock, endsAt } = options;
+  const { worktrees, runTirion, log, stateFolder, waitSeconds, lockfiles, withContainer = withoutWaiting, clock = systemClock, endsAt } = options;
   const fileOf = (jobId: string) => path.join(stateFolder, `${jobId}.json`);
   const remember = (jobId: string, activity: Activity) => writeFileAtomic(fileOf(jobId), JSON.stringify(activity));
   const forget = (jobId: string) => rm(fileOf(jobId), { force: true });
@@ -128,7 +131,9 @@ export function createFixer(options: FixerOptions): Fixer {
       if (lockfiles === undefined) {
         throw new Error("This crew cannot make a lockfile.");
       }
-      const made = await lockfiles.make({ job: request.job, worktreePath: worktree.path, resetTo: request.resetTo });
+      const { job, attempt, resetTo } = request;
+      // Only npm runs again after a pause, not Tirion.
+      const made = await withContainer({ jobId: job.id, step: "fix", attempt }, () => lockfiles.make({ job, worktreePath: worktree.path, resetTo }));
       await report(request, { event: "npm", detail: made.made ? made.command : made.reason });
       if (!made.made) {
         return { status: "rejected", reason: made.reason };

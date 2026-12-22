@@ -2,7 +2,9 @@
 
 An overnight maintenance crew for one repository. It will fix technical debt, update packages and look after its own pull requests.
 
-**Status:** a shift runs a whole night: two scouts find SonarQube issues and package updates, the foreman orders them, and the jobs run one at a time from a queue on disk, each to a pull request, with tests in a container, the quality gate and an optional merge. The Skeptic, an AI model, reviews each change. The restart of a killed shift, the heartbeat, the summed costs and the morning report have worked in a real shift. The merge, the spending cap, the pauses that end with the shift, the rebuild of conflicting pull requests and the flaky test checks have still only been tested with stand-ins. **Keep `autoMerge` at `false` for now.**
+**Status:** a shift runs a whole night: two scouts find SonarQube issues and package updates, the foreman orders them, and the jobs run one at a time from a queue on disk, each to a pull request, with tests in a container, the quality gate and an optional merge. The Skeptic, an AI model, reviews each change. The restart of a killed shift, the heartbeat, the summed costs, the morning report and the rebuild of conflicting pull requests have worked in a real shift: on December 22, one of 34 minutes rebuilt three conflicting pull requests and closed the old ones. The merge, the spending cap, the pauses that end with the shift and the flaky test checks have still only been tested with stand-ins. **Keep `autoMerge` at `false` for now.**
+
+Waiting for a paused container and the install of packages that do not fit the base branch were each tried once with the real container on December 22, outside a shift, and worked. **These other parts have only been tested with stand-ins so far**, never in a real shift: waiting for a container that is stopped or does not answer, the lock on the state folder, going on with a damaged or locked file, new jobs for finished work, asking again after a refused answer, assumed costs at the cap, noticing a new commit between two jobs, and the second run of tests that ran out of time. Only the lock was also tested with real processes on Windows; on Linux and macOS it has not been tried.
 
 On December 22 the real Skeptic was tried on 8 changes: 4 real ones, of which it approved 3 and sent 1 to a person, and 4 planted bad ones, which were all refused, 2 by the rules in code and 2 by the agent. One complete live job also ran with the Skeptic that day: the first attempt was lost to a refused shell command, the second passed the tests, the Skeptic and the quality gate, and its pull request waits for a person.
 
@@ -55,7 +57,7 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `containerProjectFolder` | Folder in the container that holds the project's `node_modules` |
 | `testCommands` | List of commands, each a list of arguments. They run at the same time, without a shell |
 | `testTimeLimitSeconds` | Longest time for the tests |
-| `installTimeLimitSeconds` | Longest time for one npm install in the container: the dependency scout's, a lockfile, or the tests' install after a package change |
+| `installTimeLimitSeconds` | Longest time for one npm install in the container: the dependency scout's, a lockfile, or the tests' install when the installed packages do not fit |
 | `idleWaitSeconds` | How long the shift waits before it looks for work again when there is none |
 | `flakyCheckSeconds` | Shortest time between the starts of two flaky test checks, `0` for none (see [Flaky test checks](#flaky-test-checks)) |
 | `maxShiftUsd` | Spending cap of one shift in US dollars, an estimate at list prices (see [The spending cap](#the-spending-cap)) |
@@ -72,7 +74,7 @@ The scout writes job files, and you can write your own. A job file holds an `id`
 { "id": "my-job", "title": "Fix one thing", "instructions": "What to fix, and where" }
 ```
 
-It may also hold `file`, `rule`, `sonarType` and `issues` (a list of `{ "line": 1, "message": "..." }`) for the pull request text, and `mayMergeAlone`. Without `"mayMergeAlone": true`, a person must merge the change. The scouts also write `risky` and `package`; only a job with a `package` may change the package files. A job file with `replaces` is refused, because only a shift decides which pull request a job replaces.
+It may also hold `file`, `rule`, `sonarType` and `issues` (a list of `{ "line": 1, "message": "..." }`) for the pull request text, and `mayMergeAlone`. Without `"mayMergeAlone": true`, a person must merge the change. The scouts also write `risky` and `package`; only a job with a `package` may change the package files. A job file with `replaces` or `repeats` is refused, because only a shift decides which pull request a job replaces or which work is done again.
 
 ## How the scout finds jobs
 
@@ -83,7 +85,7 @@ The output folder gets one `<job id>.json` per job, and `skipped.json` with the 
 - SonarQube's last scan must be of the latest commit of the base branch on GitHub, or the line numbers could be wrong. If not, the `scout` command stops with exit code 2, and the shift waits and tries again later.
 - What the agent leaves out as risky still becomes a job, at the end of the queue, which a person must merge. What the change policy forbids does not. `skipped.json` lists these jobs under `riskyForPerson`, and they get no job file.
 - A job for a file that is not JavaScript or TypeScript gets `"mayMergeAlone": false`, because the target's tests do not cover it. A person must merge it.
-- The same file and rule always get the same job id. If an issue comes back after its job finished, the crew sees the job as done.
+- The same file and rule always get the same job id. What happens when an issue comes back after its job finished is described under [Finished work that is found again](#finished-work-that-is-found-again).
 - An invalid answer gets one more try, then the scout fails with exit code 1. A usage limit is waited out.
 
 The agent runs on the signed-in Claude plan, never on an API key. The wording of Claude Code's own errors has not been checked against a real failure; correct it in `src/claude-provider.ts` or `src/outcome.ts` if a logged message differs.
@@ -106,7 +108,7 @@ The target's packages are third-party code, so npm only ever runs in the contain
 | Vulnerable packages that are not direct | One job that updates only the lockfile, for a person to merge |
 | ... that npm can fix only with a major update of a direct package | Skipped, with that reason |
 
-The shift writes the jobs and the skipped packages with their reasons to `state/scouts/dependencies/`, like the debt scout's output. A job id holds the package and its new version, so a finished update is not made again, and a newer version gets a new job.
+The shift writes the jobs and the skipped packages with their reasons to `state/scouts/dependencies/`, like the debt scout's output. A job id holds the package and its new version, so a newer version is other work and gets a new job.
 
 ## How a package job changes code
 
@@ -130,7 +132,7 @@ The foreman merges both scouts' jobs into one queue, in these groups:
 
 A Claude agent may change the order inside a group, and hold a job back for tonight when it touches the same file as another job. Code checks its answer: every job exactly once, and no job in another group. A wrong or missing answer means the plain order. The log says what it changed.
 
-The queue is `state/queue.json`, always replaced in one move. Each job in it is queued, running, finished or skipped, with a reason. The `claim` step marks a job running; after a crash, a running job continues from its checkpoint before anything else. A job id that finished, also in an earlier night, is never queued again. If the queue file is broken, the shift stops with exit code 2; move the file away, and the checkpoints still tell which jobs finished.
+The queue is `state/queue.json`, always replaced in one move. Each job in it is queued, running, finished or skipped, with a reason. The `claim` step marks a job running; after a crash, a running job continues from its checkpoint before anything else. A job id that finished, also in an earlier night, is never queued again; if its work must be done again, that is a new job with a new id. If the queue file is broken, the shift stops with exit code 2; move the file away, and the checkpoints still tell which jobs finished.
 
 ## The shift
 
@@ -142,11 +144,15 @@ node dist/main.js shift settings.json --until 2026-12-23T06:00
 `--until` takes the next time the clock shows `HH:MM`, or a full date and time.
 
 - It checks the setup once, then runs both scouts, the foreman and the jobs, one at a time.
-- When the queue is empty, and after a merge, it runs the scouts again. If SonarQube has not scanned the latest base commit yet, the debt scout tries again after each job and each wait. If there is still nothing to do, it waits `idleWaitSeconds` and looks again.
+- Only one `shift` or single job run works with a state folder at a time. A second one ends at once with exit code 2 and changes no file. The lock is a named pipe on Windows and a socket elsewhere, so it ends with the process: after a crash or a power cut, the next start works right away. `report`, `scout` and `babysit` need no lock and work while a shift runs.
+- When the queue is empty, after a merge, and when a quick look between two jobs finds a new commit on the base branch, it runs the scouts again. A look that fails changes nothing. If SonarQube has not scanned the latest base commit yet, the debt scout tries again after each job and each wait. If there is still nothing to do, it waits `idleWaitSeconds` and looks again.
 - A scout that fails keeps its last list for the same base commit, and the failure is logged. A job that stops with an error is skipped, and queued again after the next wait.
 - It starts no new job after the end time; a job that is running then may finish. At the end it runs the pull request recheck of `babysit`.
-- An agent is asked again only when its facts changed, and npm at most once an hour for the same base commit. Otherwise the last answer is used, so waiting without news costs nothing. A failed look at npm is not remembered: the next look tries again.
+- An agent is asked again only when its facts changed, and npm at most once an hour for the same base commit. Otherwise the last answer is used, so waiting without news costs nothing. A failed look at npm is not remembered: the next look tries again. An answer that was refused is kept for 30 minutes only.
 - A setup problem stops the shift with exit code 2 and a message, after the report is written.
+- If Docker or the container goes away during a shift, that is a pause and no setup problem. The shift looks again every minute, and then repeats only the interrupted work, without using up a try. If the container goes away four times during the same work, that work stops with an error. NightShift never starts the container itself. At the start of a shift, and for a single job, a missing container still stops at once.
+- A job whose checkpoint cannot be read is held back, and so is every other job for the same work. It is never started from the beginning, its file stays as it is, and the report names it. Everything else goes on. The same goes for an unexpected error in planning or closing rebuilds, in the foreman's step and in a flaky test check: it is logged as failed.
+- A file that is locked for a moment, for example by a virus scanner, is tried again for about 10 seconds.
 - A usage limit pauses the shift until the reset. A pause that would last past the end time ends there: the job stays unfinished, loses no attempt and continues in the next shift, and this shift ends normally. A single job has no end time and waits as long as it takes.
 
 ### One shift, one folder
@@ -159,7 +165,7 @@ The log and the report may be published, so the home folder is written as `~` in
 
 ### Conflicting pull requests
 
-After a person merges one update, others that change the same lockfile conflict. At its start and for every new commit of the base branch, the shift looks at the open pull requests of its finished jobs, before it plans the queue. This has still only been tested with stand-ins so far.
+After a person merges one update, others that change the same lockfile conflict. At its start and for every new commit of the base branch, the shift looks at the open pull requests of its finished jobs, before it plans the queue.
 
 - One is rebuilt only if GitHub says that it conflicts, it is still open, and its head is the commit that the crew pushed last. If a person pushed to it, it is left alone.
 - The rebuild is the scouts' new job for the same file and rule, or for the same package, so it has today's line numbers and versions. If the scouts no longer find the work, nothing changes and the report says that the pull request can be closed. If a scout skipped it, the report gives the reason.
@@ -167,6 +173,19 @@ After a person merges one update, others that change the same lockfile conflict.
 - The old pull request is closed only after the new one passed its tests, the Skeptic without a rejection, the gate and the other GitHub checks, and has no conflict itself. One that only waits for you to merge counts as good. Right before that, the shift checks again that the old one is open and holds the crew's commit. It gets one comment, "Replaced by #2, because this one conflicted with the base branch." No branch is deleted or force-pushed.
 - If the new job is parked for another reason, the old pull request stays open. The same base commit is never tried twice.
 - After a crash, a repeat finds the new pull request, the comment and the closing that are already there. `state/rebuilds.json` lists the old pull requests that need no look any more.
+
+### Finished work that is found again
+
+If the scouts find the work of a finished job again, it depends on how that job ended:
+
+| The earlier job | What happens |
+|---|---|
+| Parked without a pull request, and the base branch has a new commit since | A new job |
+| Merged, and the base commit holds the merge | A new job |
+| Its pull request is open | No new job; a conflict is handled as above |
+| A person closed its pull request | Never a new job; "Left out" in the report says so |
+
+The new job gets the next id of the same row, such as `<first job id>-r2`. After three jobs without a pull request there is no further one, and the report says so. Rebuilds count in that number, and a merge starts it anew. A newer version of a package is other work. The plan is made from the saved jobs each time, so a crash never leads to two jobs for the same work.
 
 ### Flaky test checks
 
@@ -176,17 +195,17 @@ When the scouts found nothing to do, the shift runs the target's tests on the la
 - It starts only if it would end before the shift does, at its longest: `testTimeLimitSeconds`, `installTimeLimitSeconds` and 20 minutes for the container's folder. With the example settings that is 40 minutes, so a short rehearsal runs none.
 - If the base commit has another lockfile than `containerProjectFolder`, its packages are installed in the check's own folder first.
 - `state/flaky-tests.json` counts for each commit and command how often it passed and failed, over all shifts, with the end of the last 3 failures. It keeps the last 20 commits. A command that did both on one commit is flaky; one that always failed is broken.
-- A container that is gone stops the shift, as in a job. A check during which it was restarted, or whose packages could not be installed, counts for nothing.
+- If the container goes away, the check waits for it, as a job does, and runs again only if there is still enough time. A check whose packages could not be installed counts for nothing.
 
 ### The heartbeat
 
-Every 10 minutes, one line in the log and on the console says what is going on, how many jobs are done and queued, and what the models cost so far. It also beats during a long step and a pause. If it fails, the shift goes on.
+Every 10 minutes, one line in the log and on the console says what is going on, how many jobs are done and queued, and what the models cost so far. It also beats during a long step and a pause. While the container is away, it says since when and for how long the shift has been waiting. If it fails, the shift goes on.
 
 ### The spending cap
 
-The Claude plan is not billed per request, so every cost here is **an estimate at list prices**, as Tirion and Claude Code report it. Failed runs count too. A run that reported no number counts as "cost unknown"; the log and the report say how many there were, and no price is guessed. A cost above zero that would round to `$0.00` is shown as `under $0.01`.
+The Claude plan is not billed per request, so every cost here is **an estimate at list prices**, as Tirion and Claude Code report it. Failed runs count too. A run that reported no number counts as "cost unknown"; the log and the report say how many there were, and show no guess as spent. A cost above zero that would round to `$0.00` is shown as `under $0.01`.
 
-`maxShiftUsd` is checked before each new job and before the scouts, the foreman and the reporter ask a model. Once it is reached, no new job starts. A job that is running may finish, so **the sum can go over the cap by about one job**. Then the shift waits for its end time without using a model, and still rechecks the pull requests and writes the report.
+`maxShiftUsd` is checked before each new job and before the scouts, the foreman and the reporter ask a model. For the cap alone, a run of unknown cost counts as the average of the known runs of the same agent in this shift, or, if there are none, as $0.20 for the fixer and $0.05 for the others. If that made the difference, the log and the report say that a part is assumed. Once the cap is reached, no new job starts. A job that is running may finish, so **the sum can go over the cap by about one job**. Then the shift waits for its end time without using a model, and still rechecks the pull requests and writes the report.
 
 ## The morning report
 
@@ -195,7 +214,7 @@ Every shift ends with `report.md` in its folder, also when a setup problem stops
 | Section | What it says |
 |---|---|
 | At a glance | Start, end, time run, jobs and the estimated cost |
-| Needs you | Open pull requests, as "ready to merge" or "look first" with the reasons, then the parked jobs |
+| Needs you | Open pull requests, as "ready to merge" or "look first" with the reasons, then the parked jobs and those whose saved state cannot be read |
 | Merge in this order | The open pull requests, the ones ready to merge first and vulnerable packages first in each group, and which ones conflict |
 | Merged | What was merged, and how to undo it |
 | Rebuilt pull requests | One line for each one that conflicted: rebuilt, replaced, already fixed, or not possible and why. Left out if there was none |
@@ -203,7 +222,7 @@ Every shift ends with `report.md` in its folder, also when a setup problem stops
 | Fixed on the second try | What failed first, its likely cause, and the result |
 | Went wrong | Crashes, pauses, timeouts, failures, and gaps of more than 15 minutes in the log |
 | Flaky tests | How often the same tests ran again, which command was flaky or broken and the end of one failure, or why no check ran |
-| Left out | Skipped and held back work, by reason |
+| Left out | Skipped and held back work, and finished work that is not done again, by reason |
 | Numbers | Issues and vulnerable packages at the start and the end, tokens and estimated cost per role, time per job |
 
 - "Ready to merge" means that the tests and the gate passed, the Skeptic approved exactly this commit, code found no fact for a person, there is no conflict, and the pull request still holds the commit that the crew checked. Everything else is "look first".
@@ -254,9 +273,12 @@ Every Tirion run has a unique id in its command line, saved in `state/` before i
 
 The target's code never runs on this machine. NightShift sends the files of exactly the fix's commit to a new folder, `/tmp/nightshift-<job id>`, in the container, links the installed `node_modules` there and runs the test commands at the same time. All must exit with 0. The container needs `sh`, `tar`, `tr`, `grep`, `sleep`, `cat`, `npm` and `/proc`.
 
-- A failed test or a timeout rejects the fix, and the end of the output goes to Tirion for the second try.
-- A commit that changes the package files installs them first with `npm ci --ignore-scripts` instead of linking them. A package file change that the job may not make is rejected.
-- If Docker or the container does not answer, the crew stops and the job resumes at the next start.
+- A failed test rejects the fix, and the end of the output goes to Tirion for the second try.
+- If every command that failed only ran out of time, there is nothing to fix: the tests run once more, and after a second time the job is parked with that reason. Nobody is asked for a fix.
+- If the commit's lockfile is not the one in `containerProjectFolder`, for example after a person merged an update, its packages are installed first with `npm ci --ignore-scripts` in the job's own folder, instead of linking the others. A package file change that the job may not make is rejected.
+- If that install fails although the job changed no package file, it says nothing about the fix, so it uses up no try. The job stops and other jobs go on. After three such installs in total it is parked without a pull request.
+- `state/tests/` holds how often a job's install failed and its tests ran out of time, so a crash gives no further run.
+- If Docker or the container goes away during a shift, the tests wait for it (see [The shift](#the-shift)). A single job stops, and resumes at the next start.
 - Before and after each run, NightShift ends the processes that carry this job's marker and removes this job's folder. It never starts or stops a container.
 
 ## The Skeptic
@@ -296,7 +318,7 @@ Network errors and GitHub's rate limit are waited out up to four times without u
 
 ## The babysitter
 
-When the tests, the quality gate or another GitHub check rejects the first try, a Claude agent without tools reads the job, the diff and the reason, and briefs Tirion for the second try. It is not asked after a failure of Tirion itself or a rejection by the skeptic.
+When a failed test, the quality gate or another GitHub check rejects the first try, a Claude agent without tools reads the job, the diff and the reason, and briefs Tirion for the second try. It is not asked after a failure of Tirion itself or a rejection by the skeptic.
 
 - Tirion gets the full reason from code first, then the brief, marked as advice. The second fix goes through the same checks as the first.
 - If the agent says that a person must decide, the job is parked with its cause as the reason.
@@ -305,7 +327,7 @@ When the tests, the quality gate or another GitHub check rejects the first try, 
 
 The job's final state holds the first failure, the brief and what the second try changed. The change summary shows them under "What went wrong first", with the agent's words marked as such.
 
-`babysit` looks at the pull request of every finished job: merged, closed or open, and for an open one whether it conflicts with the base branch, still holds the commit that the crew pushed last, and passes the gate. It reads the gate once, for the current head, and does not wait for a result. It only reads, and it changes no job. It prints one line for each and writes `state/pull-requests.json`. The exit code is 1 if one could not be read, and 2 if something needs you, such as a missing sign-in.
+`babysit` looks at the pull request of every finished job: merged, closed or open, and for an open one whether it conflicts with the base branch, still holds the commit that the crew pushed last, and passes the gate. It reads the gate once, for the current head, and does not wait for a result. It only reads, and it changes no job. It prints one line for each and writes `state/pull-requests.json`. The exit code is 1 if one, or the saved state of a job, could not be read, and 2 if something needs you, such as a missing sign-in.
 
 ## Tests
 

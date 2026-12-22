@@ -1,6 +1,6 @@
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
-import type { Container, ContainerCommand } from "./docker.ts";
+import { ContainerRestarted, type Container, type ContainerCommand } from "./docker.ts";
 import type { Git } from "./git.ts";
 import { lastLines } from "./outcome.ts";
 import type { ProgramRun } from "./program.ts";
@@ -56,6 +56,8 @@ export interface WorkFolder {
   run(command: readonly string[], timeLimitMs: number, mostBytes?: number): Promise<ProgramRun>;
   /** Reads one file of `repo` as text. Only this ever comes back from the container. */
   read(file: string, timeLimitMs: number): Promise<ProgramRun>;
+  /** Throws if the container went away since the folder was made. That also ends a command, but says nothing about it. */
+  assertSameContainer(): Promise<void>;
 }
 
 export interface UseFolder {
@@ -121,6 +123,12 @@ export function createContainerFolders(container: Container, temporaryFolder: st
         return container.exec(call);
       };
       const clean = () => housekeeping("clean", CLEAN_SCRIPT, [`${MARKER}=${options.name}`, folder]);
+      const startedAt = await container.startedAt();
+      const assertSameContainer = async (): Promise<void> => {
+        if ((await container.startedAt()) !== startedAt) {
+          throw new ContainerRestarted("The container was restarted while something ran in it.");
+        }
+      };
       // A crash may have left an earlier run behind.
       await clean();
       try {
@@ -130,7 +138,12 @@ export function createContainerFolders(container: Container, temporaryFolder: st
           variables,
           run: exec,
           read: (file, timeLimitMs) => exec(["cat", "--", file], timeLimitMs),
+          assertSameContainer,
         });
+      } catch (error) {
+        // A container that went away explains any other error.
+        await assertSameContainer();
+        throw error;
       } finally {
         await clean();
       }

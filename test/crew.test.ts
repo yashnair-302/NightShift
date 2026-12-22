@@ -1,3 +1,5 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { describe, expect, test } from "vitest";
 import { runJob, startCrew } from "../src/crew.ts";
 import type { Brief } from "../src/job.ts";
@@ -246,6 +248,17 @@ describe("starting the crew", () => {
     expect(calls).toEqual(["claim", "worktree", "fix"]);
     ready = true;
     expect(await startCrew([], options)).toMatchObject([{ state: { outcome: "merged", attempt: 1 } }]);
+  });
+
+  test("names a job whose saved state cannot be read, never starts it, and runs the others", async () => {
+    const { root, calls, options } = await setUp();
+    await mkdir(path.join(root, "state"));
+    await writeFile(path.join(root, "state", "job-job-1.json"), "{");
+    expect(await startCrew([job, { ...job, id: "job-2" }], options)).toMatchObject([
+      { finished: false, jobId: "job-1", stopsCrew: false, error: expect.stringContaining("its saved state cannot be read") }, { finished: true, state: { job: { id: "job-2" } } },
+    ]);
+    expect(calls).toEqual(ALL_CALLS);
+    expect(await readFile(path.join(root, "state", "job-job-1.json"), "utf8")).toBe("{");
   });
 
   test("runs a job that was saved but had not finished any step", async () => {

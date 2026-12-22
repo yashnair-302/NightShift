@@ -5,6 +5,7 @@ import { createGitHub, GitHubRefusal, type GitHub } from "./github.ts";
 import type { Timer } from "./heartbeat.ts";
 import { createProgram } from "./program.ts";
 import { createRemote, type IsExpectedAddress, type Remote } from "./remote.ts";
+import type { LockState } from "./state-lock.ts";
 import type { Settings } from "./settings.ts";
 import { SetupError } from "./setup-error.ts";
 import { createPatience, type Patiently } from "./temporary-problem.ts";
@@ -20,6 +21,8 @@ export interface TestSeams {
   clock?: Clock;
   /** Makes the heartbeat beat. */
   timer?: Timer;
+  /** For a run that a test only pretends to have died: its real process still lives, and would hold the real lock. */
+  lockState?: LockState;
 }
 
 export interface Services {

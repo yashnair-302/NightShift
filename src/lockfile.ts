@@ -4,10 +4,10 @@ import { archiveFiles, type ContainerFolders } from "./container-folder.ts";
 import type { Git } from "./git.ts";
 import type { Job } from "./job.ts";
 import { unlessMissing } from "./paths.ts";
-import { describeRun } from "./container-tests.ts";
+import { describeRun, LOCKFILE } from "./container-tests.ts";
 
+export { LOCKFILE };
 export const MANIFEST = "package.json";
-export const LOCKFILE = "package-lock.json";
 
 /** Makes the lockfile from exactly the given package.json, and never runs a package's scripts. */
 export const LOCK_ONLY = ["npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"];
@@ -88,10 +88,12 @@ export function createLockfileMaker({ folders, git, targetRepo, installTimeLimit
         // npm audit fix ends with 1 when some vulnerabilities are left; the lockfile can still be better.
         const isFine = npm.exitCode === 0 || (change.kind === "lockfile" && npm.exitCode === 1 && !npm.timedOut);
         if (!isFine) {
+          await folder.assertSameContainer();
           return { made: false, reason: `npm could not make ${LOCKFILE}.\n\n${describeRun(command, npm)}` };
         }
         const back = await folder.read(LOCKFILE, limitMs);
         if (back.exitCode !== 0 || !isLockfile(back.stdout)) {
+          await folder.assertSameContainer();
           return { made: false, reason: `npm left no readable ${LOCKFILE} behind` };
         }
         if (back.stdout === oldLockfile) {

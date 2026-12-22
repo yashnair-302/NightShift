@@ -135,7 +135,7 @@ export async function orderJobs(jobs: readonly Job[], ask: AskAgent, log: StepLo
   });
   let answer: ForemanResult | string;
   try {
-    answer = readOrder(await ask(data, LOGGED), plain);
+    answer = readOrder(await ask(data, LOGGED, (text) => typeof readOrder(text, plain) !== "string"), plain);
   } catch (error) {
     if (error instanceof SetupError || endsWork(error)) {
       throw error;

@@ -1,22 +1,30 @@
 import type { AskAgent } from "./agent.ts";
 import type { Clock } from "./clock.ts";
+import { firstQuestion } from "./usable-answer.ts";
 
 const HOUR_MS = 60 * 60_000;
+const REFUSED_MS = 30 * 60_000;
 
 /**
- * Asks an agent only when its facts changed, and else gives its earlier answer, also one that was not usable.
- * `keyOf` leaves out of the question what is no news. The scope, such as a commit, is a fact that is not in the question.
+ * Asks an agent only when its facts changed, and else gives its earlier answer. One that was refused is kept only for
+ * a while, so that it is not asked in every round and one bad moment does not last all night. `keyOf` leaves out of
+ * the question what is no news. The scope, such as a commit, is a fact that is not in the question.
  */
-export function rememberAnswers(ask: AskAgent, keyOf: (input: string) => string = (input) => input): (scope?: string) => AskAgent {
-  const answers = new Map<string, string>();
-  return (scope = "") => async (input, logged) => {
-    const key = JSON.stringify([scope, keyOf(input)]);
-    const known = answers.get(key);
-    if (known !== undefined) {
-      return known;
+export function rememberAnswers(ask: AskAgent, clock: Clock, keyOf: (input: string) => string = (input) => input): (scope?: string) => AskAgent {
+  const answers = new Map<string, { answer: string; until: number }>();
+  return (scope = "") => async (input, logged, isUsable = () => true) => {
+    const keyFor = (question: string): string => JSON.stringify([scope, keyOf(question)]);
+    const known = answers.get(keyFor(input));
+    if (known !== undefined && clock.now().getTime() < known.until) {
+      return known.answer;
     }
-    const answer = await ask(input, logged);
-    answers.set(key, answer);
+    const answer = await ask(input, logged, isUsable);
+    if (isUsable(answer)) {
+      // A corrected answer also answers the first question, whose own answer was refused.
+      answers.set(keyFor(firstQuestion(input)), { answer, until: Infinity });
+    } else {
+      answers.set(keyFor(input), { answer, until: clock.now().getTime() + REFUSED_MS });
+    }
     return answer;
   };
 }

@@ -1,5 +1,7 @@
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
+import { DamagedCheckpoint } from "../src/checkpoint-store.ts";
 import type { JobResult } from "../src/crew.ts";
 import type { DependencyScoutResult } from "../src/dependency-scout.ts";
 import { createFlakyChecks, type FlakyChecks } from "../src/flaky-check.ts";
@@ -33,16 +35,22 @@ interface Plan {
   /** How long nothing ran before a restart. */
   goneMs?: number;
   rebuilds?: Rebuilds;
+  foremanError?: Error;
+  /** A person pushes to the base branch after this many jobs. */
+  pushAfter?: number;
+  /** The look between two jobs fails. */
+  peekError?: Error;
+  hasFinished?: (jobId: string) => Promise<boolean>;
   /** Switches flaky test checks on: how often, how long each may take and takes, and what goes wrong. */
   flaky?: { everyMinutes: number; longestMinutes: number; minutes: number; error?: Error };
 }
 
-async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinutes = 5, recheckError, capAfter = Infinity, goneMs, rebuilds, flaky }: Plan = {}) {
+async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinutes = 5, recheckError, capAfter = Infinity, goneMs, rebuilds, flaky, foremanError, pushAfter = Infinity, peekError, hasFinished }: Plan = {}) {
   const root = await temporaryDirectory();
   const clock = fastClock();
   const log = createFileStepLog(path.join(root, "runs"), () => clock.now());
   const finishedEarlier = new Set<string>();
-  const queue = createFileQueue({ file: path.join(root, "state", "queue.json"), hasFinished: async (id) => finishedEarlier.has(id), clock });
+  const queue = createFileQueue({ file: path.join(root, "state", "queue.json"), hasFinished: hasFinished ?? (async (id) => finishedEarlier.has(id)), clock });
   const calls: string[] = [];
   let merges = 0;
   const next = <T>(list: T[], fallback: T): T => (list.length > 1 ? list.shift()! : list[0] ?? fallback);
@@ -54,8 +62,16 @@ async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinu
     }
     return value;
   };
+  const jobsRun = () => calls.filter((call) => call.startsWith("job")).length;
+  const baseNow = () => `base-${merges + Number(jobsRun() >= pushAfter)}`;
   const scouts: ShiftScouts = {
-    base: async () => ({ commit: `base-${merges}`, files: new Map() }),
+    base: async () => ({ commit: baseNow(), files: new Map() }),
+    async peekBase() {
+      if (peekError !== undefined) {
+        throw peekError;
+      }
+      return baseNow();
+    },
     debt: () => answer("debt", debt, { jobs: [], skipped: [], risky: [] }),
     dependencies: () => answer("deps", deps, { jobs: [], skipped: [] }),
   };
@@ -82,6 +98,9 @@ async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinu
     scouts,
     foreman: async (jobs) => {
       calls.push("foreman");
+      if (foremanError !== undefined) {
+        throw foremanError;
+      }
       return { order: jobs, held: [] };
     },
     queue,
@@ -102,7 +121,7 @@ async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinu
       }
     },
     idleWaitSeconds: 600,
-    whyCapped: () => (calls.filter((call) => call.startsWith("job")).length < capAfter ? undefined : "the cap is reached"),
+    whyCapped: () => (jobsRun() < capAfter ? undefined : "the cap is reached"),
     countDebt: async (at) => void counted.push(at),
     ...(goneMs === undefined ? {} : { goneMs }),
     ...(rebuilds === undefined ? {} : { rebuilds }),
@@ -324,7 +343,7 @@ describe("flaky test checks", () => {
 
 describe("rebuilds", () => {
   const second = job("debt-a-r2", { replaces: { jobId: "debt-a", number: 1, url: "url", baseCommit: "base-0" } });
-  const rebuildsWith = (settle: () => Promise<void>): Rebuilds => ({ plan: async () => ({ jobs: [second], covered: new Set(["debt-new"]) }), settle });
+  const rebuildsWith = (settle: () => Promise<void>): Rebuilds => ({ plan: async () => ({ jobs: [second], covered: new Set(["debt-new"]), neverAgain: [] }), settle });
 
   test("are queued instead of the scouts' own job, and the old pull request is settled before the job counts as finished", async () => {
     const statuses: (string | undefined)[] = [];
@@ -342,6 +361,80 @@ describe("rebuilds", () => {
     expect(over.calls.at(-1)).toBe("recheck");
     const signedOut = await setUp({ rebuilds: rebuildsWith(async () => Promise.reject(new SetupError("not signed in"))) });
     await expect(signedOut.run()).rejects.toThrow("not signed in");
+  });
+});
+
+describe("a new commit on the base branch", () => {
+  const three = [debtResult(job("debt-a"), job("debt-b"), job("debt-c"))];
+
+  test("is noticed between two jobs, and the shift plans again", async () => {
+    const { run, calls, root } = await setUp({ debt: three, minutes: 14, pushAfter: 1 });
+    await run();
+    expect(calls.slice(0, 8)).toEqual(["debt", "deps", "foreman", "job debt-a", "debt", "deps", "foreman", "job debt-b"]);
+    expect(calls.slice(8, 9)).toEqual(["job debt-c"]);
+    expect((await readStepLog(root)).filter(({ detail }) => detail?.includes("has a new commit"))).toHaveLength(1);
+  });
+
+  test("changes nothing while the look fails or finds the same commit", async () => {
+    for (const plan of [{ pushAfter: 1, peekError: new SetupError("not signed in") }, {}]) {
+      const { run, calls } = await setUp({ debt: three, minutes: 14, ...plan });
+      await run();
+      expect(calls.slice(0, 6)).toEqual(["debt", "deps", "foreman", "job debt-a", "job debt-b", "job debt-c"]);
+    }
+  });
+});
+
+describe("trouble with one piece of work does not stop the shift", () => {
+  const failuresIn = async (root: string) => (await readStepLog(root)).filter(({ event }) => event === "failed").map(({ detail }) => detail);
+
+  test("a damaged checkpoint of the running job: it is held back and never started again, and the others run", async () => {
+    const damaged = new DamagedCheckpoint("its saved state cannot be read");
+    const night = await setUp({
+      debt: [debtResult(job("debt-a"), job("debt-b"))], results: { "debt-a": [damaged] }, minutes: 25,
+      hasFinished: async (id) => (id === "debt-a" ? Promise.reject(damaged) : false),
+    });
+    await night.queue.claim(job("debt-a"));
+    expect((await night.run()).ran).toContain("debt-b");
+    expect(night.calls.filter((call) => call === "job debt-a")).toHaveLength(1);
+    expect((await night.queue.entries()).find(({ job: { id } }) => id === "debt-a")).toMatchObject({ status: "skipped", reason: "its saved state cannot be read" });
+    expect(night.calls.at(-1)).toBe("recheck");
+  });
+
+  test("an unexpected error in closing the rebuilds or in the foreman's step", async () => {
+    const rebuilds: Rebuilds = { plan: async () => ({ jobs: [], covered: new Set(), neverAgain: [] }), settle: async () => Promise.reject(new Error("strange answer")) };
+    const { run, root } = await setUp({ debt: [debtResult(job("debt-a"))], minutes: 4, rebuilds, foremanError: new Error("no idea") });
+    expect((await run()).ran).toEqual(["debt-a"]);
+    expect(await failuresIn(root)).toEqual([
+      "closing the replaced pull requests: strange answer", "the foreman, so the plain order is used: no idea", "closing the replaced pull requests: strange answer",
+    ]);
+  });
+
+  test("an unexpected error in planning the rebuilds: the queue stays, and nothing new is added without knowing what is done", async () => {
+    const rebuilds: Rebuilds = { plan: async () => Promise.reject(new Error("strange answer")), settle: async () => {} };
+    const { run, root, queue, calls } = await setUp({ debt: [debtResult(job("debt-new"))], minutes: 12, rebuilds });
+    await queue.plan([job("debt-old")], []);
+    expect((await run()).ran).toEqual(["debt-old"]);
+    expect(calls).not.toContain("foreman");
+    expect((await failuresIn(root))[0]).toBe("planning the rebuilds, so the queue stays as it is: strange answer");
+  });
+
+  test("but a setup problem in planning or in the foreman's step does", async () => {
+    const rebuilds: Rebuilds = { plan: async () => Promise.reject(new SetupError("signed out")), settle: async () => {} };
+    await expect((await setUp({ rebuilds })).run()).rejects.toThrow("signed out");
+    await expect((await setUp({ foremanError: new SetupError("no model") })).run()).rejects.toThrow("no model");
+  });
+
+  test("a file of the flaky test checks that cannot be read, also after the cap", async () => {
+    const flaky = { everyMinutes: 15, longestMinutes: 10, minutes: 4 };
+    for (const capAfter of [0, Infinity]) {
+      const night = await setUp({ minutes: 40, flaky, capAfter });
+      await mkdir(path.join(night.root, "state", "flaky-tests.json"), { recursive: true });
+      await night.run();
+      expect(night.calls.at(-1)).toBe("recheck");
+      const failures = await failuresIn(night.root);
+      expect(failures.length).toBeGreaterThan(1);
+      expect(failures.length).toBeLessThan(20);
+    }
   });
 });
 

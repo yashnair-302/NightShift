@@ -41,6 +41,19 @@ export async function listFiles(git: Git, repo: string, commit: string): Promise
   }));
 }
 
+/** Whether a commit is in the history of another one. A commit that this repo does not have is not. */
+export async function containsCommit(git: Git, repo: string, commit: string, tip: string): Promise<boolean> {
+  if (!/^[0-9a-f]{40,64}$/.test(commit)) {
+    return false;
+  }
+  try {
+    await git(["merge-base", "--is-ancestor", commit, tip], { cwd: repo });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** `executable` is a full path, so that nothing else called git on the PATH can be started by mistake. */
 export function createGit(executable: string): Git {
   return (args, { cwd, env, input, timeLimitMs = 0 }) => new Promise((resolve, reject) => {
