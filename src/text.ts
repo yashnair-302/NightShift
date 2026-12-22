@@ -4,6 +4,9 @@ function showHidden(text: string): string {
     (character === "\t" ? character : `\\u{${character.codePointAt(0)!.toString(16)}}`));
 }
 
+/** Orders text the same way on every machine, whatever its language. */
+export const compareText = (one: string, other: string): number => Number(one > other) - Number(one < other);
+
 export function shorten(text: string, longest: number): string {
   return text.length <= longest ? text : `${text.slice(0, longest)} [${text.length - longest} more characters]`;
 }

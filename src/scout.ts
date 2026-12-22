@@ -8,7 +8,7 @@ import { assertJobId, type Job } from "./job.ts";
 import { SetupError } from "./setup-error.ts";
 import type { SonarClient, SonarIssue } from "./sonar.ts";
 import type { StepLog } from "./step-log.ts";
-import { withoutCodeBlock } from "./text.ts";
+import { compareText, withoutCodeBlock } from "./text.ts";
 
 const ID_PREFIX = "debt-";
 const HASH_LENGTH = 16;
@@ -63,8 +63,6 @@ export interface Base {
   commit: string;
   files: ReadonlyMap<string, string>;
 }
-
-const compareText = (one: string, other: string): number => Number(one > other) - Number(one < other);
 
 export function slug(text: string, length: number): string {
   const words = text.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word !== "");

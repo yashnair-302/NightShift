@@ -4,6 +4,7 @@ import type { AgentWorkflowCheckpoint } from "@future-agi/omega-core";
 import { writeFileAtomic } from "./atomic-file.ts";
 import { assertJobId, type Job } from "./job.ts";
 import { unlessMissing } from "./paths.ts";
+import { compareText } from "./text.ts";
 
 export interface JobRecord {
   version: 1;
@@ -50,7 +51,7 @@ export function createFileCheckpointStore(directory: string): CheckpointStore {
     save: (record) => writeFileAtomic(fileOf(record.job.id), JSON.stringify(record)),
     async list() {
       const names = (await unlessMissing(readdir(directory))) ?? [];
-      const ids = names.flatMap((name) => FILE_NAME.exec(name)?.[1] ?? []).sort();
+      const ids = names.flatMap((name) => FILE_NAME.exec(name)?.[1] ?? []).sort(compareText);
       const records = await Promise.all(ids.map(load));
       return records.filter((record) => record !== undefined);
     },

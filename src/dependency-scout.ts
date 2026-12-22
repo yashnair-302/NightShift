@@ -10,7 +10,7 @@ import { LOCKFILE, MANIFEST } from "./lockfile.ts";
 import type { ProgramRun } from "./program.ts";
 import { slug, type Base } from "./scout.ts";
 import type { StepLog } from "./step-log.ts";
-import { withoutCodeBlock } from "./text.ts";
+import { compareText, withoutCodeBlock } from "./text.ts";
 
 const ID_PREFIX = "deps-";
 const HASH_LENGTH = 16;
@@ -101,7 +101,8 @@ export function updateJobId(name: string, to: string): string {
 
 /** The same vulnerable packages give the same id, so a lockfile job that finished is not made again. */
 export function lockfileJobId(packages: readonly { name: string; range: string }[]): string {
-  const id = `${ID_PREFIX}lockfile-${hashOf(packages.map(({ name, range }) => [name, range]).toSorted())}`;
+  const sorted = packages.toSorted((one, other) => compareText(one.name, other.name) || compareText(one.range, other.range));
+  const id = `${ID_PREFIX}lockfile-${hashOf(sorted.map(({ name, range }) => [name, range]))}`;
   assertJobId(id);
   return id;
 }

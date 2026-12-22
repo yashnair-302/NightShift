@@ -152,6 +152,17 @@ test("versions and kinds of update are read by code", () => {
   expect([levelOf("1.2.3", "1.2.3"), levelOf("1.2.3", "1.2.2"), levelOf("x", "1.0.0")]).toEqual([undefined, undefined, undefined]);
 });
 
+test("the lockfile job's id depends on the packages and their ranges, not on their order", () => {
+  const deep = { name: "deep", range: "*" };
+  const older = { name: "minimist", range: "<0.2.4" };
+  const newer = { name: "minimist", range: "<1.2.6" };
+  const id = lockfileJobId([deep, older, newer]);
+  for (const packages of [[deep, newer, older], [older, deep, newer], [newer, older, deep]]) {
+    expect(lockfileJobId(packages)).toBe(id);
+  }
+  expect(lockfileJobId([deep, older, { ...newer, range: "<1.2.7" }])).not.toBe(id);
+});
+
 test("code decides the facts and the rules; the agent can only make a job stricter", async () => {
   const { run, asked, dockerCalls, root } = await setUp();
   const { jobs, skipped } = await run();
