@@ -1,7 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { createGit } from "./git.ts";
-import { cleanJob, type Job } from "./job.ts";
+import { cleanJob, isPackageChange, type Job } from "./job.ts";
 import { isInside, isSamePath, realLocation, unlessMissing } from "./paths.ts";
 import { SetupError } from "./setup-error.ts";
 
@@ -37,6 +37,10 @@ export interface Settings {
   /** Each command is a list of arguments. They run at the same time. */
   testCommands: string[][];
   testTimeLimitSeconds: number;
+  /** How long one npm install in the container may take. */
+  installTimeLimitSeconds: number;
+  /** How long the shift waits before it looks for work again when there is none. */
+  idleWaitSeconds: number;
   /** The largest change that may merge by itself. Lines are the added and the removed ones together. */
   maxMergeFiles: number;
   maxMergeLines: number;
@@ -117,6 +121,8 @@ const CHECKS: Record<keyof Settings, Check> = {
   containerProjectFolder: containerFolder,
   testCommands: commands,
   testTimeLimitSeconds: seconds,
+  installTimeLimitSeconds: seconds,
+  idleWaitSeconds: seconds,
   maxMergeFiles: wholeNumber,
   maxMergeLines: wholeNumber,
   autoMerge: yesOrNo,
@@ -240,16 +246,21 @@ function isIssue(value: unknown): boolean {
 /** Reads a job file: an object with an id, a title, instructions and perhaps the optional fields of a job. */
 export async function loadJob(file: string): Promise<Job> {
   const values = await readObject(file);
-  const { id, title, instructions, mayMergeAlone, issues } = values;
+  const { id, title, instructions, mayMergeAlone, issues, risky } = values;
   for (const [name, value] of Object.entries({ id, title, instructions })) {
     if (typeof value !== "string" || value.trim() === "") {
       throw new SetupError(`Job file ${file} needs a "${name}" text.`);
     }
   }
-  if (mayMergeAlone !== undefined && typeof mayMergeAlone !== "boolean") {
-    throw new SetupError(`Job file ${file} needs true or false for "mayMergeAlone".`);
+  for (const [name, value] of Object.entries({ mayMergeAlone, risky })) {
+    if (value !== undefined && typeof value !== "boolean") {
+      throw new SetupError(`Job file ${file} needs true or false for "${name}".`);
+    }
   }
-  for (const name of ["file", "rule"]) {
+  if (values["package"] !== undefined && !isPackageChange(values["package"])) {
+    throw new SetupError(`Job file ${file} has a "package" that is not a package update or a lockfile update.`);
+  }
+  for (const name of ["file", "rule", "sonarType"]) {
     if (values[name] !== undefined && typeof values[name] !== "string") {
       throw new SetupError(`Job file ${file} needs a text for "${name}".`);
     }

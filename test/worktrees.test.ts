@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
+import type { Job } from "../src/job.ts";
 import { createWorktrees } from "../src/worktrees.ts";
 import { GIT } from "./find-git.ts";
 import { AUTHOR, createTarget, gitIn } from "./target-repo.ts";
@@ -141,10 +142,10 @@ describe("an open worktree", () => {
     const { worktree, write, folder, base, hookTrace } = await prepared();
     await write("a.txt", "fixed\n");
     await write("src/new.ts", "export {};\n");
-    await rm(path.join(folder, "package.json"));
+    await rm(path.join(folder, ".gitignore"));
 
     const result = await worktree.commit(base, "Fix one thing\n");
-    expect(result).toMatchObject({ status: "committed", files: ["a.txt", "package.json", "src/new.ts"] });
+    expect(result).toMatchObject({ status: "committed", files: [".gitignore", "a.txt", "src/new.ts"] });
     expect(existsSync(hookTrace)).toBe(false);
     expect(gitIn(folder, "log", "-1", "--format=%an <%ae> %cn <%ce> %B%P")).toBe(
       `Test Author <author@example.com> Test Author <author@example.com> Fix one thing\n${base}`,
@@ -169,11 +170,23 @@ describe("an open worktree", () => {
     expect(gitIn(folder, "rev-parse", "HEAD")).toBe(base);
   });
 
-  test("commit allows code and packages that only mention sonar", async () => {
+  test("commit allows code and settings that only mention sonar", async () => {
     const { worktree, write, base } = await prepared();
-    await write("package.json", '{ "devDependencies": { "eslint-plugin-sonarjs": "1.0.0" } }\n');
+    await write(".eslintrc.json", '{ "plugins": ["eslint-plugin-sonarjs"] }\n');
     await write("boat.ts", "sonar.ping();\n");
     expect(await worktree.commit(base, "Fine")).toMatchObject({ status: "committed" });
+  });
+
+  test("commit refuses a package file outside a package job, and allows the named package in one", async () => {
+    const { worktree, write, base } = await prepared();
+    await write("package.json", '{\n  "name": "target",\n  "dependencies": { "left-pad": "^1.0.0" }\n}\n');
+    expect(await worktree.commit(base, "Sneak")).toMatchObject({ status: "rejected", reason: expect.stringContaining("only a package job") });
+    const packageJob: Job = {
+      id: "deps-x", title: "Update", instructions: "Update it.",
+      package: { kind: "update", name: "left-pad", from: "0.9.0", to: "1.0.0", range: "^0.9.0", level: "major", vulnerability: null, releasedAt: null },
+    };
+    // The job updates left-pad, but the base has no left-pad to update.
+    expect(await worktree.commit(base, "Sneak", packageJob)).toMatchObject({ status: "rejected", reason: expect.stringContaining("changes more than the version of left-pad") });
   });
 
   test("commit refuses a nested repo and commits that someone else made", async () => {

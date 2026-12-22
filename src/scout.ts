@@ -49,6 +49,13 @@ export interface Skipped {
 export interface ScoutResult {
   jobs: Job[];
   skipped: Skipped[];
+  /** What the agent skipped as risky, as jobs that a person must merge. Not what the change policy forbids. */
+  risky: Job[];
+}
+
+/** SonarQube has not scanned the base commit yet. The shift waits for it; the scout command stops. */
+export class ScanNotReady extends SetupError {
+  override name = "ScanNotReady";
 }
 
 /** The fetched commit that the jobs will start from, and its files with their git modes. */
@@ -59,7 +66,7 @@ export interface Base {
 
 const compareText = (one: string, other: string): number => Number(one > other) - Number(one < other);
 
-function slug(text: string, length: number): string {
+export function slug(text: string, length: number): string {
   const words = text.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word !== "");
   return words.join("-").slice(0, length);
 }
@@ -120,7 +127,7 @@ function describeIssue({ line, message }: SonarIssue): string {
   return `- ${place}: ${JSON.stringify(message)}`;
 }
 
-function jobFrom({ id, file, rule, issues }: Candidate): Job {
+function jobFrom({ id, file, rule, type, issues }: Candidate): Job {
   return {
     id,
     title: `Fix ${rule} in ${file}`,
@@ -141,7 +148,15 @@ function jobFrom({ id, file, rule, issues }: Candidate): Job {
     ...(file === null ? {} : { file }),
     rule,
     issues: issues.map(({ line, message }) => ({ line, message })),
+    sonarType: type,
   };
+}
+
+/** The same job, but a person must merge it, because the agent thought it risky. */
+function riskyJobFrom(candidate: Candidate, reason: string): Job {
+  const job = jobFrom(candidate);
+  const note = `\n\nThe debt scout, an AI model, thought this fix risky (${JSON.stringify(reason)}), so a person will review it. Keep the change as small as you can.`;
+  return { ...job, instructions: `${job.instructions}${note}`, mayMergeAlone: false, risky: true };
 }
 
 type Decisions = Map<string, { keep: boolean; reason: string }>;
@@ -204,7 +219,7 @@ export interface ScoutOptions {
 async function readIssues(sonar: SonarClient, base: Base): Promise<SonarIssue[]> {
   const analysis = await sonar.latestAnalysis();
   if (analysis?.commit !== base.commit) {
-    throw new SetupError(`SonarQube last analysed ${analysis?.commit ?? "no known commit"}, but the base branch is at ${
+    throw new ScanNotReady(`SonarQube last analysed ${analysis?.commit ?? "no known commit"}, but the base branch is at ${
       base.commit}. Wait for the scan, then run the scout again.`);
   }
   const issues = await sonar.openIssues();
@@ -234,12 +249,15 @@ export async function scout({ sonar, base, ask, log }: ScoutOptions): Promise<Sc
 
   const decisions: Decisions = candidates.length === 0 ? new Map() : await judge(candidates, ask, log);
   const jobs: Job[] = [];
+  const risky: Job[] = [];
   for (const candidate of candidates) {
     const decision = decisions.get(candidate.id);
     if (decision?.keep) {
       jobs.push(jobFrom(candidate));
     } else {
-      skip(candidate, decision === undefined ? "the agent did not mention it" : `the agent: ${decision.reason}`);
+      const reason = decision === undefined ? "the agent did not mention it" : `the agent: ${decision.reason}`;
+      skip(candidate, reason);
+      risky.push(riskyJobFrom(candidate, reason));
     }
   }
   const known = new Set(candidates.map(({ id }) => id));
@@ -247,23 +265,32 @@ export async function scout({ sonar, base, ask, log }: ScoutOptions): Promise<Sc
   await log.write({
     ...LOGGED, attempt: 1, event: "finished", data: { kept: jobs.length, skipped: skipped.length, inventedAndIgnored: invented },
   });
-  return { jobs, skipped };
+  return { jobs, skipped, risky };
 }
 
 /** Also matches a temporary file that a crash left behind. */
-function isScoutFile(name: string): boolean {
-  return name.startsWith(ID_PREFIX) && /-[0-9a-f]{16}\.json(\.tmp)?$/.test(name);
+function isScoutFile(name: string, prefix: string): boolean {
+  return name.startsWith(prefix) && /-[0-9a-f]{16}\.json(\.tmp)?$/.test(name);
 }
 
-/** Writes one file per job, and the skipped list last. Only files with the scout's own kind of name are replaced. */
-export async function writeScoutResult(folder: string, { jobs, skipped }: ScoutResult): Promise<void> {
+export interface WrittenResult {
+  jobs: readonly Job[];
+  skipped: readonly unknown[];
+  risky?: readonly Job[];
+}
+
+/**
+ * Writes one file per job, and the skipped list last. Only files with the scout's own kind of name are replaced.
+ * Risky jobs are listed, but get no file, so that nobody runs one by mistake.
+ */
+export async function writeScoutResult(folder: string, { jobs, skipped, risky = [] }: WrittenResult, prefix = ID_PREFIX): Promise<void> {
   await mkdir(folder, { recursive: true });
   const current = new Set(jobs.map(({ id }) => `${id}.json`));
-  const old = (await readdir(folder)).filter((name) => isScoutFile(name) && !current.has(name));
+  const old = (await readdir(folder)).filter((name) => isScoutFile(name, prefix) && !current.has(name));
   await Promise.all(old.map((name) => rm(path.join(folder, name), { force: true })));
   for (const job of jobs) {
     await writeFileAtomic(path.join(folder, `${job.id}.json`), `${JSON.stringify(job, null, 2)}\n`);
   }
-  const summary = { jobsInOrder: jobs.map(({ id }) => id), skipped };
+  const summary = { jobsInOrder: jobs.map(({ id }) => id), skipped, ...(risky.length === 0 ? {} : { riskyForPerson: risky.map(({ id }) => id) }) };
   await writeFileAtomic(path.join(folder, "skipped.json"), `${JSON.stringify(summary, null, 2)}\n`);
 }

@@ -67,10 +67,31 @@ function describeFile({ path, oldMode, mode }: FileChange, isBinary: boolean): s
   return `${plainLine(path)}${notes.length === 0 ? "" : ` (${notes.join(", ")})`}`;
 }
 
-function describeJob({ id, title, file, rule, issues = [] }: Job): string[] {
+function describePackage(change: Job["package"]): string[] {
+  if (change === undefined) {
+    return [];
+  }
+  if (change.kind === "lockfile") {
+    const names = change.packages.map(({ name, severity }) => `${plainLine(name)} (${severity})`).join(", ");
+    return [
+      "Made by npm, not by Tirion: \"npm audit fix --package-lock-only --ignore-scripts\" in the container, which changes only package-lock.json.",
+      `Vulnerable packages that are not direct: ${names}`,
+    ];
+  }
+  const { name, from, to, level, vulnerability, releasedAt } = change;
+  const advisories = vulnerability?.advisories.map((advisory) => `, ${plainLine(advisory)}`).join("") ?? "";
+  return [
+    `Package: ${plainLine(name)} from ${plainLine(from)} to ${plainLine(to)} (${level} update, released ${releasedAt ?? "at an unknown time"})`,
+    `Known vulnerability fixed: ${vulnerability?.severity ?? "none"}${advisories}`,
+    "Tirion changed package.json; npm made package-lock.json from it in the container.",
+  ];
+}
+
+function describeJob({ id, title, file, rule, issues = [], package: change }: Job): string[] {
   const left = issues.length - MOST_ISSUES;
   return [
     `Job: ${plainLine(title)} (${id})`,
+    ...describePackage(change),
     ...(file === undefined ? [] : [`File: ${plainLine(file)}`]),
     ...(rule === undefined ? [] : [`Rule: ${plainLine(rule)}`]),
     ...(issues.length === 0 ? [] : ["Issues it fixes:"]),

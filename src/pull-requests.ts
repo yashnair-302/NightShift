@@ -190,7 +190,7 @@ export function createPullRequests(options: PullRequestOptions): PullRequests {
     if (pr.isDraft) {
       return "a person made the pull request a draft";
     }
-    const forbidden = await changes.forbidden(baseCommit, commit);
+    const forbidden = await changes.forbidden(baseCommit, commit, job);
     if (forbidden !== undefined) {
       return `the change is not allowed: ${forbidden}`;
     }

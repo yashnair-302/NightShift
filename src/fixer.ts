@@ -7,6 +7,7 @@ import type { Brief } from "./job.ts";
 import { classify, lastLines, parseReport, type Outcome, type TirionReport, type TirionRun } from "./outcome.ts";
 import { unlessMissing } from "./paths.ts";
 import type { Fixer, FixRequest, FixResult } from "./ports.ts";
+import type { LockfileMaker } from "./lockfile.ts";
 import { endRun } from "./process-guard.ts";
 import { SetupError } from "./setup-error.ts";
 import type { StepLog, StepLogEntry } from "./step-log.ts";
@@ -21,6 +22,8 @@ export interface FixerOptions {
   /** Where to remember a running Tirion or a pause, so that a restart knows about it. */
   stateFolder: string;
   waitSeconds: number;
+  /** Makes the lockfile of a package job in the container. */
+  lockfiles?: LockfileMaker;
   clock?: Clock;
 }
 
@@ -68,7 +71,7 @@ function runData(run: TirionRun, report: TirionReport): Record<string, unknown> 
 }
 
 export function createFixer(options: FixerOptions): Fixer {
-  const { worktrees, runTirion, log, stateFolder, waitSeconds, clock = systemClock } = options;
+  const { worktrees, runTirion, log, stateFolder, waitSeconds, lockfiles, clock = systemClock } = options;
   const fileOf = (jobId: string) => path.join(stateFolder, `${jobId}.json`);
   const remember = (jobId: string, activity: Activity) => writeFileAtomic(fileOf(jobId), JSON.stringify(activity));
   const forget = (jobId: string) => rm(fileOf(jobId), { force: true });
@@ -103,10 +106,28 @@ export function createFixer(options: FixerOptions): Fixer {
     return outcome;
   };
 
+  /** For a package job, npm makes the lockfile from the changed package.json first, in the container. */
   const commit = async (request: FixRequest, worktree: JobWorktree): Promise<FixResult> => {
-    const { files, ...result } = await worktree.commit(request.resetTo, commitMessage(request));
+    if (request.job.package !== undefined) {
+      if (lockfiles === undefined) {
+        throw new Error("This crew cannot make a lockfile.");
+      }
+      const made = await lockfiles.make({ job: request.job, worktreePath: worktree.path, resetTo: request.resetTo });
+      await report(request, { event: "npm", detail: made.made ? made.command : made.reason });
+      if (!made.made) {
+        return { status: "rejected", reason: made.reason };
+      }
+    }
+    const { files, ...result } = await worktree.commit(request.resetTo, commitMessage(request), request.job);
     await report(request, { event: "changed", data: { files } });
     return result;
+  };
+
+  /** The lockfile job: npm alone makes the change, and Tirion is not called. */
+  const fixWithNpm = async (request: FixRequest): Promise<FixResult> => {
+    const worktree = await worktrees.open(request.job.id);
+    await worktree.reset(request.resetTo);
+    return commit(request, worktree);
   };
 
   const pause = async (jobId: string, { reason, resumeAt }: Extract<Outcome, { kind: "temporary" }>) => {
@@ -117,6 +138,9 @@ export function createFixer(options: FixerOptions): Fixer {
   return {
     async fix(request) {
       const jobId = request.job.id;
+      if (request.job.package?.kind === "lockfile") {
+        return fixWithNpm(request);
+      }
       for (;;) {
         await settle(request);
         const worktree = await worktrees.open(jobId);

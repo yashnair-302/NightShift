@@ -17,6 +17,23 @@ export interface FakeDocker {
   startedAt: string;
   /** What a test command does; by default it passes. `check-a` also fails if a.txt says "broken". */
   commands: Record<string, { exitCode?: number; stdout?: string; stderr?: string; hang?: boolean }>;
+  /** What npm does. It never reaches a registry. */
+  npm?: FakeNpm;
+}
+
+export interface FakeNpm {
+  /** What `npm outdated --json` prints. */
+  outdated?: Record<string, unknown>;
+  /** The vulnerabilities that `npm audit --json` prints. */
+  vulnerabilities?: Record<string, unknown>;
+  /** What `npm view <name> time --json` prints, by package name. */
+  times?: Record<string, Record<string, string>>;
+  /** Exit codes of `npm ci`, `npm install` and `npm audit fix`; 0 by default. */
+  exitCodes?: { ci?: number; install?: number; fix?: number };
+  /** Files that `npm install` and `npm audit fix` also write, which must never come back. */
+  extraFiles?: Record<string, string>;
+  /** Subcommands that print an error instead of JSON. */
+  garbled?: string[];
 }
 
 export interface RecordedDocker {
@@ -60,6 +77,55 @@ function runCommand(command: string, workdir: string): void {
   process.exitCode = isBroken ? 1 : exitCode;
 }
 
+/** Writes what npm would leave behind: the lockfile, but also other files and a changed package.json. */
+function writeLockfile(place: string, lockfile: object, npm: FakeNpm): void {
+  writeFileSync(path.join(place, "package-lock.json"), `${JSON.stringify(lockfile, null, 2)}\n`);
+  for (const [name, contents] of Object.entries(npm.extraFiles ?? {})) {
+    mkdirSync(path.dirname(path.join(place, name)), { recursive: true });
+    writeFileSync(path.join(place, name), contents);
+  }
+}
+
+function runNpm([subcommand = "", ...rest]: string[], place: string): void {
+  const npm = state.npm ?? {};
+  const print = (value: unknown, found: boolean) => {
+    process.stdout.write(JSON.stringify(value));
+    process.exitCode = found ? 1 : 0;
+  };
+  const read = (name: string) => JSON.parse(readFileSync(path.join(place, name), "utf8")) as Record<string, unknown>;
+  if (npm.garbled?.includes(subcommand)) {
+    fail("npm ERR! network request failed", 1);
+  } else if (subcommand === "ci") {
+    mkdirSync(path.join(place, "node_modules"), { recursive: true });
+    writeFileSync(path.join(place, "node_modules", ".installed"), "yes");
+    process.exitCode = npm.exitCodes?.ci ?? 0;
+  } else if (subcommand === "outdated") {
+    print(npm.outdated ?? {}, Object.keys(npm.outdated ?? {}).length > 0);
+  } else if (subcommand === "audit" && rest[0] === "fix") {
+    writeLockfile(place, { ...read("package-lock.json"), auditFixed: true }, npm);
+    process.exitCode = npm.exitCodes?.fix ?? 0;
+  } else if (subcommand === "audit") {
+    const vulnerabilities = npm.vulnerabilities ?? {};
+    print({ auditReportVersion: 2, vulnerabilities }, Object.keys(vulnerabilities).length > 0);
+  } else if (subcommand === "install" && rest.includes("--package-lock-only")) {
+    writeLockfile(place, { lockfileVersion: 3, packages: { "": { dependencies: read("package.json")["dependencies"] } } }, npm);
+    writeFileSync(path.join(place, "package.json"), "{\"changed\": \"by npm\"}\n");
+    process.exitCode = npm.exitCodes?.install ?? 0;
+  } else if (subcommand === "view" && npm.times?.[rest[0]!] !== undefined) {
+    print(npm.times[rest[0]!], false);
+  } else {
+    fail(`npm: unknown command ${subcommand} ${rest.join(" ")}`, 1);
+  }
+}
+
+function runCat(file: string, workdir: string | undefined): void {
+  const place = file.startsWith("/") ? onDisk(file) : path.join(onDisk(workdir ?? "/"), file);
+  if (!existsSync(place)) {
+    fail(`cat: ${file}: No such file or directory`, 1);
+  }
+  process.stdout.write(readFileSync(place));
+}
+
 const entry: RecordedDocker = { args, env: process.env as Record<string, string> };
 appendFileSync(path.join(folder, "docker.jsonl"), `${JSON.stringify(entry)}\n`);
 if (!state.running) {
@@ -83,7 +149,14 @@ if (args[0] === "container" && args[1] === "inspect") {
       writeFileSync(file, JSON.stringify({ ...state, running: state.stopOn !== command, startedAt: "later" }));
       process.exit(137);
     }
-    runCommand(command, args[args.indexOf("--workdir") + 1]!);
+    const workdir = args.includes("--workdir") ? args[args.indexOf("--workdir") + 1] : undefined;
+    if (command === "npm") {
+      runNpm(rest.slice(1), onDisk(workdir!));
+    } else if (command === "cat") {
+      runCat(rest.at(-1)!, workdir);
+    } else {
+      runCommand(command, workdir!);
+    }
   }
 } else {
   fail(`unknown command ${args.join(" ")}`, 125);

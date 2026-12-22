@@ -5,12 +5,19 @@ import { createFileCheckpointStore } from "./checkpoint-store.ts";
 import { createClaudeProvider } from "./claude-provider.ts";
 import { systemClock } from "./clock.ts";
 import { createTestRunner } from "./container-tests.ts";
-import { startCrew, type JobResult } from "./crew.ts";
+import { createContainerFolders } from "./container-folder.ts";
+import { runJob, startCrew, type JobResult } from "./crew.ts";
+import { DEPENDENCY_SCOUT_INSTRUCTIONS, scoutDependencies } from "./dependency-scout.ts";
+import { FOREMAN_INSTRUCTIONS, orderJobs } from "./foreman.ts";
+import { createLockfileMaker } from "./lockfile.ts";
+import { createFileQueue } from "./queue.ts";
+import { parseUntil, runShift, type ShiftReport, type ShiftScouts } from "./shift.ts";
+import { finalStateOf } from "./workflow.ts";
 import { createChangeReader, type ChangeReader } from "./diff.ts";
 import { createFixer } from "./fixer.ts";
 import { createGateCheck } from "./gate.ts";
 import { listFiles } from "./git.ts";
-import type { Babysitter, Ports } from "./ports.ts";
+import type { Babysitter, JobQueue, Ports } from "./ports.ts";
 import { describeReport, watchPullRequests, type PullRequestReport } from "./pull-request-watch.ts";
 import { createPullRequests } from "./pull-requests.ts";
 import { scout, SCOUT_INSTRUCTIONS, writeScoutResult, type Base } from "./scout.ts";
@@ -26,7 +33,8 @@ import { createWorktrees } from "./worktrees.ts";
 
 const USAGE = `Usage: node dist/main.js <settings.json> [job.json]
        node dist/main.js scout <settings.json> <output folder>
-       node dist/main.js babysit <settings.json>`;
+       node dist/main.js babysit <settings.json>
+       node dist/main.js shift <settings.json> --until <HH:MM or date and time>`;
 
 export interface RealPortOptions {
   settings: Settings;
@@ -35,6 +43,8 @@ export interface RealPortOptions {
   stateFolder: string;
   log: StepLog;
   seams?: TestSeams;
+  /** The shift's queue; a single job uses a stand-in. */
+  queue?: JobQueue;
 }
 
 function createRealBabysitter({ settings, log, seams = {} }: RealPortOptions, changes: ChangeReader): Babysitter {
@@ -47,10 +57,10 @@ function createRealBabysitter({ settings, log, seams = {} }: RealPortOptions, ch
   return createBabysitter({ changes, log, ask: createAgent({ ...agent, provider, log, waitSeconds, clock }) });
 }
 
-/** The real steps. Only the queue and the skeptic are still stubs. */
+/** The real steps. Only the skeptic is still a stub, and the queue too outside a shift. */
 export function createPorts(options: RealPortOptions): Ports {
-  const { settings, settingsFile, stateFolder, log, seams = {} } = options;
-  const { waitSeconds, targetRepo, gateTimeLimitSeconds, sonarProjectKey } = settings;
+  const { settings, settingsFile, stateFolder, log, seams = {}, queue } = options;
+  const { waitSeconds, targetRepo, gateTimeLimitSeconds, sonarProjectKey, installTimeLimitSeconds } = settings;
   const { git, github, remote, container, patiently } = createServices(settings, seams);
   const worktrees = createWorktrees({
     ...settings, recordsFolder: path.join(stateFolder, "worktrees"), fetchBase: () => patiently(() => remote.fetchBase()),
@@ -60,10 +70,13 @@ export function createPorts(options: RealPortOptions): Ports {
   const changes = createChangeReader(git, targetRepo);
   const clock = seams.clock === undefined ? {} : { clock: seams.clock };
   const sonar = createSonarClient({ projectKey: sonarProjectKey, token: readSonarToken(), ...clock });
+  const archives = path.join(stateFolder, "archives");
+  const lockfiles = createLockfileMaker({ folders: createContainerFolders(container, archives), git, targetRepo, installTimeLimitSeconds });
   return {
     ...createStubPorts(),
+    ...(queue === undefined ? {} : { queue }),
     worktrees,
-    fixer: createFixer({ worktrees, runTirion, log, stateFolder: path.join(stateFolder, "fixer"), waitSeconds }),
+    fixer: createFixer({ worktrees, runTirion, log, stateFolder: path.join(stateFolder, "fixer"), waitSeconds, lockfiles }),
     tests: createTestRunner({
       container,
       git,
@@ -72,7 +85,8 @@ export function createPorts(options: RealPortOptions): Ports {
       projectFolder: settings.containerProjectFolder,
       commands: settings.testCommands,
       timeLimitSeconds: settings.testTimeLimitSeconds,
-      temporaryFolder: path.join(stateFolder, "archives"),
+      installTimeLimitSeconds,
+      temporaryFolder: archives,
     }),
     pullRequests: createPullRequests({
       ...settings,
@@ -212,7 +226,86 @@ async function run([settingsFile, jobFile]: readonly string[], root: string, sea
   return results.every((result) => result.finished) ? 0 : 1;
 }
 
-const COMMANDS = new Map([["scout", scoutCommand], ["babysit", babysitCommand]]);
+export interface ShiftCommandOptions {
+  settings: Settings;
+  settingsFile: string;
+  stateFolder: string;
+  log: StepLog;
+  until: Date;
+  seams?: TestSeams;
+}
+
+/** Both scouts, the foreman and the queue of jobs, until the end time, then the pull request recheck. */
+export async function runNightShift(options: ShiftCommandOptions): Promise<ShiftReport> {
+  const { settings, settingsFile, stateFolder, log, until, seams = {} } = options;
+  const { clock = systemClock, claudeArguments: leadingArguments = [] } = seams;
+  const { claudeExecutable, scoutModel, timeLimitSeconds, waitSeconds, sonarProjectKey } = settings;
+  const checkpoints = createFileCheckpointStore(stateFolder);
+  const hasFinished = async (jobId: string) => finalStateOf((await checkpoints.load(jobId))?.checkpoint ?? null) !== undefined;
+  const queue = createFileQueue({ file: path.join(stateFolder, "queue.json"), hasFinished, clock });
+  const ports = createPorts({ settings, settingsFile, stateFolder, log, seams, queue });
+  // The scouts and the foreman share the scout's model.
+  const agent = (id: string, name: string, instructions: string) => {
+    const provider = createClaudeProvider({ executable: claudeExecutable, leadingArguments, model: scoutModel, timeLimitSeconds, now: () => clock.now() });
+    return createAgent({ id, name, instructions, provider, log, waitSeconds, clock });
+  };
+  const { git, container } = createServices(settings, seams);
+  const sonar = createSonarClient({ projectKey: sonarProjectKey, token: readSonarToken(), clock });
+  const scouts: ShiftScouts = {
+    base: () => readBase(settings, seams),
+    async debt(base) {
+      const result = await scout({ sonar, base, ask: agent("debt-scout", "Debt scout", SCOUT_INSTRUCTIONS), log });
+      await writeScoutResult(path.join(stateFolder, "scouts", "debt"), result);
+      return result;
+    },
+    async dependencies(base) {
+      const result = await scoutDependencies({
+        container,
+        folders: createContainerFolders(container, path.join(stateFolder, "archives")),
+        git,
+        targetRepo: settings.targetRepo,
+        projectFolder: settings.containerProjectFolder,
+        installTimeLimitSeconds: settings.installTimeLimitSeconds,
+        base,
+        ask: agent("dependency-scout", "Dependency scout", DEPENDENCY_SCOUT_INSTRUCTIONS),
+        log,
+        clock,
+      });
+      await writeScoutResult(path.join(stateFolder, "scouts", "dependencies"), result, "deps-");
+      return result;
+    },
+  };
+  const foreman = agent("foreman", "Foreman", FOREMAN_INSTRUCTIONS);
+  return runShift({
+    until,
+    clock,
+    log,
+    scouts,
+    foreman: (jobs) => orderJobs(jobs, foreman, log),
+    queue,
+    runJob: (job) => runJob(job, { ports, checkpoints, log }),
+    recheck: async () => void (await runBabysit({ settings, stateFolder, seams })),
+    idleWaitSeconds: settings.idleWaitSeconds,
+    say: (line) => console.log(line),
+  });
+}
+
+async function shiftCommand(args: readonly string[], root: string, seams: TestSeams): Promise<number> {
+  const [settingsFile, flag, time] = args;
+  if (settingsFile === undefined || flag !== "--until" || time === undefined || args.length !== 3) {
+    throw new SetupError(USAGE);
+  }
+  const settings = await loadSettings(settingsFile);
+  const clock = seams.clock ?? systemClock;
+  const until = parseUntil(time, clock.now());
+  // The setup is checked once; a problem later stops the shift in the same way.
+  await checkServices(settings, createServices(settings, seams));
+  const log = createFileStepLog(path.join(root, "runs"), () => clock.now());
+  await runNightShift({ settings, settingsFile, stateFolder: path.join(root, "state"), log, until, seams });
+  return 0;
+}
+
+const COMMANDS = new Map([["scout", scoutCommand], ["babysit", babysitCommand], ["shift", shiftCommand]]);
 
 /**
  * Returns the exit code: 0 for all done, 1 for an unfinished job or an unreadable pull request, 2 for something only

@@ -69,6 +69,8 @@ export function settingsFor(target: { repo: string; worktreesFolder: string }): 
     containerProjectFolder: "/work/project",
     testCommands: [["check-types"], ["check-a", "--shard=1/1"]],
     testTimeLimitSeconds: 60,
+    installTimeLimitSeconds: 60,
+    idleWaitSeconds: 300,
     maxMergeFiles: 2,
     maxMergeLines: 60,
     autoMerge: true,

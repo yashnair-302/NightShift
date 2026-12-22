@@ -27,6 +27,8 @@
     ["node", "node_modules/jest/bin/jest.js", "--shard=3/3"]
   ],
   "testTimeLimitSeconds": 600,
+  "installTimeLimitSeconds": 600,
+  "idleWaitSeconds": 300,
   "maxMergeFiles": 2,
   "maxMergeLines": 60,
   "autoMerge": false

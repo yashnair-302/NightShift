@@ -1,0 +1,207 @@
+import { sleepUntil, type Clock } from "./clock.ts";
+import type { JobResult } from "./crew.ts";
+import type { DependencyScoutResult } from "./dependency-scout.ts";
+import type { ForemanResult } from "./foreman.ts";
+import type { Job } from "./job.ts";
+import type { Queue } from "./queue.ts";
+import { ScanNotReady, type Base, type ScoutResult } from "./scout.ts";
+import { SetupError } from "./setup-error.ts";
+import type { StepLog, StepLogEntry } from "./step-log.ts";
+
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+const CLOCK_TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+/**
+ * "HH:MM" is the next time the clock shows it, in local time; anything else must be a full date and time, such as
+ * "2026-12-23T06:00". The end must be in the future.
+ */
+export function parseUntil(text: string, now: Date): Date {
+  const clock = CLOCK_TIME.exec(text);
+  let until: Date;
+  if (clock === null) {
+    until = new Date(text.includes("T") ? text : Number.NaN);
+  } else {
+    until = new Date(now);
+    until.setHours(Number(clock[1]), Number(clock[2]), 0, 0);
+    if (until <= now) {
+      until = new Date(until.getTime() + DAY_MS);
+    }
+  }
+  if (Number.isNaN(until.getTime())) {
+    throw new SetupError(`"--until" needs a time such as 06:00, or a date and time such as 2026-12-23T06:00, not ${JSON.stringify(text)}.`);
+  }
+  if (until <= now) {
+    throw new SetupError(`"--until" ${text} is already over.`);
+  }
+  return until;
+}
+
+export interface ShiftScouts {
+  /** Fetches the latest base branch. */
+  base(): Promise<Base>;
+  /** Throws ScanNotReady while SonarQube has not scanned the base commit. */
+  debt(base: Base): Promise<ScoutResult>;
+  dependencies(base: Base): Promise<DependencyScoutResult>;
+}
+
+export interface ShiftOptions {
+  until: Date;
+  clock: Clock;
+  log: StepLog;
+  scouts: ShiftScouts;
+  foreman: (jobs: Job[]) => Promise<ForemanResult>;
+  queue: Queue;
+  runJob: (job: Job) => Promise<JobResult>;
+  /** The pull request recheck at the end of the shift. */
+  recheck: () => Promise<void>;
+  idleWaitSeconds: number;
+  /** Prints one line for a person. */
+  say?: (line: string) => void;
+}
+
+export interface ShiftReport {
+  ran: string[];
+  merged: string[];
+}
+
+type Note = Pick<StepLogEntry, "step" | "event" | "detail" | "data">;
+
+function describeResult(result: Extract<JobResult, { finished: true }>): string {
+  const { outcome, parkReason, prUrl } = result.state;
+  const parts = [`${outcome}${parkReason === null ? "" : ": "}${parkReason?.split("\n")[0] ?? ""}`, ...(prUrl === null ? [] : [prUrl])];
+  return parts.join(" ");
+}
+
+/** Runs the scouts, the foreman and the jobs, one at a time, until the end time. */
+export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
+  const { until, clock, log, scouts, queue, say = () => {} } = options;
+  const report: ShiftReport = { ran: [], merged: [] };
+  const last: { debt?: { commit: string; result: ScoutResult } | undefined; deps?: { commit: string; result: DependencyScoutResult } | undefined } = {};
+  /** Jobs that stopped with an error. They are not queued again before the next wait, so that none runs in a tight loop. */
+  const resting = new Set<string>();
+
+  const note = async ({ step, event, detail, data }: Note): Promise<void> => {
+    await log.write({ jobId: "shift", step, attempt: 1, event, ...(detail === undefined ? {} : { detail }), ...(data === undefined ? {} : { data }) });
+    const words = detail === undefined ? "" : ": ".concat(detail);
+    say(`${clock.now().toISOString()} ${step} ${event}${words}`);
+  };
+  const isOver = () => clock.now() >= until;
+
+  /** A scout that fails keeps its last list for the same base commit. A setup problem stops the shift. */
+  const attempt = async <T>(name: string, work: () => Promise<T>, earlier: T | undefined): Promise<T | undefined> => {
+    try {
+      return await work();
+    } catch (error) {
+      if (error instanceof SetupError && !(error instanceof ScanNotReady)) {
+        throw error;
+      }
+      await note({ step: "shift", event: "failed", detail: `${name}: ${(error as Error).message}` });
+      return error instanceof ScanNotReady ? undefined : earlier;
+    }
+  };
+
+  /** Returns true while the debt scout waits for SonarQube. */
+  const scan = async (): Promise<boolean> => {
+    await note({ step: "shift", event: "started", detail: "both scouts look for work" });
+    const base = await attempt("fetching the base branch", () => scouts.base(), undefined);
+    if (base === undefined) {
+      return false;
+    }
+    const same = <T>(saved: { commit: string; result: T } | undefined) => (saved?.commit === base.commit ? saved.result : undefined);
+    let waitsForScan = false;
+    const debt = await attempt("the debt scout", async () => {
+      try {
+        return await scouts.debt(base);
+      } catch (error) {
+        waitsForScan = error instanceof ScanNotReady;
+        throw error;
+      }
+    }, same(last.debt));
+    const deps = await attempt("the dependency scout", () => scouts.dependencies(base), same(last.deps));
+    last.debt = debt === undefined ? undefined : { commit: base.commit, result: debt };
+    last.deps = deps === undefined ? undefined : { commit: base.commit, result: deps };
+    const jobs = [...(debt?.jobs ?? []), ...(deps?.jobs ?? []), ...(debt?.risky ?? [])];
+    const foreman = await options.foreman(jobs);
+    const held = [
+      ...foreman.held.map(({ job, reason }) => ({ job, reason: `held back by the foreman: ${reason}` })),
+      ...foreman.order.filter(({ id }) => resting.has(id)).map((job) => ({ job, reason: "it stopped with an error, so it waits until the shift has waited once" })),
+    ];
+    const order = foreman.order.filter(({ id }) => !resting.has(id));
+    const { queued, finishedBefore } = await queue.plan(order, held);
+    await note({
+      step: "queue", event: "finished",
+      detail: `${queued.length} queued, ${held.length} held back, ${finishedBefore.length} finished before`,
+      data: { base: base.commit, queued, held: held.map(({ job }) => job.id), finishedBefore, waitsForScan },
+    });
+    return waitsForScan;
+  };
+
+  const run = async (job: Job): Promise<void> => {
+    await note({ step: "shift", event: "started", detail: `job ${job.id}` });
+    let result: JobResult;
+    try {
+      result = await options.runJob(job);
+    } catch (error) {
+      if (error instanceof SetupError) {
+        throw error;
+      }
+      result = { finished: false, jobId: job.id, error: (error as Error).message, stopsCrew: false };
+    }
+    report.ran.push(job.id);
+    if (result.finished) {
+      await queue.finish(job.id, describeResult(result));
+      await note({ step: "shift", event: "finished", detail: `job ${job.id}: ${describeResult(result)}` });
+      if (result.state.outcome === "merged") {
+        report.merged.push(job.id);
+      }
+      return;
+    }
+    if (result.stopsCrew) {
+      throw new SetupError(`The shift stopped, because this needs you: ${result.error}`);
+    }
+    // Its checkpoint stays, so a later scan that finds it again continues it.
+    await queue.skip(job.id, `stopped: ${result.error}`);
+    resting.add(job.id);
+    await note({ step: "shift", event: "failed", detail: `job ${job.id}: ${result.error}` });
+  };
+
+  await note({ step: "shift", event: "started", detail: `the shift runs until ${until.toISOString()}` });
+  let scanNeeded = true;
+  let waitsForScan = false;
+  while (!isOver()) {
+    let next = await queue.next();
+    let justScanned = false;
+    // A job that was running when the process died continues first.
+    if (next?.status !== "running" && (scanNeeded || waitsForScan)) {
+      waitsForScan = await scan();
+      [scanNeeded, justScanned] = [false, true];
+      next = await queue.next();
+    }
+    if (next === undefined) {
+      if (justScanned) {
+        const wake = new Date(Math.min(clock.now().getTime() + options.idleWaitSeconds * 1_000, until.getTime()));
+        await note({ step: "shift", event: "waiting", detail: `nothing to do, so it looks again at ${wake.toISOString()}` });
+        await sleepUntil(wake, clock);
+        resting.clear();
+      }
+      scanNeeded = true;
+      continue;
+    }
+    if (isOver()) {
+      break;
+    }
+    const mergesBefore = report.merged.length;
+    await run(next.job);
+    // A merge changes the base branch, and with it what the scouts find.
+    scanNeeded ||= report.merged.length > mergesBefore;
+  }
+  await note({ step: "shift", event: "started", detail: "the end time has come, so no new job starts; the pull requests are checked again" });
+  try {
+    await options.recheck();
+  } catch (error) {
+    await note({ step: "shift", event: "failed", detail: `the pull request recheck: ${(error as Error).message}` });
+  }
+  await note({ step: "shift", event: "finished", detail: `${report.ran.length} jobs ran, ${report.merged.length} merged` });
+  return report;
+}

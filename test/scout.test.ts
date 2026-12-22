@@ -145,6 +145,10 @@ test("the agent can only skip: added jobs are ignored and forgotten ones are ski
   expect(skipped).toContainEqual(expect.objectContaining({ id: INDEX, reason: "the agent: Because skip" }));
   expect(skipped).toContainEqual(expect.objectContaining({ id: PYTHON, reason: "the agent did not mention it" }));
   expect((await readStepLog(root)).at(-1)).toMatchObject({ data: { inventedAndIgnored: 1 } });
+  // What the agent skipped becomes a job for a person; what the change policy forbids does not.
+  const written = await output() as { riskyForPerson?: string[] };
+  expect(written.riskyForPerson).toEqual([INDEX, PYTHON]);
+  expect(await readdir(path.join(root, "jobs"))).not.toContain(`${INDEX}.json`);
 });
 
 test("a repeat replaces the scout's own files and leaves others alone", async () => {

@@ -16,6 +16,35 @@ export type StepName =
 
 export type JobIssue = { line: number | null; message: string };
 
+/** npm audit's levels, the most severe first. */
+export const SEVERITIES = ["critical", "high", "moderate", "low", "info"] as const;
+export type Severity = (typeof SEVERITIES)[number];
+
+export type UpdateLevel = "patch" | "minor" | "major";
+
+/** A known vulnerability that an update fixes. */
+export type Vulnerability = { severity: Severity; advisories: string[] };
+
+/** Facts that code found about one package update. Tirion changes package.json; code makes the lockfile. */
+export type PackageUpdate = {
+  kind: "update";
+  name: string;
+  /** The installed version and the one to update to. */
+  from: string;
+  to: string;
+  /** What package.json asks for now, such as "^1.2.0". */
+  range: string;
+  level: UpdateLevel;
+  vulnerability: Vulnerability | null;
+  /** When the new version was published, or null if npm did not say. */
+  releasedAt: string | null;
+};
+
+/** Updates only the lockfile, with npm and without Tirion, for vulnerable packages that are not direct. */
+export type LockfileUpdate = { kind: "lockfile"; packages: { name: string; severity: Severity }[] };
+
+export type PackageChange = PackageUpdate | LockfileUpdate;
+
 export type Job = {
   id: string;
   title: string;
@@ -27,6 +56,12 @@ export type Job = {
   file?: string;
   rule?: string;
   issues?: JobIssue[];
+  /** SonarQube's type of the issues, such as BUG or CODE_SMELL. */
+  sonarType?: string;
+  /** True for an issue that the debt scout's agent thought risky, so a person must merge it. */
+  risky?: boolean;
+  /** Only a job with this may change the root package.json and package-lock.json. */
+  package?: PackageChange;
 };
 
 /** What became of each check of the latest commit, in words. A check that did not run yet is absent. */
@@ -94,10 +129,34 @@ export function assertJobId(id: string): void {
   }
 }
 
+const isText = (value: unknown): value is string => typeof value === "string" && value !== "";
+const isSeverity = (value: unknown): value is Severity => SEVERITIES.includes(value as Severity);
+
+function isVulnerability(value: unknown): boolean {
+  const { severity, advisories } = (value ?? {}) as Record<string, unknown>;
+  return isSeverity(severity) && Array.isArray(advisories) && advisories.every((advisory) => typeof advisory === "string");
+}
+
+/** Whether a value read from a file is a package change that this code could have written. */
+export function isPackageChange(value: unknown): value is PackageChange {
+  const fields = (value ?? {}) as Record<string, unknown>;
+  if (fields["kind"] === "lockfile") {
+    const { packages } = fields;
+    return Array.isArray(packages) && packages.length > 0 && packages.every((entry) => {
+      const { name, severity } = (entry ?? {}) as Record<string, unknown>;
+      return isText(name) && isSeverity(severity);
+    });
+  }
+  const { kind, name, from, to, range, level, vulnerability, releasedAt } = fields;
+  return kind === "update" && [name, from, to, range].every(isText) && ["patch", "minor", "major"].includes(level as string)
+    && (vulnerability === null || isVulnerability(vulnerability)) && (releasedAt === null || isText(releasedAt));
+}
+
 /** Only the known fields that have a value. */
 export function cleanJob({ id, title, instructions, ...rest }: Job): Job {
-  const { mayMergeAlone, file, rule, issues } = rest;
-  const optional = Object.entries({ mayMergeAlone, file, rule, issues }).filter(([, value]) => value !== undefined);
+  const { mayMergeAlone, file, rule, issues, sonarType, risky, package: change } = rest;
+  const optional = Object.entries({ mayMergeAlone, file, rule, issues, sonarType, risky, package: change })
+    .filter(([, value]) => value !== undefined);
   return { id, title, instructions, ...Object.fromEntries(optional) };
 }
 

@@ -1,5 +1,6 @@
 import { findForbiddenChange, type ChangedFile } from "./change-policy.ts";
 import type { Git } from "./git.ts";
+import type { Job } from "./job.ts";
 
 /** Runs git in one fixed repo. */
 export type RunGit = (args: string[]) => Promise<string>;
@@ -42,9 +43,21 @@ export function patchOf(run: RunGit, from: string, to: string, paths: readonly s
   return run([...PLAIN_PATCH, from, to, "--", ...paths]);
 }
 
-/** Says why the change policy forbids this change, or returns undefined if it is allowed. */
-export function forbiddenChange(run: RunGit, from: string, to: string, files: readonly ChangedFile[]) {
-  return findForbiddenChange(files, (paths) => patchOf(run, from, to, paths));
+/** A file in a commit or tree, or undefined if it is not there. */
+async function fileIn(run: RunGit, treeish: string, path: string): Promise<string | undefined> {
+  try {
+    return await run(["cat-file", "blob", `${treeish}:${path}`]);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Says why the change policy forbids this change for this job, or returns undefined if it is allowed. */
+export function forbiddenChange(run: RunGit, from: string, to: string, files: readonly ChangedFile[], job?: Job) {
+  return findForbiddenChange(files, (paths) => patchOf(run, from, to, paths), {
+    ...(job === undefined ? {} : { job }),
+    readFile: (path, side) => fileIn(run, side === "old" ? from : to, path),
+  });
 }
 
 async function sizeOf(run: RunGit, from: string, to: string): Promise<ChangeSize> {
@@ -72,7 +85,8 @@ export interface ChangeReader {
   files(from: string, to: string): Promise<FileChange[]>;
   patch(from: string, to: string, path: string): Promise<string>;
   size(from: string, to: string): Promise<ChangeSize>;
-  forbidden(from: string, to: string): Promise<string | undefined>;
+  /** Without a job, no package file may change. */
+  forbidden(from: string, to: string, job?: Job): Promise<string | undefined>;
 }
 
 export function createChangeReader(git: Git, repo: string): ChangeReader {
@@ -81,6 +95,6 @@ export function createChangeReader(git: Git, repo: string): ChangeReader {
     files: (from, to) => changedFiles(run, from, to),
     patch: (from, to, path) => patchOf(run, from, to, [path]),
     size: (from, to) => sizeOf(run, from, to),
-    forbidden: async (from, to) => forbiddenChange(run, from, to, await changedFiles(run, from, to)),
+    forbidden: async (from, to, job) => forbiddenChange(run, from, to, await changedFiles(run, from, to), job),
   };
 }

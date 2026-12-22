@@ -29,8 +29,8 @@ export interface JobWorktree {
   path: string;
   /** Throws away everything since `commit`, including ignored files. */
   reset(commit: string): Promise<void>;
-  /** Commits everything changed since `parent`, unless the change is empty or not allowed. */
-  commit(parent: string, message: string): Promise<CommitResult>;
+  /** Commits everything changed since `parent`, unless the change is empty or not allowed for this job. */
+  commit(parent: string, message: string, job?: Job): Promise<CommitResult>;
 }
 
 export interface JobWorktrees extends Worktrees {
@@ -158,7 +158,7 @@ function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: strin
       await run(["reset", "--hard", "--quiet", commit]);
       await run(["clean", "-ffdx", "--quiet"]);
     },
-    async commit(parent, message) {
+    async commit(parent, message, job) {
       const rejected = (reason: string, files: string[] = []) => ({ status: "rejected" as const, reason, files });
       if (await isMoved(parent)) {
         return rejected("it made its own commit or switched branch");
@@ -174,7 +174,7 @@ function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: strin
       if (files.length === 0) {
         return rejected("no files were changed");
       }
-      const forbidden = await forbiddenChange(run, parent, tree, changes);
+      const forbidden = await forbiddenChange(run, parent, tree, changes, job);
       if (forbidden !== undefined) {
         return rejected(forbidden, files);
       }

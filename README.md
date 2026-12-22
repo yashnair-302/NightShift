@@ -2,7 +2,7 @@
 
 An overnight maintenance crew for one repository. It will fix technical debt, update packages and look after its own pull requests.
 
-**Status:** jobs run from the scout to a pull request, with tests in a container, the quality gate and an optional merge. The skeptic is still a stub that always says yes, so **nobody reviews a change yet. Keep `autoMerge` at `false` until the skeptic is real.** On December 22 a real run opened its first pull request on the fork, with the tests in the container and the SonarQube gate passed. The merge itself has still only been tested with stand-ins.
+**Status:** a shift runs a whole night: two scouts find SonarQube issues and package updates, the foreman orders them, and the jobs run one at a time from a queue on disk, each to a pull request, with tests in a container, the quality gate and an optional merge. The dependency scout, the foreman and the shift have only been tested with stand-ins so far. The skeptic is still a stub that always says yes, so **nobody reviews a change yet. Keep `autoMerge` at `false` until the skeptic is real.** On December 22 a real run opened its first pull request on the fork, with the tests in the container and the SonarQube gate passed. The merge itself has still only been tested with stand-ins.
 
 ## Use
 
@@ -16,9 +16,10 @@ npm run coverage
 node dist/main.js scout settings.json jobs
 node dist/main.js settings.json jobs/<job id>.json
 node dist/main.js babysit settings.json
+node dist/main.js shift settings.json --until 06:00
 ```
 
-The first `main.js` command finds jobs, the second runs one, and the third looks at the pull requests that are waiting.
+The first `main.js` command finds jobs, the second runs one, the third looks at the pull requests that are waiting, and the fourth runs a whole night (see [The shift](#the-shift)).
 
 Without a job file, it only resumes unfinished jobs. The exit code is 0 when every job finished, 1 when one did not, and 2 when something needs you, such as a wrong setting or a missing sign-in.
 
@@ -36,7 +37,7 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `waitSeconds` | Wait after a temporary problem that names no reset time |
 | `sonarProjectKey` | Key of the target's project on SonarQube Cloud |
 | `claudeExecutable` | Full path of Claude Code. On Windows this must be `claude.exe` itself, in `node_modules\@anthropic-ai\claude-code\bin` of an npm install, not `claude.cmd` |
-| `scoutModel` | Model of the debt scout |
+| `scoutModel` | Model of the debt scout, the dependency scout and the foreman |
 | `babysitterModel` | Model of the pull request babysitter |
 | `authorName`, `authorEmail` | Author of the crew's commits |
 | `gateTimeLimitSeconds` | Longest wait for the quality gate and the other GitHub checks of one commit |
@@ -46,6 +47,8 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `containerProjectFolder` | Folder in the container that holds the project's `node_modules` |
 | `testCommands` | List of commands, each a list of arguments. They run at the same time, without a shell |
 | `testTimeLimitSeconds` | Longest time for the tests |
+| `installTimeLimitSeconds` | Longest time for one npm install in the container: the dependency scout's, a lockfile, or the tests' install after a package change |
+| `idleWaitSeconds` | How long the shift waits before it looks for work again when there is none |
 | `maxMergeFiles`, `maxMergeLines` | Largest change that may merge by itself. Added and removed lines both count |
 | `autoMerge` | `false`: the crew never merges. It is read again right before each merge |
 
@@ -59,7 +62,7 @@ The scout writes job files, and you can write your own. A job file holds an `id`
 { "id": "my-job", "title": "Fix one thing", "instructions": "What to fix, and where" }
 ```
 
-It may also hold `file`, `rule` and `issues` (a list of `{ "line": 1, "message": "..." }`) for the pull request text, and `mayMergeAlone`. Without `"mayMergeAlone": true`, a person must merge the change.
+It may also hold `file`, `rule`, `sonarType` and `issues` (a list of `{ "line": 1, "message": "..." }`) for the pull request text, and `mayMergeAlone`. Without `"mayMergeAlone": true`, a person must merge the change. The scouts also write `risky` and `package`; only a job with a `package` may change the package files.
 
 ## How the scout finds jobs
 
@@ -67,12 +70,73 @@ It may also hold `file`, `rule` and `issues` (a list of `{ "line": 1, "message":
 
 The output folder gets one `<job id>.json` per job, and `skipped.json` with the order of the jobs and the reason for each one left out. A repeat replaces only the scout's own files.
 
-- SonarQube's last scan must be of the latest commit of the base branch on GitHub, or the line numbers could be wrong. If not, the scout stops with exit code 2.
+- SonarQube's last scan must be of the latest commit of the base branch on GitHub, or the line numbers could be wrong. If not, the `scout` command stops with exit code 2, and the shift waits and tries again later.
+- What the agent leaves out as risky still becomes a job, at the end of the queue, which a person must merge. What the change policy forbids does not. `skipped.json` lists these jobs under `riskyForPerson`, and they get no job file.
 - A job for a file that is not JavaScript or TypeScript gets `"mayMergeAlone": false`, because the target's tests do not cover it. A person must merge it.
 - The same file and rule always get the same job id. If an issue comes back after its job finished, the crew sees the job as done.
 - An invalid answer gets one more try, then the scout fails with exit code 1. A usage limit is waited out.
 
 The agent runs on the signed-in Claude plan, never on an API key. The wording of Claude Code's own errors has not been checked against a real failure; correct it in `src/claude-provider.ts` or `src/outcome.ts` if a logged message differs.
+
+## How the dependency scout finds jobs
+
+The target's packages are third-party code, so npm only ever runs in the container. The dependency scout works from the root `package.json` and `package-lock.json` of the fetched base commit, in its own folder, `/tmp/nightshift-deps-scout`. Other package files are left alone.
+
+- If the base commit's lockfile is the one in `containerProjectFolder`, the installed packages are linked. If not, `npm ci --ignore-scripts` installs them in the scout's own folder. `containerProjectFolder` is never changed.
+- It reads `npm outdated --json`, `npm audit --json` (both end with 1 when they find something, which is fine) and each new version's release date with `npm view <name> time --json`.
+- Code decides the facts: direct or not, patch, minor or major (below 1.0.0 a minor step counts as major), whether the update fixes a known vulnerability and how severe it is, and the release age. The version to update to is the one npm audit names as the fix, else the newest within the range in `package.json`, else the latest.
+- A Claude agent without tools reads those facts and says, per package, whether the update looks safe or needs a person. It can only make a job stricter. Without a usable answer, a person must merge every update.
+
+| Case | What happens |
+|---|---|
+| Patch or minor update, called safe, at least 7 days old | A job that may merge by itself |
+| Major update, or not called safe | A job for a person to merge |
+| Release younger than 7 days, or of an unknown date | Skipped tonight, unless it fixes a known vulnerability |
+| A prerelease, or a range in `package.json` that is not a plain version | Skipped |
+| Vulnerable packages that are not direct | One job that updates only the lockfile, for a person to merge |
+| ... that npm can fix only with a major update of a direct package | Skipped, with that reason |
+
+The shift writes the jobs and the skipped packages with their reasons to `state/scouts/dependencies/`, like the debt scout's output. A job id holds the package and its new version, so a finished update is not made again, and a newer version gets a new job.
+
+## How a package job changes code
+
+- Tirion changes the version in `package.json`, and any code the update needs. Its task names the old and new version and the facts, and tells it not to run npm.
+- Code then sends exactly that `package.json` and the old lockfile to a new folder in the container, runs `npm install --package-lock-only --ignore-scripts` there, and takes only `package-lock.json` back, which goes into the same commit. Nothing else comes back from the container.
+- The lockfile job runs `npm audit fix --package-lock-only --ignore-scripts` in the same way, without Tirion, and its pull request says so. If its tests fail, it is parked for a person without a second try.
+- The change policy still refuses every other forbidden change. A package file may change only in a package job: a package update may change the root `package.json`, and there only the version of its own package, and `package-lock.json`; the lockfile job may change only `package-lock.json`.
+- When a commit changes the package files, the tests run `npm ci --ignore-scripts` in the job's own folder, within `installTimeLimitSeconds`, instead of linking the installed packages.
+- If the tests fail after an update, the babysitter and Tirion get the second try, as for any job.
+
+## The foreman and the queue
+
+The foreman merges both scouts' jobs into one queue, in these groups:
+
+1. Vulnerable packages, the most severe first
+2. SonarQube bugs and vulnerabilities
+3. Patch and minor updates
+4. Code smells
+5. Major updates and the lockfile job
+6. Fixes that the debt scout thought risky, for a person
+
+A Claude agent may change the order inside a group, and hold a job back for tonight when it touches the same file as another job. Code checks its answer: every job exactly once, and no job in another group. A wrong or missing answer means the plain order. `runs/steps.jsonl` says what it changed.
+
+The queue is `state/queue.json`, always replaced in one move. Each job in it is queued, running, finished or skipped, with a reason. The `claim` step marks a job running; after a crash, a running job continues from its checkpoint before anything else. A job id that finished, also in an earlier night, is never queued again. If the queue file is broken, the shift stops with exit code 2; move the file away, and the checkpoints still tell which jobs finished.
+
+## The shift
+
+```
+node dist/main.js shift settings.json --until 06:00
+node dist/main.js shift settings.json --until 2026-12-23T06:00
+```
+
+`--until` takes the next time the clock shows `HH:MM`, or a full date and time.
+
+- It checks the setup once, then runs both scouts, the foreman and the jobs, one at a time.
+- When the queue is empty, and after a merge, it runs the scouts again. If SonarQube has not scanned the latest base commit yet, the debt scout tries again after each job and each wait. If there is still nothing to do, it waits `idleWaitSeconds` and looks again.
+- A scout that fails keeps its last list for the same base commit, and the failure is logged. A job that stops with an error is skipped, and queued again after the next wait.
+- It starts no new job after the end time; a job that is running then may finish. At the end it runs the pull request recheck of `babysit`.
+- A setup problem stops the shift with exit code 2 and a message. A usage limit pauses it until the reset, as in a single job.
+- Every step goes to `runs/steps.jsonl` with its time, and to the console with the time in front.
 
 ## The quality gate
 
@@ -115,10 +179,10 @@ Every Tirion run has a unique id in its command line, saved in `state/` before i
 
 ## How a fix is tested
 
-The target's code never runs on this machine. NightShift sends the files of exactly the fix's commit to a new folder, `/tmp/nightshift-<job id>`, in the container, links the installed `node_modules` there and runs the test commands at the same time. All must exit with 0. The container needs `sh`, `tar`, `tr`, `grep`, `sleep` and `/proc`.
+The target's code never runs on this machine. NightShift sends the files of exactly the fix's commit to a new folder, `/tmp/nightshift-<job id>`, in the container, links the installed `node_modules` there and runs the test commands at the same time. All must exit with 0. The container needs `sh`, `tar`, `tr`, `grep`, `sleep`, `cat`, `npm` and `/proc`.
 
 - A failed test or a timeout rejects the fix, and the end of the output goes to Tirion for the second try.
-- A change to a `package.json` or lockfile is rejected; package updates come later.
+- A commit that changes the package files installs them first with `npm ci --ignore-scripts` instead of linking them. A package file change that the job may not make is rejected.
 - If Docker or the container does not answer, the crew stops and the job resumes at the next start.
 - Before and after each run, NightShift ends the processes that carry this job's marker and removes this job's folder. It never starts or stops a container.
 
@@ -147,7 +211,7 @@ The job's final state holds the first failure, the brief and what the second try
 
 ## Tests
 
-The tests use fakes for Tirion, Claude Code, SonarQube, `gh` and Docker, and temporary git repos with a local `origin`. They never reach an AI model, SonarQube, GitHub or a container, so the scripts that run inside the container are not covered. On Windows, some tests list processes, create a folder junction or make git start its own `sh.exe`, so they fail in a sandbox that blocks any of these.
+The tests use fakes for Tirion, Claude Code, SonarQube, `gh`, Docker and npm inside the fake container, and temporary git repos with a local `origin`. They never reach an AI model, npm's registry, SonarQube, GitHub or a container, so the scripts that run inside the container are not covered. On Windows, some tests list processes, create a folder junction or make git start its own `sh.exe`, so they fail in a sandbox that blocks any of these.
 
 ## Built with
 

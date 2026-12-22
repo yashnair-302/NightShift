@@ -62,6 +62,11 @@ export function createSteps(ports: Ports): Record<StepName, Step> {
     if (state.isFinal || state.attempt >= MAX_ATTEMPTS) {
       return { ...state, canRetry: false };
     }
+    // npm made the change, so there is nobody to give a second try to; a person decides.
+    if (state.job.package?.kind === "lockfile") {
+      const parkReason = `${state.feedback ?? ""}\nnpm made this change, not Tirion, so there is no second try.`.trim();
+      return { ...withVerdict(state, { passed: false, reason: parkReason, isFinal: true }), canRetry: false };
+    }
     const { attempt, commit } = state;
     const reason = state.feedback ?? "";
     const brief = hasFailedCheck(state)
