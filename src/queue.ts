@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { writeFileAtomic } from "./atomic-file.ts";
 import { systemClock, type Clock } from "./clock.ts";
 import type { HeldJob } from "./foreman.ts";
-import { assertJobId, cleanJob, isPackageChange, type Job } from "./job.ts";
+import { assertJobId, cleanJob, isPackageChange, isReplacedPull, type Job } from "./job.ts";
 import { unlessMissing } from "./paths.ts";
 import type { JobQueue } from "./ports.ts";
 import { SetupError } from "./setup-error.ts";
@@ -46,13 +46,14 @@ export interface QueueOptions {
 
 function isEntry(value: unknown): value is QueueEntry {
   const { job, status, reason, updatedAt } = (value ?? {}) as Record<string, unknown>;
-  const { id, title, instructions, package: change } = (job ?? {}) as Record<string, unknown>;
+  const { id, title, instructions, package: change, replaces } = (job ?? {}) as Record<string, unknown>;
   try {
     assertJobId(id as string);
   } catch {
     return false;
   }
   return typeof title === "string" && typeof instructions === "string" && (change === undefined || isPackageChange(change))
+    && (replaces === undefined || isReplacedPull(replaces))
     && STATUSES.includes(status as QueueStatus) && (reason === null || typeof reason === "string") && typeof updatedAt === "string";
 }
 

@@ -2,7 +2,7 @@ import { lastLines } from "./outcome.ts";
 import type { ProgramRun, RunProgram } from "./program.ts";
 import { SetupError } from "./setup-error.ts";
 
-const ANSWER_LIMIT_MS = 60_000;
+export const ANSWER_LIMIT_MS = 60_000;
 const STATE_FORMAT = "{{.State.Running}} {{.State.Paused}} {{.State.StartedAt}}";
 
 export interface ContainerCommand {

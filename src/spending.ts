@@ -49,9 +49,12 @@ export function createTally(): Tally {
   };
 }
 
-export const dollars = (usd: number): string => `$${usd.toFixed(2)}`;
+const isTiny = (usd: number): boolean => usd > 0 && usd.toFixed(2) === "0.00";
+
+/** Only exactly zero is "$0.00". */
+export const dollars = (usd: number): string => (isTiny(usd) ? "under $0.01" : `$${usd.toFixed(2)}`);
 
 export function describeSpent({ usd, unknownRuns }: Spent): string {
   const unknown = unknownRuns === 0 ? "" : `, plus ${unknownRuns} ${unknownRuns === 1 ? "run" : "runs"} with cost unknown`;
-  return `about ${dollars(usd)}${unknown} (an estimate at list prices)`;
+  return `${isTiny(usd) ? "" : "about "}${dollars(usd)}${unknown} (an estimate at list prices)`;
 }

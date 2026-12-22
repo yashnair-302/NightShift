@@ -1,11 +1,13 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { createFileCheckpointStore } from "./checkpoint-store.ts";
+import { FLAKY_FILE, readFlakyState } from "./flaky-check.ts";
+import { flakyFactsIn, type FlakyFacts } from "./flaky-story.ts";
 import { plainOrder } from "./foreman.ts";
 import type { Git } from "./git.ts";
 import type { Job, JobState } from "./job.ts";
 import {
-  baseIn, debtIn, goneTime, jobTime, rejectionsIn, spentIn, stopReason, troublesIn, useByRole,
+  baseIn, debtIn, goneTime, jobTime, rebuildsIn, rejectionsIn, spentIn, stopReason, troublesIn, useByRole,
   type DebtCount, type Event, type Rejection, type RoleUse,
 } from "./log-story.ts";
 import { tryMerges, type MergeTry } from "./merge-order.ts";
@@ -13,6 +15,7 @@ import { unlessMissing } from "./paths.ts";
 import type { PullRequestReport } from "./pull-request-watch.ts";
 import { READY } from "./pull-requests.ts";
 import { createFileQueue, type QueueEntry } from "./queue.ts";
+import { othersPassed, type RebuildNews } from "./rebuild.ts";
 import { describeReview, reviewOf } from "./review.ts";
 import type { Settings } from "./settings.ts";
 import { SetupError } from "./setup-error.ts";
@@ -40,7 +43,12 @@ export interface OpenPull {
   isFromEarlierNight: boolean;
   /** Null if the pull request does not hold it, as far as is known. */
   commit: string | null;
+  /** Another open pull request does the same work again, so this one's fixes must not count twice. */
+  isRebuilt: boolean;
 }
+
+/** Every part of the report that tells ready pull requests from the others asks this. */
+export const isReady = ({ reasons }: OpenPull): boolean => reasons.length === 0;
 
 export interface FinishedJob {
   state: JobState;
@@ -72,6 +80,9 @@ export interface ReportFacts {
   secondTry: FinishedJob[];
   troubles: Event[];
   leftOut: LeftOut[];
+  /** What became of the conflicting pull requests. */
+  rebuilds: (RebuildNews & { title: string; link: string; newLink: string | null })[];
+  flaky: FlakyFacts;
   debt: { start: DebtCount | undefined; end: DebtCount | undefined };
   roles: RoleUse[];
   spent: Spent;
@@ -124,11 +135,10 @@ function checkReasons(state: JobState): string[] {
   }
   const review = reviewOf({ commit: resetTo, ...(reviews === undefined ? {} : { reviews }) });
   const others = checks.others ?? "no result";
-  const areOthersFine = others === "there are none" || others.endsWith(" passed");
   return [
     ...(checks.tests === "passed" ? [] : [`the tests: ${checks.tests ?? "no result"}`]),
     ...(checks.gate === "passed" ? [] : [`the quality gate during the job: ${checks.gate ?? "no result"}`]),
-    ...(areOthersFine ? [] : [`the other GitHub checks: ${others}`]),
+    ...(othersPassed(others) ? [] : [`the other GitHub checks: ${others}`]),
     ...(review === undefined ? ["the Skeptic has not reviewed exactly this commit"] : []),
     ...(review === undefined || review.verdict === "approve" ? [] : [`the Skeptic, an AI model, ${describeReview(review)}`]),
     ...(review?.facts ?? []),
@@ -221,6 +231,8 @@ export async function collectFacts({ settings, stateFolder, runsFolder, git }: R
   const finished = states.filter(({ job }) => endedNow.has(job.id))
     .map((state): FinishedJob => ({ state, link: state.prNumber === null ? null : linkTo(state.prNumber) }));
 
+  const rebuilds = rebuildsIn(entries);
+  const closedByCrew = new Set(rebuilds.filter(({ outcome }) => outcome === "replaced").map(({ number }) => number));
   const open: OpenPull[] = [];
   const decided: ReportFacts["decided"] = [];
   for (const state of states) {
@@ -230,6 +242,9 @@ export async function collectFacts({ settings, stateFolder, runsFolder, git }: R
     }
     const report = recheck?.pullRequests.find(({ jobId, number: found }) => jobId === job.id && found === number);
     const link = linkTo(number);
+    if (closedByCrew.has(number) && report?.state !== "open") {
+      continue;
+    }
     if (report?.state === "merged" || report?.state === "closed") {
       if (endedNow.has(job.id)) {
         decided.push({ job, link, how: report.state });
@@ -239,9 +254,19 @@ export async function collectFacts({ settings, stateFolder, runsFolder, git }: R
     const hasMoved = report?.state === "open" && report.headCommit !== state.resetTo;
     open.push({
       job, number, link, reasons: whyLookFirst(state, report), isFromEarlierNight: !endedNow.has(job.id), commit: hasMoved ? null : state.resetTo,
+      isRebuilt: false,
     });
   }
-  const ordered = plainOrder(open.map(({ job }) => job)).map((job) => open.find((one) => one.job === job)!);
+  for (const pull of open) {
+    const newer = open.find(({ job }) => job.replaces?.number === pull.number);
+    if (newer !== undefined) {
+      pull.isRebuilt = true;
+      pull.reasons.push(`pull request ${newer.number} does the same work again`);
+    }
+  }
+  const byGroup = plainOrder(open.map(({ job }) => job)).map((job) => open.find((one) => one.job === job)!);
+  // Else a ready one could be listed as conflicting with one that nobody should merge without a look.
+  const ordered = [...byGroup.filter(isReady), ...byGroup.filter((pull) => !isReady(pull))];
   const lastSign = entries.findLast(({ jobId }) => jobId !== "reporter")?.time ?? record.start;
   const end = Date.parse(record.finishedAt ?? lastSign);
 
@@ -261,6 +286,13 @@ export async function collectFacts({ settings, stateFolder, runsFolder, git }: R
     secondTry: finished.filter(({ state }) => state.firstFailure !== undefined && state.firstFailure !== null && passedAll(state)),
     troubles: [...troublesIn(entries), ...cutOffJobs(record, queue, lastSign)],
     leftOut: await findLeftOut(stateFolder, entries, queue, record.start),
+    rebuilds: rebuilds.map((news) => ({
+      ...news,
+      title: titles.get(news.jobId) ?? news.jobId,
+      link: linkTo(news.number),
+      newLink: news.newNumber === undefined ? null : linkTo(news.newNumber),
+    })),
+    flaky: flakyFactsIn(entries, (await readFlakyState(path.join(stateFolder, FLAKY_FILE))).counts, record.finished),
     debt: { start: debtIn(entries, "start"), end: debtIn(entries, "end") },
     roles: useByRole(entries),
     spent: spentIn(entries),

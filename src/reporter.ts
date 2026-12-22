@@ -1,5 +1,5 @@
 import { fixedByOpen, localTime } from "./report.ts";
-import type { ReportFacts } from "./report-facts.ts";
+import { isReady, type ReportFacts } from "./report-facts.ts";
 import { oneLine } from "./text.ts";
 
 const LONGEST_PARAGRAPH = 700;
@@ -16,9 +16,9 @@ Answer with the sentences only, without a title, a list or any Markdown.`;
 
 /** The facts for the reporter. The cost is left out, because the reporter's own question still changes it. */
 export function reporterData(facts: ReportFacts): string {
-  const { record, finished, open, parked, merged, rejected, secondTry, troubles, leftOut, debt, capReachedAt, stoppedBecause } = facts;
+  const { record, finished, open, parked, merged, rejected, secondTry, troubles, leftOut, rebuilds, flaky, debt, capReachedAt, stoppedBecause } = facts;
   const short = (text: string): string => oneLine(text, 200);
-  const ready = open.filter(({ reasons }) => reasons.length === 0);
+  const ready = open.filter(isReady);
   return JSON.stringify({
     start: localTime(record.start),
     end: record.finishedAt === null ? "not recorded" : localTime(record.finishedAt),
@@ -33,6 +33,9 @@ export function reporterData(facts: ReportFacts): string {
     changesRejected: rejected.length,
     fixedOnTheSecondTry: secondTry.length,
     thingsThatWentWrong: troubles.length,
+    conflictingPullRequestsReplaced: rebuilds.filter(({ outcome }) => outcome === "replaced").length,
+    flakyTestCommands: flaky.failing.filter(({ passed }) => passed > 0).length,
+    brokenTestCommands: flaky.failing.filter(({ passed }) => passed === 0).length,
     leftOut: leftOut.reduce((sum, { names }) => sum + names.length, 0),
     issues: { start: debt.start?.openIssues ?? null, end: debt.end?.openIssues ?? null },
     vulnerablePackages: { start: debt.start?.vulnerablePackages ?? null, end: debt.end?.vulnerablePackages ?? null },

@@ -11,7 +11,7 @@ import { rememberAnswers, rememberForAnHour, withoutAges } from "../src/remember
 import { CapReached, pauseUntil, ShiftOver } from "../src/shift-over.ts";
 import { finishShift, folderName, openShift, readShift } from "../src/shift-record.ts";
 import { createShiftWatch } from "../src/shift-watch.ts";
-import { createTally, describeSpent } from "../src/spending.ts";
+import { createTally, describeSpent, dollars } from "../src/spending.ts";
 import { createFileStepLog, readLog, type StepLogEntry } from "../src/step-log.ts";
 import { createPatience, TemporaryProblem } from "../src/temporary-problem.ts";
 import type { TirionTask } from "../src/tirion.ts";
@@ -125,6 +125,14 @@ describe("the spending", () => {
     expect(tally.spent()).toEqual({ usd: 0.3, unknownRuns: 2 });
     expect(describeSpent(tally.spent())).toBe("about $0.30, plus 2 runs with cost unknown (an estimate at list prices)");
     expect(describeSpent({ usd: 1, unknownRuns: 1 })).toContain("1 run with cost unknown");
+  });
+
+  test.each([
+    [0, "$0.00", "about $0.00"], [0.000001, "under $0.01", "under $0.01"], [0.0049, "under $0.01", "under $0.01"],
+    [0.0051, "$0.01", "about $0.01"], [0.25, "$0.25", "about $0.25"],
+  ])("shows %d dollars as %s", (usd, amount, sum) => {
+    expect(dollars(usd)).toBe(amount);
+    expect(describeSpent({ usd, unknownRuns: 0 })).toBe(`${sum} (an estimate at list prices)`);
   });
 
   test("goes on from the log of before a restart", async () => {

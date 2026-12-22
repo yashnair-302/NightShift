@@ -8,6 +8,7 @@ import { askReporter, REPORT_FILE, saveRecheck, writeReport } from "../src/night
 import type { OpenPullRequest, PullRequestReport } from "../src/pull-request-watch.ts";
 import { READY } from "../src/pull-requests.ts";
 import { createFileQueue } from "../src/queue.ts";
+import type { RebuildNews } from "../src/rebuild.ts";
 import { collectFacts } from "../src/report-facts.ts";
 import { localTime } from "../src/report.ts";
 import { checkParagraph } from "../src/reporter.ts";
@@ -288,6 +289,108 @@ test("every item that needs a person is in the report, with the ones after the f
   expect(order).toMatch(/\n15\. .*\n\n<details>\n<summary>20 more<\/summary>\n\n16\. /);
   expect(order).toMatch(/\n35\. .*\n\n<\/details>$/);
   expect([...order.matchAll(/^(\d+)\. /gm)].map(([, number]) => Number(number))).toEqual(numbersFrom(1, 35));
+});
+
+describe("rebuilt pull requests", () => {
+  const news = (minute: number, data: RebuildNews): Line => [minute, { jobId: "rebuild", step: "rebuild", event: "rebuild", detail: "news", data: { ...data } }];
+
+  test("get one line each with the latest news, and one that the crew closed was not decided by a person", async () => {
+    const old = ready(job("debt-a", { issues: [{ line: 1, message: "x" }] }), 1);
+    const fresh = ready(job("debt-a-r2", { issues: [{ line: 1, message: "x" }], replaces: { jobId: "debt-a", number: 1, url: "u", baseCommit: "b" } }), 2);
+    const { read, place } = await setUp({
+      states: [old, fresh, ready(job("debt-c"), 3), ready(job("debt-d"), 4), ready(job("debt-e"), 5), ready(job("debt-f"), 6)],
+      recheck: [{ jobId: "debt-a", number: 1, url: null, state: "closed" }, openReport(fresh)],
+      lines: [
+        news(2, { outcome: "planned", number: 1, jobId: "debt-a", newJobId: "debt-a-r2" }),
+        news(3, { outcome: "replaced", number: 1, jobId: "debt-a", newJobId: "debt-a-r2", newNumber: 2 }),
+        news(4, { outcome: "kept", number: 3, jobId: "debt-c", newJobId: "debt-c-r2", why: "the gate failed" }),
+        news(4, { outcome: "fixed", number: 4, jobId: "debt-d" }),
+        news(4, { outcome: "left", number: 5, jobId: "debt-e", why: "a person pushed to it" }),
+        news(4, { outcome: "planned", number: 6, jobId: "debt-f", newJobId: "debt-f-r2" }),
+      ],
+    });
+    const report = await read();
+    const lines = section(report, "Rebuilt pull requests").split("\n");
+    expect(lines).toHaveLength(5);
+    expect(lines[0]).toBe("- [pull request 1](https://github.com/owner/target/pull/1) Fix debt-a: **replaced** by [pull request 2](https://github.com/owner/target/pull/2) and closed");
+    expect(lines[1]).toContain("**rebuilt** as job `debt-c-r2`, but this one stays open: the gate failed");
+    expect(lines[2]).toContain("**already fixed**");
+    expect(lines[3]).toContain("**not possible**: a person pushed to it");
+    expect(lines[4]).toContain("has not finished");
+    expect(report).not.toContain("by a person");
+    expect((await collectFacts(place)).open.map(({ number }) => number)).not.toContain(1);
+  });
+
+  test("two open ones for the same work count once", async () => {
+    const old = ready(job("debt-a", { issues: [{ line: 1, message: "x" }] }), 1);
+    const fresh = ready(job("debt-a-r2", { issues: [{ line: 1, message: "x" }], replaces: { jobId: "debt-a", number: 1, url: "u", baseCommit: "b" } }), 2);
+    const report = await (await setUp({ states: [old, fresh], recheck: [openReport(old), openReport(fresh)] })).read();
+    expect(section(report, "Numbers")).toContain("| Open SonarQube issues | not known | not known | 1 |");
+    expect(section(report, "Needs you")).toContain("pull request 2 does the same work again");
+  });
+});
+
+describe("flaky tests", () => {
+  const line = (minute: number, changes: Partial<StepLogEntry>): Line => [minute, { jobId: "flaky-tests", step: "flaky-tests", event: "flaky", ...changes }];
+  const checked = (minute: number): Line => line(minute, { data: { commit: "0123456789abcdef", failed: [] } });
+
+  test("names the flaky and the broken command with the end of one failure, and says that these are no jobs", async () => {
+    const { read, place } = await setUp({ lines: [checked(1), checked(20), line(40, { event: "failed", detail: "a check gave no result: restarted" })] });
+    const counts = [
+      { commit: "0123456789abcdef", command: ["jest", "--shard=1/3"], passed: 3, failed: 1, failures: [{ time: "t", text: ["failed with exit code 1", ...Array.from({ length: 40 }, (_, index) => `row ${index}`), "```", "the end"].join("\n") }] },
+      { commit: "0123456789abcdef", command: ["tsc"], passed: 0, failed: 2, failures: [] },
+      { commit: "0123456789abcdef", command: ["lint"], passed: 2, failed: 0, failures: [] },
+      { commit: "another", command: ["old"], passed: 1, failed: 1, failures: [] },
+    ];
+    await writeFile(path.join(place.stateFolder, "flaky-tests.json"), JSON.stringify({ version: 1, lastStartedAt: null, counts }));
+    const text = section(await read(), "Flaky tests");
+    expect(text).toContain("The same tests ran again 2 times on 1 unchanged base commit");
+    expect(text).toContain("These are repeated runs and not jobs. 1 more check gave no result.");
+    expect(text).toContain("jest --shard=1/3 is **flaky**: on base commit 0123456789 it passed 3 times and failed 1 time");
+    expect(text).toContain("tsc is **broken**, because it never passed");
+    expect(text).toContain("````text\nfailed with exit code 1\n[...]");
+    expect(text).toContain("the end\n````");
+    expect(text).not.toContain("row 20\n");
+    expect(text).not.toMatch(/lint|old/);
+  });
+
+  test("without a failure there is one line, and without a check the reason in plain words", async () => {
+    const clean = section(await (await setUp({ lines: [checked(1)] })).read(), "Flaky tests");
+    expect(clean).toMatch(/^The same tests ran again 1 time [^\n]* Every test command passed each time\.$/);
+    const none = section(await (await setUp({ lines: [line(0, {}), line(1, { data: { why: "too little time was left" } })] })).read(), "Flaky tests");
+    expect(none).toBe("No flaky test check ran to its end: too little time was left.");
+  });
+});
+
+test("a ready pull request comes before one to look at first, so that only the other one conflicts", async () => {
+  const major = ready(job("deps-major", { package: update("x", { level: "major", vulnerability: { severity: "critical", advisories: [] } }) }), 1);
+  const smell = ready(job("debt-smell"), 2);
+  // Each merges into the base alone, but not after the other one.
+  const git: Git = async (args) => {
+    if (args[0] === "merge-tree" && args.at(-2) !== "base") {
+      throw new Error("git merge-tree failed", { cause: { code: 1 } });
+    }
+    return args[0] === "merge-tree" ? "tree\n" : "tip\n";
+  };
+  const { read } = await setUp({
+    states: [major, smell], recheck: [openReport(major), openReport(smell)], lines: [[0, { event: "numbers", data: { at: "start", base: "base" } }]],
+  }, git);
+  const report = await read();
+  expect(section(report, "Needs you")).toMatch(/\*\*Ready to merge\*\*[^]*`debt-smell`[^]*\*\*Look first\*\*[^]*`deps-major`/);
+  const order = section(report, "Merge in this order");
+  expect(order).toMatch(/^1\. .*`debt-smell`\): no conflict$/m);
+  expect(order).toMatch(/^2\. .*`deps-major`\): conflicts with the ones before it$/m);
+});
+
+test("the table shows a cost of less than half a cent as under $0.01, and only no cost as $0.00", async () => {
+  const lines = [["scout-small", 0.004], ["scout-free", 0]].flatMap(([agent, estimatedUsd]): Line[] => [
+    [1, { jobId: "scout", step: "scout", event: "asked", data: { agent } }],
+    [1, { jobId: "scout", step: "scout", event: "agent", data: { agent, estimatedUsd, usage: { inputTokens: 1, outputTokens: 1 } } }],
+  ]);
+  const report = await (await setUp({ lines })).read();
+  expect(section(report, "Numbers")).toContain("| scout-small | 1 | 1 | 1 | under $0.01 |");
+  expect(section(report, "Numbers")).toContain("| scout-free | 1 | 1 | 1 | $0.00 |");
+  expect(section(report, "At a glance")).toContain("The models cost under $0.01 (an estimate at list prices).");
 });
 
 test("a gap of more than 15 minutes between two lines is told, and a shorter one is not", async () => {

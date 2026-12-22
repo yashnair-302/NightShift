@@ -2,11 +2,13 @@
 
 An overnight maintenance crew for one repository. It will fix technical debt, update packages and look after its own pull requests.
 
-**Status:** a shift runs a whole night: two scouts find SonarQube issues and package updates, the foreman orders them, and the jobs run one at a time from a queue on disk, each to a pull request, with tests in a container, the quality gate and an optional merge. The Skeptic, an AI model, reviews each change. The merge itself has only been tested with stand-ins so far, and so have the spending cap, the heartbeat, the pauses that end with the shift, the restart of a shift and the morning report. **Keep `autoMerge` at `false` for now.**
+**Status:** a shift runs a whole night: two scouts find SonarQube issues and package updates, the foreman orders them, and the jobs run one at a time from a queue on disk, each to a pull request, with tests in a container, the quality gate and an optional merge. The Skeptic, an AI model, reviews each change. The restart of a killed shift, the heartbeat, the summed costs and the morning report have worked in a real shift. The merge, the spending cap, the pauses that end with the shift, the rebuild of conflicting pull requests and the flaky test checks have still only been tested with stand-ins. **Keep `autoMerge` at `false` for now.**
 
 On December 22 the real Skeptic was tried on 8 changes: 4 real ones, of which it approved 3 and sent 1 to a person, and 4 planted bad ones, which were all refused, 2 by the rules in code and 2 by the agent. One complete live job also ran with the Skeptic that day: the first attempt was lost to a refused shell command, the second passed the tests, the Skeptic and the quality gate, and its pull request waits for a person.
 
 Also on December 22 a real shift of 38 minutes ran 17 jobs with the dependency scout, the foreman and the queue: 16 pull requests with passed tests and gate, one update refused by the change policy, nothing merged. This was before the Skeptic existed.
+
+A later real shift of 34 minutes was killed in the middle of a fix, started again with the same end time, and ended by itself. This was before conflicting pull requests were rebuilt and flaky test checks existed.
 
 ## Use
 
@@ -55,6 +57,7 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `testTimeLimitSeconds` | Longest time for the tests |
 | `installTimeLimitSeconds` | Longest time for one npm install in the container: the dependency scout's, a lockfile, or the tests' install after a package change |
 | `idleWaitSeconds` | How long the shift waits before it looks for work again when there is none |
+| `flakyCheckSeconds` | Shortest time between the starts of two flaky test checks, `0` for none (see [Flaky test checks](#flaky-test-checks)) |
 | `maxShiftUsd` | Spending cap of one shift in US dollars, an estimate at list prices (see [The spending cap](#the-spending-cap)) |
 | `maxMergeFiles`, `maxMergeLines` | Largest change that may merge by itself. Added and removed lines both count |
 | `autoMerge` | `false`: the crew never merges. It is read again right before each merge |
@@ -69,7 +72,7 @@ The scout writes job files, and you can write your own. A job file holds an `id`
 { "id": "my-job", "title": "Fix one thing", "instructions": "What to fix, and where" }
 ```
 
-It may also hold `file`, `rule`, `sonarType` and `issues` (a list of `{ "line": 1, "message": "..." }`) for the pull request text, and `mayMergeAlone`. Without `"mayMergeAlone": true`, a person must merge the change. The scouts also write `risky` and `package`; only a job with a `package` may change the package files.
+It may also hold `file`, `rule`, `sonarType` and `issues` (a list of `{ "line": 1, "message": "..." }`) for the pull request text, and `mayMergeAlone`. Without `"mayMergeAlone": true`, a person must merge the change. The scouts also write `risky` and `package`; only a job with a `package` may change the package files. A job file with `replaces` is refused, because only a shift decides which pull request a job replaces.
 
 ## How the scout finds jobs
 
@@ -154,13 +157,34 @@ After a crash, start `shift` with the same end time, best written as a full date
 
 The log and the report may be published, so the home folder is written as `~` in both.
 
+### Conflicting pull requests
+
+After a person merges one update, others that change the same lockfile conflict. At its start and for every new commit of the base branch, the shift looks at the open pull requests of its finished jobs, before it plans the queue. This has still only been tested with stand-ins so far.
+
+- One is rebuilt only if GitHub says that it conflicts, it is still open, and its head is the commit that the crew pushed last. If a person pushed to it, it is left alone.
+- The rebuild is the scouts' new job for the same file and rule, or for the same package, so it has today's line numbers and versions. If the scouts no longer find the work, nothing changes and the report says that the pull request can be closed. If a scout skipped it, the report gives the reason.
+- The new job is called `<first job id>-r2`, then `-r3`. It has its own worktree, branch and pull request, and goes through every step. An id that would get longer than 100 characters is cut and gets a short hash.
+- The old pull request is closed only after the new one passed its tests, the Skeptic without a rejection, the gate and the other GitHub checks, and has no conflict itself. One that only waits for you to merge counts as good. Right before that, the shift checks again that the old one is open and holds the crew's commit. It gets one comment, "Replaced by #2, because this one conflicted with the base branch." No branch is deleted or force-pushed.
+- If the new job is parked for another reason, the old pull request stays open. The same base commit is never tried twice.
+- After a crash, a repeat finds the new pull request, the comment and the closing that are already there. `state/rebuilds.json` lists the old pull requests that need no look any more.
+
+### Flaky test checks
+
+When the scouts found nothing to do, the shift runs the target's tests on the latest base commit again, in the container and in the same way as for a job. It uses no model, so it goes on after the spending cap is reached. This has still only been tested with stand-ins so far.
+
+- A check starts at most once every `flakyCheckSeconds`, also across a restart. It counts towards the wait for new work.
+- It starts only if it would end before the shift does, at its longest: `testTimeLimitSeconds`, `installTimeLimitSeconds` and 20 minutes for the container's folder. With the example settings that is 40 minutes, so a short rehearsal runs none.
+- If the base commit has another lockfile than `containerProjectFolder`, its packages are installed in the check's own folder first.
+- `state/flaky-tests.json` counts for each commit and command how often it passed and failed, over all shifts, with the end of the last 3 failures. It keeps the last 20 commits. A command that did both on one commit is flaky; one that always failed is broken.
+- A container that is gone stops the shift, as in a job. A check during which it was restarted, or whose packages could not be installed, counts for nothing.
+
 ### The heartbeat
 
 Every 10 minutes, one line in the log and on the console says what is going on, how many jobs are done and queued, and what the models cost so far. It also beats during a long step and a pause. If it fails, the shift goes on.
 
 ### The spending cap
 
-The Claude plan is not billed per request, so every cost here is **an estimate at list prices**, as Tirion and Claude Code report it. Failed runs count too. A run that reported no number counts as "cost unknown"; the log and the report say how many there were, and no price is guessed.
+The Claude plan is not billed per request, so every cost here is **an estimate at list prices**, as Tirion and Claude Code report it. Failed runs count too. A run that reported no number counts as "cost unknown"; the log and the report say how many there were, and no price is guessed. A cost above zero that would round to `$0.00` is shown as `under $0.01`.
 
 `maxShiftUsd` is checked before each new job and before the scouts, the foreman and the reporter ask a model. Once it is reached, no new job starts. A job that is running may finish, so **the sum can go over the cap by about one job**. Then the shift waits for its end time without using a model, and still rechecks the pull requests and writes the report.
 
@@ -172,11 +196,13 @@ Every shift ends with `report.md` in its folder, also when a setup problem stops
 |---|---|
 | At a glance | Start, end, time run, jobs and the estimated cost |
 | Needs you | Open pull requests, as "ready to merge" or "look first" with the reasons, then the parked jobs |
-| Merge in this order | The open pull requests, vulnerable packages first, and which ones conflict |
+| Merge in this order | The open pull requests, the ones ready to merge first and vulnerable packages first in each group, and which ones conflict |
 | Merged | What was merged, and how to undo it |
+| Rebuilt pull requests | One line for each one that conflicted: rebuilt, replaced, already fixed, or not possible and why. Left out if there was none |
 | Rejected | What the rules in code and the Skeptic refused, and why |
 | Fixed on the second try | What failed first, its likely cause, and the result |
 | Went wrong | Crashes, pauses, timeouts, failures, and gaps of more than 15 minutes in the log |
+| Flaky tests | How often the same tests ran again, which command was flaky or broken and the end of one failure, or why no check ran |
 | Left out | Skipped and held back work, by reason |
 | Numbers | Issues and vulnerable packages at the start and the end, tokens and estimated cost per role, time per job |
 
@@ -260,7 +286,7 @@ After the tests passed, the agent gets the job, the whole diff since the base co
 
 ## Pull requests and merging
 
-Every `gh` call names the fork, and a pull request is used only if its repos and branches are the expected ones. NightShift pushes one commit to `nightshift/<job id>`, never by force. It parks the job if that branch holds someone else's commit or if a person closed the pull request.
+Every `gh` call names the fork, and a pull request is used only if its repos and branches are the expected ones. NightShift pushes one commit to `nightshift/<job id>`, never by force. It parks the job if that branch holds someone else's commit or if a person closed the pull request. It closes a pull request itself only when a rebuild replaces it (see [Conflicting pull requests](#conflicting-pull-requests)).
 
 Code, not a model, writes the text of the pull request: the changed lines, the size and the result of each check, in a code block. The job's final state in `state/` holds the same summary, the reason if it was parked, the pull request's address, and the merge commit with how to undo it.
 

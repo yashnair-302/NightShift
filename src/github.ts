@@ -72,6 +72,11 @@ export interface GitHub {
   read(number: number): Promise<PullRequest>;
   open(request: { title: string; body: string; branch: string; base: string }): Promise<PullRequest>;
   describe(number: number, body: string): Promise<void>;
+  /** The texts of all comments, the oldest first. */
+  comments(number: number): Promise<string[]>;
+  comment(number: number, body: string): Promise<void>;
+  /** Closes a pull request without merging it. Its branch stays. */
+  close(number: number): Promise<void>;
   /** The checks on a commit, without SonarQube's own one. */
   checks(commit: string): Promise<CommitCheck[]>;
   merge(request: MergeRequest): Promise<void>;
@@ -178,12 +183,12 @@ export function createGitHub({ gh, repo, waitSeconds, clock = systemClock }: Git
   };
   const inRepo = (path: string): string => `repos/${repo}/${path}`;
 
-  /** Every entry of a list that GitHub sends in pages. */
-  const pages = async (path: string, name: string): Promise<Json[]> => {
+  /** Every entry of a list that GitHub sends in pages, either alone or as the field `name`. */
+  const pages = async (path: string, name?: string): Promise<Json[]> => {
     const entries: Json[] = [];
     for (let page = 1; ; page += 1) {
-      const answer = object(await api("GET", inRepo(`${path}?per_page=${PAGE_SIZE}&page=${page}`)), path);
-      const found = list(answer[name], name);
+      const answer = await api("GET", inRepo(`${path}?per_page=${PAGE_SIZE}&page=${page}`));
+      const found = name === undefined ? list(answer, path) : list(object(answer, path)[name], name);
       entries.push(...found);
       if (found.length < PAGE_SIZE) {
         return entries;
@@ -212,6 +217,9 @@ export function createGitHub({ gh, repo, waitSeconds, clock = systemClock }: Git
       return pullRequestFrom(object(await api("POST", inRepo("pulls"), { title, body, head: branch, base }), "the pull request"));
     },
     describe: async (number, body) => void (await api("PATCH", inRepo(`pulls/${number}`), { body })),
+    comments: async (number) => (await pages(`issues/${number}/comments`)).map(({ body }) => (typeof body === "string" ? body : "")),
+    comment: async (number, body) => void (await api("POST", inRepo(`issues/${number}/comments`), { body })),
+    close: async (number) => void (await api("PATCH", inRepo(`pulls/${number}`), { state: "closed" })),
     async checks(commit) {
       const runs = await pages(`commits/${commit}/check-runs`, "check_runs");
       const statuses = await pages(`commits/${commit}/status`, "statuses");

@@ -7,11 +7,14 @@ import { systemClock } from "./clock.ts";
 import { createTestRunner } from "./container-tests.ts";
 import { createContainerFolders } from "./container-folder.ts";
 import { runJob, startCrew, type JobResult } from "./crew.ts";
+import { createBaseTests } from "./base-tests.ts";
 import { countVulnerable, DEPENDENCY_SCOUT_INSTRUCTIONS, scoutDependencies, type FactsOptions } from "./dependency-scout.ts";
+import { createFlakyChecks, FLAKY_FILE } from "./flaky-check.ts";
 import { FOREMAN_INSTRUCTIONS, orderJobs } from "./foreman.ts";
 import { startHeartbeat } from "./heartbeat.ts";
 import { createLockfileMaker } from "./lockfile.ts";
 import { askReporter, forgetParagraph, saveRecheck, writeReport } from "./night-report.ts";
+import { createRebuilds } from "./rebuild.ts";
 import { rememberAnswers, rememberForAnHour, withoutAges } from "./remembered.ts";
 import { REPORTER_INSTRUCTIONS } from "./reporter.ts";
 import { CapReached } from "./shift-over.ts";
@@ -288,7 +291,26 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
   const debtScout = rememberAnswers(agent("debt-scout", "Debt scout", SCOUT_INSTRUCTIONS));
   const dependencyScout = rememberAnswers(agent("dependency-scout", "Dependency scout", DEPENDENCY_SCOUT_INSTRUCTIONS), withoutAges);
   const foreman = rememberAnswers(agent("foreman", "Foreman", FOREMAN_INSTRUCTIONS));
-  const { git, container } = createServices(settings, seams);
+  const { git, container, github, remote, patiently } = createServices(settings, seams, until);
+  const rebuilds = createRebuilds({ checkpoints, github, place: settings, patiently, clock, log, file: path.join(stateFolder, "rebuilds.json") });
+  const flaky = createFlakyChecks({
+    file: path.join(stateFolder, FLAKY_FILE),
+    everySeconds: settings.flakyCheckSeconds,
+    until,
+    clock,
+    log,
+    fetchBase: () => patiently(() => remote.fetchBase()),
+    tests: createBaseTests({
+      container,
+      git,
+      targetRepo: settings.targetRepo,
+      projectFolder: settings.containerProjectFolder,
+      commands: settings.testCommands,
+      timeLimitSeconds: settings.testTimeLimitSeconds,
+      installTimeLimitSeconds: settings.installTimeLimitSeconds,
+      temporaryFolder: path.join(stateFolder, "archives"),
+    }),
+  });
   const sonar = createSonarClient({ projectKey: sonarProjectKey, token: readSonarToken(), clock });
   const remember = rememberForAnHour(clock);
   const factsOptions = (base: Base): FactsOptions => ({
@@ -374,6 +396,8 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
       scouts,
       foreman: (jobs) => orderJobs(jobs, foreman(), log),
       queue,
+      rebuilds,
+      flaky,
       runJob: (job) => runJob(job, { ports, checkpoints, log }),
       recheck: async () => saveRecheck(shift.folder, clock.now(), await runBabysit({ settings, stateFolder, seams })),
       idleWaitSeconds: settings.idleWaitSeconds,

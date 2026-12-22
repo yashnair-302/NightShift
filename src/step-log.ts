@@ -9,15 +9,17 @@ import type { Step } from "./steps.ts";
 export interface StepLogEntry {
   /** The scouts, the foreman and the shift run outside a job, so they use their own name as job id and step. */
   jobId: string;
-  step: StepName | "scout" | "dependency-scout" | "foreman" | "queue" | "shift" | "reporter";
+  step: StepName | "scout" | "dependency-scout" | "foreman" | "queue" | "shift" | "reporter" | "rebuild" | "flaky-tests";
   attempt: number;
   /**
    * `asked` comes before every run of a model. `tirion` and `changed` report a fixer run, `agent` an agent's answer,
    * `reviewed` the Skeptic's verdict; `paused` and `resumed` surround a wait. `unfinished` is a step that the end of
-   * the shift stopped, which is not a failure.
+   * the shift stopped, which is not a failure. `rebuild` says what became of a conflicting pull request, and `flaky`
+   * how a flaky test check went or why there was none.
    */
   event: "started" | "finished" | "failed" | "unfinished" | "asked" | "tirion" | "changed" | "npm" | "agent" | "reviewed"
-    | "paused" | "resumed" | "waiting" | "changed-order" | "restarted" | "heartbeat" | "numbers" | "cap";
+    | "paused" | "resumed" | "waiting" | "changed-order" | "restarted" | "heartbeat" | "numbers" | "cap"
+    | "rebuild" | "flaky";
   detail?: string;
   data?: Record<string, unknown>;
 }

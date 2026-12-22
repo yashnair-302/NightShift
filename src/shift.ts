@@ -1,9 +1,12 @@
 import { sleepUntil, type Clock } from "./clock.ts";
 import type { JobResult } from "./crew.ts";
 import type { DependencyScoutResult } from "./dependency-scout.ts";
+import type { FlakyChecks } from "./flaky-check.ts";
 import type { ForemanResult } from "./foreman.ts";
 import type { Job } from "./job.ts";
+import { describeGone } from "./log-story.ts";
 import type { Queue } from "./queue.ts";
+import type { Rebuilds } from "./rebuild.ts";
 import { ScanNotReady, type Base, type ScoutResult } from "./scout.ts";
 import { SetupError } from "./setup-error.ts";
 import { endsWork } from "./shift-over.ts";
@@ -56,6 +59,10 @@ export interface ShiftOptions {
   runJob: (job: Job) => Promise<JobResult>;
   /** The pull request recheck at the end of the shift. */
   recheck: () => Promise<void>;
+  /** Has conflicting pull requests made again. */
+  rebuilds?: Rebuilds;
+  /** Runs the tests of the base commit again while there is nothing else to do. */
+  flaky?: FlakyChecks;
   idleWaitSeconds: number;
   /** Says that the spending cap is reached, or undefined while it is not. */
   whyCapped?: () => string | undefined;
@@ -82,7 +89,7 @@ function describeResult(result: Extract<JobResult, { finished: true }>): string 
 
 /** Runs the scouts, the foreman and the jobs, one at a time, until the end time. */
 export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
-  const { until, clock, log, scouts, queue, say = () => {}, whyCapped = () => undefined, countDebt = async () => {}, goneMs = null } = options;
+  const { until, clock, log, scouts, queue, rebuilds, flaky, say = () => {}, whyCapped = () => undefined, countDebt = async () => {}, goneMs = null } = options;
   const report: ShiftReport = { ran: [], merged: [] };
   const last: { debt?: { commit: string; result: ScoutResult } | undefined; deps?: { commit: string; result: DependencyScoutResult } | undefined } = {};
   /** Jobs that stopped with an error. They are not queued again before the next wait, so that none runs in a tight loop. */
@@ -128,7 +135,9 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     const deps = await attempt("the dependency scout", () => scouts.dependencies(base), same(last.deps));
     last.debt = debt === undefined ? undefined : { commit: base.commit, result: debt };
     last.deps = deps === undefined ? undefined : { commit: base.commit, result: deps };
-    const jobs = [...(debt?.jobs ?? []), ...(deps?.jobs ?? []), ...(debt?.risky ?? [])];
+    const rebuilt = await rebuilds?.plan(base.commit, { debt, deps });
+    const scouted = [...(debt?.jobs ?? []), ...(deps?.jobs ?? []), ...(debt?.risky ?? [])];
+    const jobs = [...(rebuilt?.jobs ?? []), ...scouted.filter(({ id }) => rebuilt?.covered.has(id) !== true)];
     const foreman = await options.foreman(jobs);
     const held = [
       ...foreman.held.map(({ job, reason }) => ({ job, reason: `held back by the foreman: ${reason}` })),
@@ -157,6 +166,42 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     }
   };
 
+  /** Closes replaced pull requests. What it could not finish is repeated later, also by the next shift. */
+  const settle = async (): Promise<void> => {
+    try {
+      await rebuilds?.settle();
+    } catch (error) {
+      if (!endsWork(error)) {
+        throw error;
+      }
+      await note({ step: "shift", event: "unfinished", detail: `closing the replaced pull requests: ${error.message}` });
+    }
+  };
+
+  /** Nothing but flaky test checks until the end time. */
+  const checkUntilEnd = async (): Promise<void> => {
+    while (!isOver()) {
+      await flaky?.runIfDue();
+      const next = await flaky?.nextAt();
+      await sleepUntil(next ?? until, clock);
+    }
+  };
+
+  /** Waits before the next look for work. A check that runs meanwhile is part of the wait. */
+  const idle = async (isWaitingForScan: boolean): Promise<void> => {
+    const wake = new Date(Math.min(clock.now().getTime() + options.idleWaitSeconds * 1_000, until.getTime()));
+    if (isWaitingForScan) {
+      await flaky?.skip("SonarQube had not scanned the latest commit of the base branch yet, so the shift was waiting for that");
+    } else {
+      await flaky?.runIfDue();
+    }
+    if (clock.now() < wake) {
+      await note({ step: "shift", event: "waiting", detail: `nothing to do, so it looks again at ${wake.toISOString()}`, data: { until: wake.toISOString() } });
+      await sleepUntil(wake, clock);
+    }
+    resting.clear();
+  };
+
   const run = async (job: Job): Promise<void> => {
     await note({ step: "shift", event: "started", detail: `job ${job.id}` });
     let result: JobResult;
@@ -175,6 +220,9 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     }
     report.ran.push(job.id);
     if (result.finished) {
+      if (job.replaces !== undefined) {
+        await settle();
+      }
       await queue.finish(job.id, describeResult(result));
       await note({ step: "shift", event: "finished", detail: `job ${job.id}: ${describeResult(result)}` });
       if (result.state.outcome === "merged") {
@@ -193,11 +241,14 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
 
   if (goneMs !== null) {
     await note({
-      step: "shift", event: "restarted", detail: `the shift was started again, ${Math.round(goneMs / MINUTE_MS)} minutes after its last sign of life`, data: { goneMs },
+      step: "shift", event: "restarted", detail: `the shift was started again, ${describeGone(goneMs)} after its last sign of life`, data: { goneMs },
     });
   }
   await note({ step: "shift", event: "started", detail: `the shift runs until ${until.toISOString()}` });
+  await flaky?.begin();
   await countDebt("start");
+  // A crash may have come between a finished rebuild and the closing of the old pull request.
+  await settle();
   let scanNeeded = true;
   let waitsForScan = false;
   while (!isOver()) {
@@ -207,7 +258,7 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     const capped = next?.status === "running" ? undefined : whyCapped();
     if (capped !== undefined) {
       await note({ step: "shift", event: "cap", detail: `${capped}, so no new job starts and no model is asked until the end time`, data: { until: until.toISOString() } });
-      await sleepUntil(until, clock);
+      await checkUntilEnd();
       break;
     }
     if (next?.status !== "running" && (scanNeeded || waitsForScan)) {
@@ -220,10 +271,7 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     }
     if (next === undefined) {
       if (justScanned) {
-        const wake = new Date(Math.min(clock.now().getTime() + options.idleWaitSeconds * 1_000, until.getTime()));
-        await note({ step: "shift", event: "waiting", detail: `nothing to do, so it looks again at ${wake.toISOString()}`, data: { until: wake.toISOString() } });
-        await sleepUntil(wake, clock);
-        resting.clear();
+        await idle(waitsForScan);
       }
       scanNeeded = true;
       continue;
@@ -238,6 +286,7 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
   }
   await note({ step: "shift", event: "started", detail: "the end time has come, so no new job starts; the pull requests are checked again" });
   try {
+    await settle();
     await options.recheck();
   } catch (error) {
     await note({ step: "shift", event: "failed", detail: `the pull request recheck: ${(error as Error).message}` });

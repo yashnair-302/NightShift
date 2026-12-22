@@ -42,6 +42,8 @@ export interface Settings {
   installTimeLimitSeconds: number;
   /** How long the shift waits before it looks for work again when there is none. */
   idleWaitSeconds: number;
+  /** The shortest time between the starts of two flaky test checks. 0 switches them off. */
+  flakyCheckSeconds: number;
   /** Once the models of one shift cost this much, no new job starts. An estimate at list prices, in US dollars. */
   maxShiftUsd: number;
   /** The largest change that may merge by itself. Lines are the added and the removed ones together. */
@@ -68,6 +70,8 @@ const seconds: Check = (value) =>
   Number.isInteger(value) && (value as number) >= 1 && (value as number) <= WEEK_SECONDS
     ? undefined
     : `must be a whole number of seconds from 1 to ${WEEK_SECONDS}`;
+const secondsOrOff: Check = (value) =>
+  value === 0 || seconds(value) === undefined ? undefined : `must be 0, or a whole number of seconds up to ${WEEK_SECONDS}`;
 
 const projectKey: Check = (value) =>
   typeof value === "string" && /^[\w.:-]+$/.test(value) ? undefined : "must be a SonarQube project key";
@@ -129,6 +133,7 @@ const CHECKS: Record<keyof Settings, Check> = {
   testTimeLimitSeconds: seconds,
   installTimeLimitSeconds: seconds,
   idleWaitSeconds: seconds,
+  flakyCheckSeconds: secondsOrOff,
   maxShiftUsd: amount,
   maxMergeFiles: wholeNumber,
   maxMergeLines: wholeNumber,
@@ -266,6 +271,9 @@ export async function loadJob(file: string): Promise<Job> {
   }
   if (values["package"] !== undefined && !isPackageChange(values["package"])) {
     throw new SetupError(`Job file ${file} has a "package" that is not a package update or a lockfile update.`);
+  }
+  if (values["replaces"] !== undefined) {
+    throw new SetupError(`Job file ${file} must not have "replaces": only a shift decides which pull request a job replaces.`);
   }
   for (const name of ["file", "rule", "sonarType"]) {
     if (values[name] !== undefined && typeof values[name] !== "string") {

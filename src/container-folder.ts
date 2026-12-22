@@ -6,7 +6,8 @@ import { lastLines } from "./outcome.ts";
 import type { ProgramRun } from "./program.ts";
 import { SetupError } from "./setup-error.ts";
 
-const HOUSEKEEPING_LIMIT_MS = 5 * 60_000;
+/** How long making or removing a folder may take. */
+export const HOUSEKEEPING_LIMIT_MS = 5 * 60_000;
 const MARKER = "NIGHTSHIFT_JOB";
 const NO_PACKAGES = 97;
 /** Also used in a folder name and a marker, so it must stay plain. */

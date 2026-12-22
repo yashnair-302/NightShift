@@ -7,6 +7,8 @@ function showHidden(text: string): string {
 /** Orders text the same way on every machine, whatever its language. */
 export const compareText = (one: string, other: string): number => Number(one > other) - Number(one < other);
 
+export const count = (number: number, word: string): string => `${number} ${word}${number === 1 ? "" : "s"}`;
+
 export function shorten(text: string, longest: number): string {
   return text.length <= longest ? text : `${text.slice(0, longest)} [${text.length - longest} more characters]`;
 }

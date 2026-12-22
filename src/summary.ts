@@ -87,10 +87,13 @@ function describePackage(change: Job["package"]): string[] {
   ];
 }
 
-function describeJob({ id, title, file, rule, issues = [], package: change }: Job): string[] {
+function describeJob({ id, title, file, rule, issues = [], package: change, replaces }: Job): string[] {
   const left = issues.length - MOST_ISSUES;
   return [
     `Job: ${plainLine(title)} (${id})`,
+    ...(replaces === undefined ? [] : [
+      `Replaces pull request ${replaces.number} (${plainLine(replaces.url)}), which conflicted with the base branch. The work was done again from the latest base commit.`,
+    ]),
     ...describePackage(change),
     ...(file === undefined ? [] : [`File: ${plainLine(file)}`]),
     ...(rule === undefined ? [] : [`Rule: ${plainLine(rule)}`]),

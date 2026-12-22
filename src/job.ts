@@ -45,6 +45,15 @@ export type LockfileUpdate = { kind: "lockfile"; packages: { name: string; sever
 
 export type PackageChange = PackageUpdate | LockfileUpdate;
 
+/** An earlier job of the crew whose pull request conflicts with the base branch, so that another job does its work again. */
+export type ReplacedPull = {
+  jobId: string;
+  number: number;
+  url: string;
+  /** The base commit that the rebuild was planned for. */
+  baseCommit: string;
+};
+
 export type Job = {
   id: string;
   title: string;
@@ -62,6 +71,8 @@ export type Job = {
   risky?: boolean;
   /** Only a job with this may change the root package.json and package-lock.json. */
   package?: PackageChange;
+  /** The pull request that this job's own one replaces. Only code sets it, and most jobs have none. */
+  replaces?: ReplacedPull;
 };
 
 /** What became of each check of the latest commit, in words. A check that did not run yet is absent. */
@@ -168,10 +179,15 @@ export function isPackageChange(value: unknown): value is PackageChange {
     && (vulnerability === null || isVulnerability(vulnerability)) && (releasedAt === null || isText(releasedAt));
 }
 
+export function isReplacedPull(value: unknown): value is ReplacedPull {
+  const { jobId, number, url, baseCommit } = (value ?? {}) as Record<string, unknown>;
+  return [jobId, url, baseCommit].every(isText) && Number.isSafeInteger(number);
+}
+
 /** Only the known fields that have a value. */
 export function cleanJob({ id, title, instructions, ...rest }: Job): Job {
-  const { mayMergeAlone, file, rule, issues, sonarType, risky, package: change } = rest;
-  const optional = Object.entries({ mayMergeAlone, file, rule, issues, sonarType, risky, package: change })
+  const { mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces } = rest;
+  const optional = Object.entries({ mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces })
     .filter(([, value]) => value !== undefined);
   return { id, title, instructions, ...Object.fromEntries(optional) };
 }

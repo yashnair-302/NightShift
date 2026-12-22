@@ -1,5 +1,7 @@
+import type { RebuildNews } from "./rebuild.ts";
 import { amountOr, createTally, type Spent } from "./spending.ts";
 import type { LoggedEntry } from "./step-log.ts";
+import { count } from "./text.ts";
 
 const MINUTE_MS = 60_000;
 const LONGEST_GAP_MS = 15 * MINUTE_MS;
@@ -43,6 +45,10 @@ export function duration(ms: number): string {
   return hours === 0 ? `${minutes} min` : `${hours} h ${minutes % 60} min`;
 }
 
+/** How long nothing ran before a restart: in seconds below two minutes, else in minutes. */
+export const describeGone = (ms: number): string =>
+  (ms < 2 * MINUTE_MS ? count(Math.round(ms / 1_000), "second") : count(Math.round(ms / MINUTE_MS), "minute"));
+
 export function goneTime(entries: readonly LoggedEntry[]): number {
   return entries.filter(({ event }) => event === "restarted").reduce((sum, { data }) => sum + (amountOr(data?.["goneMs"]) ?? 0), 0);
 }
@@ -84,7 +90,7 @@ function describeFailure({ jobId, step, event, detail = "no reason given" }: Log
   if (event !== "failed") {
     return undefined;
   }
-  if (["shift", "foreman", "scout", "dependency-scout"].includes(jobId)) {
+  if (["shift", "foreman", "scout", "dependency-scout", "rebuild", "flaky-tests"].includes(jobId)) {
     return jobId === "shift" ? detail : `${jobId}: ${detail}`;
   }
   // The shift itself reports a job that stopped. These two agents fail without stopping one.
@@ -192,6 +198,12 @@ export function debtIn(entries: readonly LoggedEntry[], at: "start" | "end"): De
     openIssues: amountOr(entry.data!["openIssues"]),
     vulnerablePackages: amountOr(entry.data!["vulnerablePackages"]),
   };
+}
+
+/** The latest news about each conflicting pull request, by its number. */
+export function rebuildsIn(entries: readonly LoggedEntry[]): RebuildNews[] {
+  const news = entries.filter(({ event }) => event === "rebuild").map(({ data }) => data as unknown as RebuildNews);
+  return [...new Map(news.map((one) => [one.number, one])).values()].toSorted((one, other) => one.number - other.number);
 }
 
 /** The latest commit of the base branch that the shift saw. */

@@ -2,8 +2,10 @@ import path from "node:path";
 import { describe, expect, test } from "vitest";
 import type { JobResult } from "../src/crew.ts";
 import type { DependencyScoutResult } from "../src/dependency-scout.ts";
+import { createFlakyChecks, type FlakyChecks } from "../src/flaky-check.ts";
 import { initialState, type Job } from "../src/job.ts";
 import { createFileQueue } from "../src/queue.ts";
+import type { Rebuilds } from "../src/rebuild.ts";
 import { ScanNotReady, type ScoutResult } from "../src/scout.ts";
 import { SetupError } from "../src/setup-error.ts";
 import { CapReached, ShiftOver } from "../src/shift-over.ts";
@@ -30,9 +32,12 @@ interface Plan {
   capAfter?: number;
   /** How long nothing ran before a restart. */
   goneMs?: number;
+  rebuilds?: Rebuilds;
+  /** Switches flaky test checks on: how often, how long each may take and takes, and what goes wrong. */
+  flaky?: { everyMinutes: number; longestMinutes: number; minutes: number; error?: Error };
 }
 
-async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinutes = 5, recheckError, capAfter = Infinity, goneMs }: Plan = {}) {
+async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinutes = 5, recheckError, capAfter = Infinity, goneMs, rebuilds, flaky }: Plan = {}) {
   const root = await temporaryDirectory();
   const clock = fastClock();
   const log = createFileStepLog(path.join(root, "runs"), () => clock.now());
@@ -54,6 +59,20 @@ async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinu
     debt: () => answer("debt", debt, { jobs: [], skipped: [], risky: [] }),
     dependencies: () => answer("deps", deps, { jobs: [], skipped: [] }),
   };
+  const checksUntil = (until: Date): FlakyChecks | undefined => flaky && createFlakyChecks({
+    file: path.join(root, "state", "flaky-tests.json"), everySeconds: flaky.everyMinutes * 60, until, clock, log, fetchBase: async () => `base-${merges}`,
+    tests: {
+      longestMs: flaky.longestMinutes * MINUTE,
+      async run() {
+        calls.push("check");
+        await clock.sleep(flaky.minutes * MINUTE);
+        if (flaky.error !== undefined) {
+          throw flaky.error;
+        }
+        return [{ command: ["check-a"], passed: true, failure: null }];
+      },
+    },
+  });
   const lines: string[] = [];
   const counted: string[] = [];
   const run = (until = new Date(clock.now().getTime() + minutes * MINUTE)) => runShift({
@@ -86,6 +105,8 @@ async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinu
     whyCapped: () => (calls.filter((call) => call.startsWith("job")).length < capAfter ? undefined : "the cap is reached"),
     countDebt: async (at) => void counted.push(at),
     ...(goneMs === undefined ? {} : { goneMs }),
+    ...(rebuilds === undefined ? {} : { rebuilds }),
+    ...(flaky === undefined ? {} : { flaky: checksUntil(until)! }),
     say: (line) => lines.push(line),
   });
   return { root, clock, queue, calls, run, lines, finishedEarlier, counted };
@@ -238,6 +259,16 @@ test("a cap that was reached before a restart lets only the running job finish",
   expect((await readStepLog(root))[0]).toMatchObject({ event: "restarted", detail: expect.stringContaining("7 minutes"), data: { goneMs: 7 * MINUTE } });
 });
 
+test.each([
+  [0, "0 seconds"], [1_000, "1 second"], [22_000, "22 seconds"], [2 * MINUTE - 1_000, "119 seconds"], [2 * MINUTE, "2 minutes"], [20 * MINUTE, "20 minutes"],
+])("a restart after %i ms is logged as %s", async (goneMs, words) => {
+  const { run, root } = await setUp({ minutes: 1, goneMs });
+  await run();
+  expect((await readStepLog(root))[0]).toMatchObject({
+    event: "restarted", detail: `the shift was started again, ${words} after its last sign of life`, data: { goneMs },
+  });
+});
+
 test("a scout that meets the cap or the end time ends the scan, not the shift", async () => {
   const { run, calls, root } = await setUp({ debt: [new CapReached("the cap is reached")], minutes: 15, capAfter: 0 });
   await run();
@@ -248,6 +279,70 @@ test("a scout that meets the cap or the end time ends the scan, not the shift", 
   expect(over.calls.at(-1)).toBe("recheck");
   expect((await readStepLog(over.root)).find(({ event }) => event === "unfinished")).toMatchObject({ detail: expect.stringContaining("looking for work") });
   expect((await readStepLog(root)).some(({ event }) => event === "failed")).toBe(false);
+});
+
+describe("flaky test checks", () => {
+  const flaky = { everyMinutes: 15, longestMinutes: 10, minutes: 4 };
+
+  test("run only while there is nothing to do, count towards the wait, and none starts that could outlast the shift", async () => {
+    const { run, calls, root, clock } = await setUp({ debt: [debtResult(job("debt-a"))], minutes: 60, flaky });
+    const start = clock.now().getTime();
+    await run();
+    expect(calls.slice(0, 7)).toEqual(["debt", "deps", "foreman", "job debt-a", "debt", "deps", "foreman"]);
+    expect(calls[7]).toBe("check");
+    const log = (await readStepLog(root)).map((entry) => ({ ...entry, minute: (Date.parse(entry.time) - start) / MINUTE }));
+    // A look for work comes every 10 minutes from minute 5 on, and a check is due 15 minutes after the last one.
+    expect(log.filter(({ step, event }) => step === "flaky-tests" && event === "started").map(({ minute }) => minute)).toEqual([5, 25, 45]);
+    expect(log.find(({ event }) => event === "waiting")).toMatchObject({ minute: 9, detail: expect.stringContaining("18:15:00") });
+    expect(clock.now().getTime()).toBe(start + 60 * MINUTE);
+  });
+
+  test("go on after the cap until too little time is left", async () => {
+    const { run, calls, clock } = await setUp({ capAfter: 0, minutes: 40, flaky });
+    const end = clock.now().getTime() + 40 * MINUTE;
+    await run();
+    expect(calls).toEqual(["check", "check", "check", "recheck"]);
+    expect(clock.now().getTime()).toBe(end);
+  });
+
+  test("do not run while SonarQube has not scanned the base commit, and the log says so", async () => {
+    const { run, calls, root } = await setUp({ debt: [new ScanNotReady("an older commit")], minutes: 60, flaky });
+    await run();
+    expect(calls).not.toContain("check");
+    expect((await readStepLog(root)).filter(({ step, data }) => step === "flaky-tests" && data !== undefined)).toMatchObject([{ detail: expect.stringContaining("SonarQube had not scanned") }]);
+  });
+
+  test("a container that is gone stops the shift, as in a job, and one that was restarted does not", async () => {
+    const gone = await setUp({ flaky: { ...flaky, error: new SetupError("The container is not running") } });
+    await expect(gone.run()).rejects.toThrow("The container is not running");
+    const restarted = await setUp({ minutes: 20, flaky: { ...flaky, error: new Error("The container was restarted") } });
+    await restarted.run();
+    expect(restarted.calls.at(-1)).toBe("recheck");
+    expect((await readStepLog(restarted.root)).filter(({ event }) => event === "failed")).toMatchObject([{ step: "flaky-tests", detail: expect.stringContaining("gave no result") }]);
+  });
+});
+
+describe("rebuilds", () => {
+  const second = job("debt-a-r2", { replaces: { jobId: "debt-a", number: 1, url: "url", baseCommit: "base-0" } });
+  const rebuildsWith = (settle: () => Promise<void>): Rebuilds => ({ plan: async () => ({ jobs: [second], covered: new Set(["debt-new"]) }), settle });
+
+  test("are queued instead of the scouts' own job, and the old pull request is settled before the job counts as finished", async () => {
+    const statuses: (string | undefined)[] = [];
+    const night = await setUp({
+      debt: [debtResult(job("debt-new"), job("debt-b"))], minutes: 12,
+      rebuilds: rebuildsWith(async () => void statuses.push((await night.queue.entries()).find(({ job: { id } }) => id === second.id)?.status)),
+    });
+    expect((await night.run()).ran).toEqual(["debt-a-r2", "debt-b"]);
+    expect(statuses).toEqual([undefined, "queued", "finished"]);
+  });
+
+  test("an end time during the closing is no failure, and a setup problem stops the shift", async () => {
+    const over = await setUp({ minutes: 5, rebuilds: rebuildsWith(async () => Promise.reject(new ShiftOver("the shift ended"))) });
+    await over.run();
+    expect(over.calls.at(-1)).toBe("recheck");
+    const signedOut = await setUp({ rebuilds: rebuildsWith(async () => Promise.reject(new SetupError("not signed in"))) });
+    await expect(signedOut.run()).rejects.toThrow("not signed in");
+  });
 });
 
 test("a job that the end time stops during a pause stays the running one and is not failed", async () => {

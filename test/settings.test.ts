@@ -23,7 +23,14 @@ test("good settings are accepted", async () => {
 test("the example file has exactly the known settings", async () => {
   const example = JSON.parse(await readFile("settings.example.json", "utf8")) as object;
   expect(Object.keys(example)).toEqual(Object.keys(settingsFor({ repo: "", worktreesFolder: "" })));
-  expect(example).toMatchObject({ autoMerge: false, maxMergeFiles: 2, maxMergeLines: 60 });
+  expect(example).toMatchObject({ autoMerge: false, maxMergeFiles: 2, maxMergeLines: 60, flakyCheckSeconds: 900 });
+});
+
+test.each([[0, true], [900, true], [-1, false], [1.5, false], ["900", false]])("flakyCheckSeconds %j is accepted: %s", async (flakyCheckSeconds, isAccepted) => {
+  const { file } = await setUp({ flakyCheckSeconds });
+  const result = await loadSettings(file).then(() => "", (reason: Error) => reason.message);
+  expect(result.includes('"flakyCheckSeconds" must be 0, or a whole number of seconds')).toBe(!isAccepted);
+  expect(result === "").toBe(isAccepted);
 });
 
 test("every wrong value is reported at once", async () => {
@@ -100,6 +107,8 @@ test("unreadable settings and incomplete jobs are refused", async () => {
   await expect(loadJob(file)).rejects.toThrow('a text for "rule"');
   await writeFile(file, JSON.stringify({ id: "job-1", title: "Fix", instructions: "Fix it.", issues: [{ line: "1" }] }));
   await expect(loadJob(file)).rejects.toThrow('a list for "issues"');
+  await writeFile(file, JSON.stringify({ id: "job-1", title: "Fix", instructions: "Fix it.", replaces: { number: 1 } }));
+  await expect(loadJob(file)).rejects.toThrow('must not have "replaces"');
   await expect(readAutoMerge(file)).rejects.toThrow('true or false for "autoMerge"');
 });
 

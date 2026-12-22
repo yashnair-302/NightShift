@@ -38,8 +38,12 @@ export interface FakeGitHub {
   newPull: Partial<FakePull>;
   /** Someone pushes to the branch just before the merge. */
   moveHeadOnMerge?: boolean;
+  /** The texts of the comments, by the number of the pull request. */
+  comments?: Record<string, string[]>;
+  /** Works out with real git whether an open pull request conflicts, instead of using its `mergeable`. */
+  realConflicts?: boolean;
   /** Never end, once, at this moment. */
-  hang?: "before open" | "after open" | "after merge" | undefined;
+  hang?: "before open" | "after open" | "after merge" | "before comment" | "after comment" | "after close" | undefined;
 }
 
 export interface RecordedCall {
@@ -71,9 +75,19 @@ function headOf(branch: string): string | undefined {
   }
 }
 
+function isMergeable({ base, head }: FakePull): boolean {
+  try {
+    git("merge-tree", "--write-tree", `refs/heads/${base.ref}`, `refs/heads/${head.ref}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function withHead(pull: FakePull): FakePull {
   const sha = pull.state === "open" ? headOf(pull.head.ref) : undefined;
-  return { ...pull, head: { ...pull.head, sha: sha ?? pull.head.sha } };
+  const mergeable = state.realConflicts && sha !== undefined ? isMergeable(pull) : pull.mergeable;
+  return { ...pull, mergeable, head: { ...pull.head, sha: sha ?? pull.head.sha } };
 }
 
 async function hangAt(moment: FakeGitHub["hang"]): Promise<void> {
@@ -144,10 +158,26 @@ async function answer(method: string, address: string, stdin: string): Promise<u
   if (route.startsWith(`${inRepo}/pulls/`)) {
     const pull = state.pulls.find(({ number }) => number === Number(route.split("/").at(-1))) ?? fail("gh: Not Found (HTTP 404)");
     if (method === "PATCH") {
-      Object.assign(pull, JSON.parse(stdin));
+      const { head } = withHead(pull);
+      Object.assign(pull, { head }, JSON.parse(stdin));
       save();
+      await (pull.state === "closed" ? hangAt("after close") : undefined);
     }
     return withHead(pull);
+  }
+  if (route.startsWith(`${inRepo}/issues/`) && route.endsWith("/comments")) {
+    const number = route.split("/").at(-2)!;
+    const texts = state.comments?.[number] ?? [];
+    if (method === "GET") {
+      const [size, page] = ["per_page", "page"].map((name) => Number(new URLSearchParams(query).get(name))) as [number, number];
+      return texts.slice(size * (page - 1), size * page).map((body) => ({ body }));
+    }
+    await hangAt("before comment");
+    const { body } = JSON.parse(stdin) as { body: string };
+    state.comments = { ...state.comments, [number]: [...texts, body] };
+    save();
+    await hangAt("after comment");
+    return { body };
   }
   if (route.endsWith("/check-runs")) {
     const runs = state.checkRuns.length > 1 ? state.checkRuns.shift()! : state.checkRuns[0] ?? [];

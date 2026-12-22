@@ -9,7 +9,10 @@ export interface ShiftWatch {
   doing(): string;
 }
 
-function placeOf({ jobId, step, attempt }: StepLogEntry): string {
+function placeOf({ jobId, step, attempt, event }: StepLogEntry): string {
+  if (step === "flaky-tests" && event === "started") {
+    return "running the tests of the base commit again, to find flaky ones";
+  }
   if (jobId === "shift") {
     return "between two jobs";
   }

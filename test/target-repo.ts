@@ -72,6 +72,7 @@ export function settingsFor(target: { repo: string; worktreesFolder: string }): 
     testTimeLimitSeconds: 60,
     installTimeLimitSeconds: 60,
     idleWaitSeconds: 300,
+    flakyCheckSeconds: 0,
     maxShiftUsd: 10,
     maxMergeFiles: 2,
     maxMergeLines: 60,

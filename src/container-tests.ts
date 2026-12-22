@@ -39,50 +39,72 @@ export function describeRun(command: readonly string[], run: ProgramRun): string
   return `"${command.join(" ")}" ${result}. The end of its output:\n${end || "(no output)"}`;
 }
 
-/** Runs the target's tests, always inside the container and never on this machine. */
-export function createTestRunner(options: TestRunnerOptions): TestRunner {
-  const { container, git, targetRepo, changes, projectFolder, commands, timeLimitSeconds, temporaryFolder } = options;
-  const folders = createContainerFolders(container, temporaryFolder);
-
-  /** `git archive` leaves out or rewrites files that have these attributes, so the tests would see something else. */
-  const hasArchiveAttributes = async (commit: string): Promise<boolean> => {
-    const files = [...(await listFiles(git, targetRepo, commit)).keys()];
-    for (const file of files.filter((name) => path.posix.basename(name) === ".gitattributes")) {
-      if ((await git(["cat-file", "blob", `${commit}:${file}`], { cwd: targetRepo })).includes("export-")) {
-        return true;
-      }
+/** `git archive` leaves out or rewrites files that have these attributes, so the tests would see something else. */
+export async function hasArchiveAttributes(git: Git, targetRepo: string, commit: string): Promise<boolean> {
+  const files = [...(await listFiles(git, targetRepo, commit)).keys()];
+  for (const file of files.filter((name) => path.posix.basename(name) === ".gitattributes")) {
+    if ((await git(["cat-file", "blob", `${commit}:${file}`], { cwd: targetRepo })).includes("export-")) {
+      return true;
     }
-    return false;
-  };
+  }
+  return false;
+}
 
-  /** A container that went away also ends the commands, but that says nothing about the change. */
-  const assertSameContainer = async (startedAt: string): Promise<void> => {
+export interface CommandRun {
+  command: readonly string[];
+  run: ProgramRun;
+}
+
+/** The run of each test command, or of the install if that failed, so that no test ran. */
+export type CommandRuns = { failedInstall: ProgramRun } | { runs: CommandRun[] };
+
+export type CommandOptions = Pick<TestRunnerOptions, "container" | "commands" | "timeLimitSeconds" | "installTimeLimitSeconds">;
+
+/** Runs the test commands in a folder, all at the same time. It throws if the container is the problem and not the code. */
+export async function runTestCommands(options: CommandOptions, folder: WorkFolder, install: boolean): Promise<CommandRuns> {
+  const { container, commands, timeLimitSeconds, installTimeLimitSeconds } = options;
+  const startedAt = await container.startedAt();
+  /** A container that went away also ends the commands, but that says nothing about the code. */
+  const assertSameContainer = async (): Promise<void> => {
     if ((await container.startedAt()) !== startedAt) {
       throw new Error("The container was restarted while the tests ran.");
     }
   };
+  if (install) {
+    const run = await folder.run(CLEAN_INSTALL, installTimeLimitSeconds * 1_000, KEPT_BYTES);
+    if (run.exitCode !== 0) {
+      await assertSameContainer();
+      return { failedInstall: run };
+    }
+  }
+  const runs = await Promise.all(commands.map(async (command) => ({ command, run: await folder.run(command, timeLimitSeconds * 1_000, KEPT_BYTES) })));
+  const failed = runs.filter(({ run }) => run.exitCode !== 0);
+  if (failed.length === 0) {
+    return { runs };
+  }
+  await assertSameContainer();
+  const missing = failed.find(({ run }) => (run.exitCode === 126 || run.exitCode === 127)
+    && `${run.stdout}${run.stderr}`.includes("OCI runtime exec failed"));
+  if (missing !== undefined) {
+    throw new SetupError(`The container cannot run "${missing.command.join(" ")}". Check "testCommands".`);
+  }
+  return { runs };
+}
+
+/** Runs the target's tests, always inside the container and never on this machine. */
+export function createTestRunner(options: TestRunnerOptions): TestRunner {
+  const { container, git, targetRepo, changes, projectFolder, temporaryFolder } = options;
+  const folders = createContainerFolders(container, temporaryFolder);
 
   const runAll = async (folder: WorkFolder, install: boolean): Promise<Verdict> => {
-    const startedAt = await container.startedAt();
-    if (install) {
-      const run = await folder.run(CLEAN_INSTALL, options.installTimeLimitSeconds * 1_000, KEPT_BYTES);
-      if (run.exitCode !== 0) {
-        await assertSameContainer(startedAt);
-        return { passed: false, reason: `The packages could not be installed.\n\n${describeRun(CLEAN_INSTALL, run)}` };
-      }
+    const result = await runTestCommands(options, folder, install);
+    if ("failedInstall" in result) {
+      return { passed: false, reason: `The packages could not be installed.\n\n${describeRun(CLEAN_INSTALL, result.failedInstall)}` };
     }
-    const runs = await Promise.all(commands.map((command) => folder.run(command, timeLimitSeconds * 1_000, KEPT_BYTES)));
-    const failed = runs.flatMap((run, index) => (run.exitCode === 0 ? [] : [{ run, command: commands[index]! }]));
-    if (failed.length === 0) {
-      return { passed: true };
-    }
-    await assertSameContainer(startedAt);
-    const missing = failed.find(({ run }) => (run.exitCode === 126 || run.exitCode === 127)
-      && `${run.stdout}${run.stderr}`.includes("OCI runtime exec failed"));
-    if (missing !== undefined) {
-      throw new SetupError(`The container cannot run "${missing.command.join(" ")}". Check "testCommands".`);
-    }
-    return { passed: false, reason: ["The tests failed.", ...failed.map(({ run, command }) => describeRun(command, run))].join("\n\n") };
+    const failed = result.runs.filter(({ run }) => run.exitCode !== 0);
+    return failed.length === 0
+      ? { passed: true }
+      : { passed: false, reason: ["The tests failed.", ...failed.map(({ run, command }) => describeRun(command, run))].join("\n\n") };
   };
 
   return {
@@ -95,7 +117,7 @@ export function createTestRunner(options: TestRunnerOptions): TestRunner {
       if (forbidden !== undefined) {
         return { passed: false, reason: `This change is not allowed: ${forbidden}.` };
       }
-      if (await hasArchiveAttributes(commit)) {
+      if (await hasArchiveAttributes(git, targetRepo, commit)) {
         return { passed: false, isFinal: true, reason: "A .gitattributes file uses export-ignore or export-subst, so the tests would not see exactly this commit." };
       }
       await container.startedAt();
