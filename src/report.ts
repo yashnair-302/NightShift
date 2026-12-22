@@ -1,9 +1,9 @@
 import type { CommandCount } from "./flaky-check.ts";
-import type { Job } from "./job.ts";
+import { isGroup, updatesOf, type Job } from "./job.ts";
 import { localTime, zoneOf } from "./local-time.ts";
 import { duration, type DebtCount } from "./log-story.ts";
 import { needsDecision, type FinishedJob, type OpenPull, type ReportFacts } from "./report-facts.ts";
-import { describeFailing, describeFlaky, describeRebuild, fixedByOpen, GROUPS, headline, pullsIn, stepsToTake } from "./sentences.ts";
+import { describeFailing, describeFlaky, describeRebuild, describeSplit, fixedByOpen, GROUPS, headline, listUpdates, pullsIn, stepsToTake } from "./sentences.ts";
 import { describeSpent, dollars } from "./spending.ts";
 import { codeBlock, count, safeWords } from "./text.ts";
 import { DECISION, LONGEST_PARK_REASON, meaningOf } from "./went-wrong.ts";
@@ -50,6 +50,10 @@ function describeJob({ id, title }: Job, link: string | null): string {
   return `${place}${safeWords(title, LONGEST_TITLE)} (\`${id}\`)`;
 }
 
+/** The same, and for a group every package with its old and new version. */
+const describeWhole = (job: Job, link: string | null): string =>
+  `${describeJob(job, link)}${isGroup(job) ? `, with ${sentence(listUpdates(updatesOf(job)))}` : ""}`;
+
 function describeEnd({ record, stoppedBecause, lastSign }: ReportFacts): string {
   if (record.finishedAt !== null) {
     return localTime(record.finishedAt);
@@ -79,11 +83,11 @@ function glance(facts: ReportFacts): string[] {
 
 function describeOpen({ job, link, reasons, isFromEarlierNight }: OpenPull): string {
   const why = reasons.length === 0 ? "" : `: ${reasons.map(reasonText).join("; ")}`;
-  return `${describeJob(job, link)}${isFromEarlierNight ? ", from an earlier night" : ""}${why}`;
+  return `${describeWhole(job, link)}${isFromEarlierNight ? ", from an earlier night" : ""}${why}`;
 }
 
 const describeParked = ({ state }: FinishedJob): string =>
-  `${describeJob(state.job, null)}: ${safeWords(state.parkReason ?? "no reason was saved", LONGEST_PARK_REASON)}`;
+  `${describeWhole(state.job, null)}: ${safeWords(state.parkReason ?? "no reason was saved", LONGEST_PARK_REASON)}`;
 
 function needsYou(facts: ReportFacts): string[] {
   const { open, parked, damaged, recheckedAt } = facts;
@@ -125,8 +129,17 @@ function describeSecondTry({ state, link }: FinishedJob): string {
 const known = (value: number | null | undefined): string => (value === null || value === undefined ? "not known" : String(value));
 const timeOf = (debt: DebtCount | undefined): string => (debt === undefined ? "not read" : localTime(debt.time));
 
-/** One line for each conflicting pull request. */
-function writeRebuilds({ rebuilds }: ReportFacts): string[] {
+/** One line for each group that did not pass. */
+export function writeSplits({ splits }: ReportFacts): string[] {
+  return splits.map((split) => {
+    const { word, after } = describeSplit(split);
+    const place = split.link === null ? "" : `[pull request ${split.number}](${split.link}) `;
+    return `- ${place}${safeWords(split.title, LONGEST_TITLE)} (\`${split.jobId}\`): **${word}**${sentence(after)}`;
+  });
+}
+
+/** One line for each conflicting or outdated pull request. */
+export function writeRebuilds({ rebuilds }: ReportFacts): string[] {
   return rebuilds.map((rebuild) => {
     const { word, before, job, pull, after } = describeRebuild(rebuild);
     const name = job === undefined ? "" : `\`${job}\``;
@@ -198,8 +211,8 @@ function describeParagraph(paragraph: Paragraph): string[] {
 export function writeMarkdown(facts: ReportFacts, paragraph: Paragraph): string {
   const { open, merged, decided, rejected, secondTry, troubles } = facts;
   const mergedLines = [
-    ...merged.map(({ state, link }) => `${describeJob(state.job, link)}: ${reasonText(state.undo ?? "how to undo it was not saved")}`),
-    ...decided.map(({ job, link, how }) => `${describeJob(job, link)}: ${how} by a person`),
+    ...merged.map(({ state, link }) => `${describeWhole(state.job, link)}: ${reasonText(state.undo ?? "how to undo it was not saved")}`),
+    ...decided.map(({ job, link, how }) => `${describeWhole(job, link)}: ${how} by a person`),
   ];
   const sections: [string, string[]][] = [
     ["At a glance", glance(facts)],
@@ -207,6 +220,7 @@ export function writeMarkdown(facts: ReportFacts, paragraph: Paragraph): string 
     ["Merge in this order", open.length === 0 ? [] : mergeOrder(facts)],
     [merged.length === 0 && decided.length > 0 ? "Decided by a person" : "Merged", bullets(mergedLines)],
     ["Rebuilt pull requests", foldRest(writeRebuilds(facts))],
+    ["Groups that were split up", foldRest(writeSplits(facts))],
     ["Rejected", rejected.length === 0 ? ["No change was refused by a rule in code or by the Skeptic."] : bullets(rejected.map(({ jobId, title, attempt, by, reason }) =>
       `${safeWords(title, LONGEST_TITLE)} (\`${jobId}\`), try ${attempt}, by ${by}: ${reasonText(reason)}`))],
     ["Fixed on the second try", secondTry.length === 0 ? ["None."] : bullets(secondTry.map(describeSecondTry))],

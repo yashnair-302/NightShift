@@ -43,15 +43,20 @@ export type PackageUpdate = {
 /** Updates only the lockfile, with npm and without Tirion, for vulnerable packages that are not direct. */
 export type LockfileUpdate = { kind: "lockfile"; packages: { name: string; severity: Severity }[] };
 
-export type PackageChange = PackageUpdate | LockfileUpdate;
+/** Small updates that share one job and one pull request. */
+export type GroupUpdate = { kind: "group"; packages: PackageUpdate[] };
 
-/** An earlier job of the crew whose pull request conflicts with the base branch, so that another job does its work again. */
+export type PackageChange = PackageUpdate | LockfileUpdate | GroupUpdate;
+
+/** An earlier job of the crew whose pull request conflicts with the base branch or is outdated, so that another job does its work again. */
 export type ReplacedPull = {
   jobId: string;
   number: number;
   url: string;
   /** The base commit that the rebuild was planned for. */
   baseCommit: string;
+  /** Absent if it conflicts with the base branch. */
+  because?: "newer version";
 };
 
 /** An earlier job for the same work that is over without an open pull request, so that another job does it again. */
@@ -59,6 +64,15 @@ export type RepeatedJob = {
   jobId: string;
   /** The base commit that the new job was planned for. */
   baseCommit: string;
+};
+
+/** What an earlier job for the same work learned from its second try. Only a hint for the fixer: it may be outdated. */
+export type EarlierTry = {
+  jobId: string;
+  /** What failed first, shortened. */
+  reason: string;
+  /** What the second try changed, shortened. */
+  secondTry: string;
 };
 
 export type Job = {
@@ -82,6 +96,8 @@ export type Job = {
   replaces?: ReplacedPull;
   /** The earlier job whose work this one does again. Only code sets it, and never next to `replaces`. */
   repeats?: RepeatedJob;
+  /** Only code sets it, for a job that does earlier work again. */
+  earlierTry?: EarlierTry;
 };
 
 /** What became of each check of the latest commit, in words. A check that did not run yet is absent. */
@@ -186,14 +202,33 @@ export function isPackageChange(value: unknown): value is PackageChange {
       return isText(name) && isSeverity(severity);
     });
   }
+  if (fields["kind"] === "group") {
+    const { packages } = fields;
+    return Array.isArray(packages) && packages.length > 0 && packages.every((one) => isPackageChange(one) && one.kind === "update");
+  }
   const { kind, name, from, to, range, level, vulnerability, releasedAt } = fields;
   return kind === "update" && [name, from, to, range].every(isText) && ["patch", "minor", "major"].includes(level as string)
     && (vulnerability === null || isVulnerability(vulnerability)) && (releasedAt === null || isText(releasedAt));
 }
 
+/** The direct packages that a job updates: none, one, or those of a group. */
+export function updatesOf({ package: change }: Pick<Job, "package">): PackageUpdate[] {
+  if (change === undefined || change.kind === "lockfile") {
+    return [];
+  }
+  return change.kind === "group" ? change.packages : [change];
+}
+
+export const isGroup = ({ package: change }: Pick<Job, "package">): boolean => change?.kind === "group";
+
 export function isReplacedPull(value: unknown): value is ReplacedPull {
-  const { jobId, number, url, baseCommit } = (value ?? {}) as Record<string, unknown>;
-  return [jobId, url, baseCommit].every(isText) && Number.isSafeInteger(number);
+  const { jobId, number, url, baseCommit, because } = (value ?? {}) as Record<string, unknown>;
+  return [jobId, url, baseCommit].every(isText) && Number.isSafeInteger(number) && (because === undefined || because === "newer version");
+}
+
+export function isEarlierTry(value: unknown): value is EarlierTry {
+  const { jobId, reason, secondTry } = (value ?? {}) as Record<string, unknown>;
+  return isText(jobId) && typeof reason === "string" && typeof secondTry === "string";
 }
 
 export function isRepeatedJob(value: unknown): value is RepeatedJob {
@@ -203,8 +238,8 @@ export function isRepeatedJob(value: unknown): value is RepeatedJob {
 
 /** Only the known fields that have a value. */
 export function cleanJob({ id, title, instructions, ...rest }: Job): Job {
-  const { mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats } = rest;
-  const optional = Object.entries({ mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats })
+  const { mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats, earlierTry } = rest;
+  const optional = Object.entries({ mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats, earlierTry })
     .filter(([, value]) => value !== undefined);
   return { id, title, instructions, ...Object.fromEntries(optional) };
 }

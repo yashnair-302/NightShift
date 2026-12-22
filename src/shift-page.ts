@@ -5,8 +5,8 @@ import type { Check, PullGroup } from "./pull-facts.ts";
 import type { LeftOut, OpenPull, ReportFacts } from "./report-facts.ts";
 import type { Paragraph } from "./report.ts";
 import {
-  describeChange, describeFailing, describeFlaky, describeInShort, describeRebuild, describeRisks, describeSize, fixedByOpen, GLOSSARY, GROUPS,
-  headline, pullsIn, recommendation, statusOf, stepsToTake, UNDO, type Rebuild,
+  describeChange, describeFailing, describeFlaky, describeInShort, describeRebuild, describeRisks, describeSize, describeSplit, fixedByOpen, GLOSSARY, GROUPS,
+  headline, pullsIn, recommendation, statusOf, stepsToTake, UNDO, type Rebuild, type Split,
 } from "./sentences.ts";
 import { describeSpent, dollars } from "./spending.ts";
 import { count, oneLine } from "./text.ts";
@@ -205,6 +205,12 @@ function writeRebuild(rebuild: Rebuild): Html {
   return html`${link(rebuild.link, `Pull request ${rebuild.number}`)}, ${said(rebuild.title)}: <strong>${word}</strong>${before}${name}${newer}${after}`;
 }
 
+function writeSplit(split: Split): Html {
+  const { word, after } = describeSplit(split);
+  const place = split.link === null ? NOTHING : html`${link(split.link, `Pull request ${split.number}`)}, `;
+  return html`${place}${said(split.title)}: <strong>${word}</strong>${after}`;
+}
+
 function writeFlaky({ flaky }: ReportFacts): Html {
   return html`<p>${describeFlaky(flaky)}</p>${flaky.whyNone === null ? flaky.failing.map((one) => {
     const { command, word, after, output } = describeFailing(one);
@@ -224,7 +230,7 @@ const writeParagraph = (paragraph: Paragraph): Html => ("text" in paragraph
 
 /** One shift as a whole page. */
 export function writeShiftPage(facts: ReportFacts, paragraph: Paragraph): string {
-  const { rebuilds, leftOut } = facts;
+  const { rebuilds, splits, leftOut } = facts;
   return writePage(`NightShift, ${localTime(facts.record.start)}`, html`<header>
 <p>${linkToIndex("All shifts")}</p>
 <h1>NightShift report, ${localTime(facts.record.start)}</h1>
@@ -249,7 +255,8 @@ ${writeLeftOut(leftOut)}
 <h2>Flaky tests</h2>
 ${writeFlaky(facts)}
 <h2>Rebuilt pull requests</h2>
-${rebuilds.length === 0 ? html`<p>The log names no pull request that conflicted during this shift.</p>` : bullets(rebuilds.map(writeRebuild))}
+${rebuilds.length === 0 ? html`<p>The log names no pull request that conflicted or was replaced by a newer version during this shift.</p>` : bullets(rebuilds.map(writeRebuild))}
+${splits.length === 0 ? NOTHING : html`<h2>Groups that were split up</h2>${bullets(splits.map(writeSplit))}`}
 <h2>What the words mean</h2>
 <dl>${GLOSSARY.map(([word, meaning]) => html`<dt>${word}</dt><dd>${meaning}</dd>`)}</dl>
 </main>`);

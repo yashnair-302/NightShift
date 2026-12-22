@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { Job, PackageUpdate } from "./job.ts";
+import { updatesOf, type Job, type PackageUpdate } from "./job.ts";
 import { countDisabledTests, countTests, findNewHiding, isInstalled, isTestFile } from "./test-words.ts";
 
 export interface ChangedFile {
@@ -72,13 +72,13 @@ function listOf(manifest: Manifest, list: string): Record<string, unknown> | und
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
 }
 
-/** The manifest without the named package, so that everything else can be compared. */
-function without(manifest: Manifest, name: string): Manifest {
+/** The manifest without the named packages, so that everything else can be compared. */
+function without(manifest: Manifest, names: ReadonlySet<string>): Manifest {
   const copy: Manifest = { ...manifest };
   for (const list of DEPENDENCY_LISTS) {
     const entries = listOf(manifest, list);
     if (entries !== undefined) {
-      copy[list] = Object.fromEntries(Object.entries(entries).filter(([key]) => key !== name));
+      copy[list] = Object.fromEntries(Object.entries(entries).filter(([key]) => !names.has(key)));
     }
   }
   return copy;
@@ -92,15 +92,8 @@ function versionIn(range: unknown): string | undefined {
   return range.startsWith("^") || range.startsWith("~") ? range.slice(1) : range;
 }
 
-/** Only the named package's version may differ, and it must be the job's new version. */
-async function manifestProblem({ name, to }: PackageUpdate, readFile: PolicyContext["readFile"]): Promise<string | undefined> {
-  const [before, after] = await Promise.all([readFile?.(MANIFEST, "old"), readFile?.(MANIFEST, "new")]).then((texts) => texts.map(readManifest));
-  if (before === undefined || after === undefined) {
-    return `${MANIFEST} cannot be read as JSON before and after the change`;
-  }
-  if (!isDeepStrictEqual(without(before, name), without(after, name))) {
-    return `${MANIFEST} changes more than the version of ${name}`;
-  }
+/** Whether one package has the job's new version in every list that named it before, and in no other. */
+function versionProblem({ name, to }: PackageUpdate, before: Manifest, after: Manifest): string | undefined {
   for (const list of DEPENDENCY_LISTS) {
     const old = listOf(before, list)?.[name];
     const now = listOf(after, list)?.[name];
@@ -114,6 +107,19 @@ async function manifestProblem({ name, to }: PackageUpdate, readFile: PolicyCont
   return undefined;
 }
 
+/** Only the versions of the job's own packages may differ, and each must be the job's new version. */
+async function manifestProblem(updates: readonly PackageUpdate[], readFile: PolicyContext["readFile"]): Promise<string | undefined> {
+  const [before, after] = await Promise.all([readFile?.(MANIFEST, "old"), readFile?.(MANIFEST, "new")]).then((texts) => texts.map(readManifest));
+  if (before === undefined || after === undefined) {
+    return `${MANIFEST} cannot be read as JSON before and after the change`;
+  }
+  const names = new Set(updates.map(({ name }) => name));
+  if (!isDeepStrictEqual(without(before, names), without(after, names))) {
+    return `${MANIFEST} changes more than the version of ${[...names].join(", ")}`;
+  }
+  return updates.map((update) => versionProblem(update, before, after)).find((problem) => problem !== undefined);
+}
+
 /** A package file may change only in a package job, and only as that job says. */
 async function packageProblem(files: readonly ChangedFile[], { job, readFile }: PolicyContext): Promise<string | undefined> {
   const changed = files.filter(({ path }) => PACKAGE_FILE.test(path));
@@ -121,8 +127,9 @@ async function packageProblem(files: readonly ChangedFile[], { job, readFile }: 
     return undefined;
   }
   const change = job?.package;
+  const updates = job === undefined ? [] : updatesOf(job);
   const allowed: string[] = [];
-  if (change?.kind === "update") {
+  if (updates.length > 0) {
     allowed.push(MANIFEST);
   }
   if (change !== undefined) {
@@ -139,8 +146,8 @@ async function packageProblem(files: readonly ChangedFile[], { job, readFile }: 
   if (deleted !== undefined) {
     return `${deleted.path} was deleted`;
   }
-  return change?.kind === "update" && changed.some(({ path }) => path === MANIFEST)
-    ? manifestProblem(change, readFile)
+  return updates.length > 0 && changed.some(({ path }) => path === MANIFEST)
+    ? manifestProblem(updates, readFile)
     : undefined;
 }
 

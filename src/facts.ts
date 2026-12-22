@@ -1,5 +1,5 @@
 import type { ChangeReader } from "./diff.ts";
-import type { Job } from "./job.ts";
+import { updatesOf, type Job } from "./job.ts";
 import { countAssertions, isInstalled, isTestFile } from "./test-words.ts";
 import { plainLine } from "./text.ts";
 
@@ -48,8 +48,7 @@ export async function findFacts(
       }
     }
   }
-  if (job.package?.kind === "update") {
-    const { name } = job.package;
+  for (const { name } of updatesOf(job)) {
     if ((await changes.naming(from, name)).length > 0 && (await changes.naming(to, name)).length === 0) {
       facts.push(`the package ${name} was imported before the change and is not imported anywhere after it, but it is still updated`);
     }

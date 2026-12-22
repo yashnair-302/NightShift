@@ -1,102 +1,17 @@
-import path from "node:path";
 import { describe, expect, test } from "vitest";
 import type { JobRecord } from "../src/checkpoint-store.ts";
 import { createGitHub, GitHubRefusal, type PullRequest } from "../src/github.ts";
-import { initialState, type Job, type JobState, type PackageUpdate } from "../src/job.ts";
+import type { Job, JobState } from "../src/job.ts";
 import { createProgram } from "../src/program.ts";
-import { READY } from "../src/pull-requests.ts";
-import { commentFor, createRebuilds, isSameWork, rebuildId, type Found, type RebuildNews } from "../src/rebuild.ts";
+import { commentFor, isSameWork, rebuildId, type Found, type RebuildNews } from "../src/rebuild.ts";
 import { SetupError } from "../src/setup-error.ts";
 import { ShiftOver } from "../src/shift-over.ts";
-import type { StepLogEntry } from "../src/step-log.ts";
 import { seamsFor, writeFakes } from "./fake-services.ts";
-import { fastClock } from "./fake-sonar.ts";
 import { temporaryDirectory } from "./helpers.ts";
+import {
+  CONFLICT, debtJob, finished, found, lockfileJob, MOMENTS, packageJob, parkedWithout, ready, replacing, setUp, unfinished,
+} from "./rebuild-setup.ts";
 
-const PLACE = { githubRepo: "owner/target", baseBranch: "master" };
-
-const update = (to: string, name = "left-pad"): PackageUpdate =>
-  ({ kind: "update", name, from: "1.0.0", to, range: "^1.0.0", level: "minor", vulnerability: null, releasedAt: null });
-const packageJob = (id: string, to: string, name?: string): Job => ({ id, title: id, instructions: `Update to ${to}.`, mayMergeAlone: true, package: update(to, name) });
-const debtJob = (id: string, line = 1): Job =>
-  ({ id, title: id, instructions: `Fix line ${line}.`, file: "a.ts", rule: "typescript:S1", issues: [{ line, message: "Prefer that." }], sonarType: "CODE_SMELL" });
-const lockfileJob = (id: string, name: string): Job => ({ id, title: id, instructions: "npm does it.", package: { kind: "lockfile", packages: [{ name, severity: "high" }] } });
-
-/** A finished job that passed everything and waits for a person, unless told otherwise. */
-function ready(job: Job, number: number, changes: Partial<JobState> = {}): JobState {
-  const commit = `commit-${number}`;
-  return {
-    ...initialState(job), commit, resetTo: commit, baseCommit: "base-1", prNumber: number, prUrl: `url-${number}`, outcome: "parked", parkReason: READY,
-    checks: { tests: "passed", skeptic: "passed", gate: "passed", others: "there are none" }, ...changes,
-  };
-}
-const parkedWithout = (job: Job, reason = "both tries failed", baseCommit = "base-2"): JobState =>
-  ({ ...initialState(job), baseCommit, outcome: "parked", parkReason: reason });
-
-const finished = (state: JobState): JobRecord =>
-  ({ version: 1, job: state.job, checkpoint: { state: { nodes: { log: { content: state } } } } as unknown as JobRecord["checkpoint"] });
-const unfinished = (job: Job): JobRecord => ({ version: 1, job, checkpoint: null });
-const replacing = (job: Job, old: Job, number: number, baseCommit = "base-2"): Job => ({ ...job, replaces: { jobId: old.id, number, url: `url-${number}`, baseCommit } });
-
-const found = (debt: Partial<NonNullable<Found["debt"]>> = {}, deps: Partial<NonNullable<Found["deps"]>> = {}): Found =>
-  ({ debt: { jobs: [], skipped: [], risky: [], ...debt }, deps: { jobs: [], skipped: [], ...deps } });
-
-type Moment = "before comment" | "after comment" | "before close" | "after close";
-
-/** `pulls` says how each pull request differs from an open one without a conflict. */
-async function setUp(records: JobRecord[], pulls: Record<number, Partial<PullRequest>> = {}, { damaged = [], merges = {} }: { damaged?: string[]; /** The merge commits that each base commit holds. */ merges?: Record<string, string[]> } = {}) {
-  const root = await temporaryDirectory();
-  const github = { pulls, comments: {} as Record<number, string[]>, reads: 0, dieAt: undefined as Moment | undefined, onComment: () => {}, failure: undefined as Error | undefined };
-  const written: StepLogEntry[] = [];
-  const clock = fastClock();
-  let died = () => {};
-  const death = new Promise<void>((resolve) => {
-    died = resolve;
-  });
-  /** The process dies here: this call never comes back. */
-  const reach = async (moment: Moment): Promise<void> => {
-    if (github.dieAt === moment) {
-      github.dieAt = undefined;
-      died();
-      await new Promise(() => {});
-    }
-  };
-  const jobOf = (number: number): string => records.find(({ checkpoint }) => JSON.stringify(checkpoint).includes(`"prNumber":${number},`))?.job.id ?? "none";
-  const start = () => createRebuilds({
-    checkpoints: { list: async () => [...records], damaged: async () => damaged.map((jobId) => ({ jobId, reason: "broken" })) },
-    contains: async (commit, base) => merges[base]?.includes(commit) === true,
-    github: {
-      async read(number) {
-        github.reads += 1;
-        if (github.failure !== undefined) {
-          throw github.failure;
-        }
-        return {
-          number, url: `https://github.com/owner/target/pull/${number}`, isOpen: true, isMerged: false, isDraft: false, mergeable: true,
-          baseRepo: "owner/target", baseBranch: "master", headRepo: "owner/target", headBranch: `nightshift/${jobOf(number)}`,
-          headCommit: `commit-${number}`, mergeCommit: null, body: "", ...github.pulls[number],
-        };
-      },
-      comments: async (number) => github.comments[number] ?? [],
-      async comment(number, body) {
-        await reach("before comment");
-        github.comments[number] = [...(github.comments[number] ?? []), body];
-        github.onComment();
-        await reach("after comment");
-      },
-      async close(number) {
-        await reach("before close");
-        github.pulls[number] = { ...github.pulls[number], isOpen: false };
-        await reach("after close");
-      },
-    },
-    place: PLACE, patiently: (work) => work(), clock, log: { write: async (entry) => void written.push(entry) }, file: path.join(root, "rebuilds.json"),
-  });
-  const news = () => written.filter(({ event }) => event === "rebuild").map(({ data }) => data as unknown as RebuildNews);
-  return { github, start, rebuilds: start(), news, written, clock, death, records };
-}
-
-const CONFLICT: Partial<PullRequest> = { mergeable: false };
 const OLD = packageJob("deps-left-pad-1-3-0", "1.3.0");
 const DEBT = debtJob("debt-a");
 
@@ -469,7 +384,7 @@ describe("closing the old pull request", () => {
     }
   });
 
-  test.each<Moment>(["before comment", "after comment", "before close", "after close"])("a kill %s ends with one comment and one closed pull request", async (moment) => {
+  test.each(MOMENTS)("a kill %s ends with one comment and one closed pull request", async (moment) => {
     const { start, github, news, death } = await setUp(pair(), { 1: CONFLICT });
     github.dieAt = moment;
     void start().settle();

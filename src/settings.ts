@@ -53,6 +53,8 @@ export interface Settings {
   autoMerge: boolean;
   /** Whether each shift opens one issue with its report in the fork. A file without it means false. */
   reportIssue: boolean;
+  /** Whether small, safe updates share one pull request. A file without it means false. */
+  groupSmallUpdates: boolean;
 }
 
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -141,6 +143,7 @@ const CHECKS: Record<keyof Settings, Check> = {
   maxMergeLines: wholeNumber,
   autoMerge: yesOrNo,
   reportIssue: yesOrNo,
+  groupSmallUpdates: yesOrNo,
 };
 
 function problemsInFields(values: Record<string, unknown>): string[] {
@@ -226,8 +229,8 @@ function refuse(file: string, problems: readonly string[]): void {
 
 /** Reads and checks the settings, and reports every problem it finds at once. */
 export async function loadSettings(file: string): Promise<Settings> {
-  // Settings files from before this setting existed stay good.
-  const values = { reportIssue: false, ...(await readObject(file)) };
+  // Settings files from before these settings existed stay good.
+  const values = { reportIssue: false, groupSmallUpdates: false, ...(await readObject(file)) };
   refuse(file, problemsInFields(values));
   const settings = values as unknown as Settings;
   const gitTrouble = await gitProblem(settings);
@@ -281,6 +284,9 @@ export async function loadJob(file: string): Promise<Job> {
   }
   if (values["repeats"] !== undefined) {
     throw new SetupError(`Job file ${file} must not have "repeats": only a shift decides which work is done again.`);
+  }
+  if (values["earlierTry"] !== undefined) {
+    throw new SetupError(`Job file ${file} must not have "earlierTry": only a shift knows what an earlier job tried.`);
   }
   for (const name of ["file", "rule", "sonarType"]) {
     if (values[name] !== undefined && typeof values[name] !== "string") {

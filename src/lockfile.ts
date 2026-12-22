@@ -70,15 +70,15 @@ export function createLockfileMaker({ folders, git, targetRepo, installTimeLimit
         throw new Error(`Job ${job.id} is not a package job.`);
       }
       // Tirion changed package.json in the worktree; the lockfile job keeps the committed one.
-      const manifest = change.kind === "update"
-        ? await unlessMissing(readFile(path.join(worktreePath, MANIFEST), "utf8"))
-        : await fileAt(resetTo, MANIFEST);
+      const manifest = change.kind === "lockfile"
+        ? await fileAt(resetTo, MANIFEST)
+        : await unlessMissing(readFile(path.join(worktreePath, MANIFEST), "utf8"));
       const oldLockfile = await fileAt(resetTo, LOCKFILE);
       if (manifest === undefined || oldLockfile === undefined) {
         return { made: false, reason: `${MANIFEST} or ${LOCKFILE} is missing in the top folder` };
       }
       const tree = await treeOf(manifest, oldLockfile);
-      const command = change.kind === "update" ? LOCK_ONLY : AUDIT_FIX;
+      const command = change.kind === "lockfile" ? AUDIT_FIX : LOCK_ONLY;
       return folders.use({
         name: `lock-${job.id}`,
         archive: (file) => archiveFiles(git, targetRepo, tree, file),

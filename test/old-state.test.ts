@@ -95,6 +95,10 @@ test("a queue keeps what a rebuild replaces, and refuses one that is broken", as
   const replaces = { jobId: DONE, number: 1, url: PULL.url, baseCommit: "b" };
   await queue.plan([{ id: `${DONE}-r2`, title: "t", instructions: "i", replaces }], []);
   expect((await queue.entries()).at(-1)?.job.replaces).toEqual(replaces);
+  const packages = [{ kind: "update" as const, name: "a", from: "1.0.0", to: "1.1.0", range: "^1.0.0", level: "minor" as const, vulnerability: null, releasedAt: null }];
+  const group = { id: "deps-group-1", title: "t", instructions: "i", package: { kind: "group" as const, packages }, replaces: { ...replaces, because: "newer version" as const }, earlierTry: { jobId: DONE, reason: "r", secondTry: "s" } };
+  await queue.plan([group], []);
+  expect((await queue.entries()).at(-1)?.job).toEqual(group);
   const broken = createFileQueue({ file: path.join(root, "queue.json"), hasFinished: async () => false, clock });
   await broken.plan([{ id: "x", title: "t", instructions: "i", replaces: { ...replaces, number: 1.5 } }], []);
   await expect(broken.entries()).rejects.toThrow("not a version 1 queue");

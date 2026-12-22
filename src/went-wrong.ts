@@ -1,3 +1,4 @@
+import { isGroup } from "./job.ts";
 import type { TroubleKind } from "./log-story.ts";
 import { needsDecision, type FinishedJob, type ReportFacts } from "./report-facts.ts";
 import { oneLine } from "./text.ts";
@@ -30,6 +31,10 @@ const MEANINGS: Record<TroubleKind, Meaning> = {
   unfinished: nothing("This job was not finished when the log ended.", "Nothing to do. The next shift goes on with it first."),
   recheck: needsYou("The pull requests were not all checked again at the end, so what is said about them may be old.", "Look at a pull request's page on GitHub before you merge it."),
   report: needsYou("A report could not be written at that moment.", "Run the report command to write it again."),
+  worktree: nothing(
+    "An old job's worktree is still there. It only takes up space, and nothing in it was lost.",
+    "Nothing you must do. Once you do not need its files, you can remove it with \"git worktree remove\".",
+  ),
   "no review": nothing("The Skeptic, an AI model, gave no usable review at that moment.", "Nothing to do here. The card of a pull request says whether its commit was reviewed."),
   "no brief": nothing("The second try went on without the advice of an AI model."),
   pause: nothing("NightShift waited, and a wait does not use up a try."),
@@ -48,16 +53,19 @@ export const DECISION: Meaning = needsYou(
 );
 const GIVEN_UP = nothing("There is no change to merge for this work.", "Nothing you must do. If it matters to you, do it by hand.");
 
+const GROUP_GIVEN_UP = nothing("There is no pull request with all of these packages. NightShift goes on with them: together in a later shift, or each in a job of its own.");
+
 const words = (text: string): string => oneLine(text, 220);
 
 function describeParked(one: FinishedJob): Trouble {
   const { job, parkReason } = one.state;
   const isOpen = needsDecision(one);
+  const givenUp = isGroup(job) ? GROUP_GIVEN_UP : GIVEN_UP;
   const reason = oneLine(parkReason ?? "no reason was saved", LONGEST_PARK_REASON);
   return {
     time: null,
     what: `${isOpen ? "Needs your decision" : "Given up without a pull request"}: ${words(job.title)}. Reason: ${reason}`,
-    ...(isOpen ? DECISION : GIVEN_UP),
+    ...(isOpen ? DECISION : givenUp),
   };
 }
 

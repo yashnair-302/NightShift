@@ -5,7 +5,7 @@ import { DamagedCheckpoint } from "../src/checkpoint-store.ts";
 import type { JobResult } from "../src/crew.ts";
 import type { DependencyScoutResult } from "../src/dependency-scout.ts";
 import { createFlakyChecks, type FlakyChecks } from "../src/flaky-check.ts";
-import { initialState, type Job } from "../src/job.ts";
+import { initialState, type Job, type JobState } from "../src/job.ts";
 import { createFileQueue } from "../src/queue.ts";
 import type { Rebuilds } from "../src/rebuild.ts";
 import { ScanNotReady, type ScoutResult } from "../src/scout.ts";
@@ -35,6 +35,7 @@ interface Plan {
   /** How long nothing ran before a restart. */
   goneMs?: number;
   rebuilds?: Rebuilds;
+  tidy?: () => Promise<void>;
   foremanError?: Error;
   /** A person pushes to the base branch after this many jobs. */
   pushAfter?: number;
@@ -45,7 +46,7 @@ interface Plan {
   flaky?: { everyMinutes: number; longestMinutes: number; minutes: number; error?: Error };
 }
 
-async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinutes = 5, recheckError, capAfter = Infinity, goneMs, rebuilds, flaky, foremanError, pushAfter = Infinity, peekError, hasFinished }: Plan = {}) {
+async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinutes = 5, recheckError, capAfter = Infinity, goneMs, rebuilds, tidy, flaky, foremanError, pushAfter = Infinity, peekError, hasFinished }: Plan = {}) {
   const root = await temporaryDirectory();
   const clock = fastClock();
   const log = createFileStepLog(path.join(root, "runs"), () => clock.now());
@@ -125,6 +126,7 @@ async function setUp({ debt = [], deps = [], results = {}, minutes = 30, jobMinu
     countDebt: async (at) => void counted.push(at),
     ...(goneMs === undefined ? {} : { goneMs }),
     ...(rebuilds === undefined ? {} : { rebuilds }),
+    ...(tidy === undefined ? {} : { tidy }),
     ...(flaky === undefined ? {} : { flaky: checksUntil(until)! }),
     say: (line) => lines.push(line),
   });
@@ -360,6 +362,44 @@ describe("rebuilds", () => {
     await over.run();
     expect(over.calls.at(-1)).toBe("recheck");
     const signedOut = await setUp({ rebuilds: rebuildsWith(async () => Promise.reject(new SetupError("not signed in"))) });
+    await expect(signedOut.run()).rejects.toThrow("not signed in");
+  });
+});
+
+describe("a group of updates", () => {
+  const group = job("deps-group-1", {
+    package: { kind: "group", packages: [{ kind: "update", name: "a", from: "1.0.0", to: "1.1.0", range: "^1.0.0", level: "minor", vulnerability: null, releasedAt: null }] },
+  });
+  const ended = (changes: Partial<JobState>): JobResult => ({ finished: true, state: { ...initialState(group), outcome: "parked", ...changes } });
+
+  test.each<[string, Partial<JobState>, boolean]>([
+    ["without a pull request", {}, true],
+    ["with a rejected one", { attempt: 2, prNumber: 1 }, true],
+    ["with a good one", { isFinal: true, prNumber: 1 }, false],
+  ])("that ended %s is settled, and planned again only if its packages may be free: %j", async (_name, state, plansAgain) => {
+    let settled = 0;
+    const rebuilds: Rebuilds = { plan: async () => ({ jobs: [group], covered: new Set(), neverAgain: [] }), settle: async () => void (settled += 1) };
+    const { run, calls } = await setUp({ deps: [{ jobs: [job("deps-z")], skipped: [] }], results: { [group.id]: [ended(state)] }, minutes: 12, rebuilds });
+    await run();
+    expect(settled).toBe(3);
+    expect(calls.slice(0, 5)).toEqual(["debt", "deps", "foreman", "job deps-group-1", plansAgain ? "debt" : "job deps-z"]);
+  });
+});
+
+describe("old worktrees", () => {
+  test("are removed once at the start, before any scan, and a failure does not stop the shift", async () => {
+    const seen: number[] = [];
+    const night = await setUp({
+      debt: [debtResult(job("debt-a"))], minutes: 5,
+      tidy: async () => {
+        seen.push(night.calls.length);
+        throw new Error("EBUSY");
+      },
+    });
+    expect((await night.run()).ran).toEqual(["debt-a"]);
+    expect(seen).toEqual([0]);
+    expect((await readStepLog(night.root)).find(({ event }) => event === "failed")).toMatchObject({ detail: "removing old worktrees: EBUSY" });
+    const signedOut = await setUp({ tidy: async () => Promise.reject(new SetupError("not signed in")) });
     await expect(signedOut.run()).rejects.toThrow("not signed in");
   });
 });

@@ -35,5 +35,6 @@
   "maxMergeFiles": 2,
   "maxMergeLines": 60,
   "autoMerge": false,
-  "reportIssue": false
+  "reportIssue": false,
+  "groupSmallUpdates": true
 }

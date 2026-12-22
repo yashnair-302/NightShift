@@ -6,6 +6,8 @@ An overnight maintenance crew for one repository. It will fix technical debt, up
 
 Waiting for a paused container and the install of packages that do not fit the base branch were each tried once with the real container on December 22, outside a shift, and worked. **These other parts have only been tested with stand-ins so far**, never in a real shift: waiting for a container that is stopped or does not answer, the lock on the state folder, going on with a damaged or locked file, new jobs for finished work, asking again after a refused answer, assumed costs at the cap, noticing a new commit between two jobs, and the second run of tests that ran out of time. Only the lock was also tested with real processes on Windows; on Linux and macOS it has not been tried.
 
+**The newest parts have only been tested with stand-ins so far, too, and never in a real shift:** replacing an open pull request when there is a newer version, the hint from an earlier job's second try, groups of small updates and splitting them up, and removing old worktrees.
+
 **The pages `report.html` and `index.html`, the `dashboard` command and the report as a GitHub issue have also only been tested with stand-ins so far**, with made-up nights and with saved files of an earlier version, apart from one try: on December 22 the `dashboard` command wrote the pages of two real shifts once, from a copy of their files, and they looked right. No page has been written at the end of a real shift yet, and no real issue was ever opened.
 
 On December 22 the real Skeptic was tried on 8 changes: 4 real ones, of which it approved 3 and sent 1 to a person, and 4 planted bad ones, which were all refused, 2 by the rules in code and 2 by the agent. One complete live job also ran with the Skeptic that day: the first attempt was lost to a refused shell command, the second passed the tests, the Skeptic and the quality gate, and its pull request waits for a person.
@@ -67,6 +69,7 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `maxMergeFiles`, `maxMergeLines` | Largest change that may merge by itself. Added and removed lines both count |
 | `autoMerge` | `false`: the crew never merges. It is read again right before each merge |
 | `reportIssue` | `true`: each shift opens one GitHub issue with its report in the fork (see [The report as a GitHub issue](#the-report-as-a-github-issue)). A settings file without it means `false` |
+| `groupSmallUpdates` | `true`: small, safe updates share one pull request (see [Small updates together](#small-updates-together)). A settings file without it means `false`, which gives each package its own |
 
 Before a run, NightShift checks that `gh` is signed in as the owner of the fork and may push, that the fork is not archived and its default branch is `baseBranch`, that the target's `origin` is exactly the fork, and that the container is running. `gh`, git and Docker get no variable that starts with `GH_`, `GITHUB_`, `SONAR`, `ANTHROPIC` or `CLAUDE`; `gh` uses its own saved login.
 
@@ -112,16 +115,39 @@ The target's packages are third-party code, so npm only ever runs in the contain
 | Vulnerable packages that are not direct | One job that updates only the lockfile, for a person to merge |
 | ... that npm can fix only with a major update of a direct package | Skipped, with that reason |
 
-The shift writes the jobs and the skipped packages with their reasons to `state/scouts/dependencies/`, like the debt scout's output. A job id holds the package and its new version, so a newer version is other work and gets a new job.
+The shift writes the jobs and the skipped packages with their reasons to `state/scouts/dependencies/`, like the debt scout's output. A job id holds the package and its new version, so a newer version is other work and gets a new job. If a pull request for the older version is still open, the new job replaces it (see [Outdated update pull requests](#outdated-update-pull-requests)).
 
 ## How a package job changes code
 
 - Tirion changes the version in `package.json`, and any code the update needs. Its task names the old and new version and the facts, and tells it not to run npm.
 - Code then sends exactly that `package.json` and the old lockfile to a new folder in the container, runs `npm install --package-lock-only --ignore-scripts` there, and takes only `package-lock.json` back, which goes into the same commit. Nothing else comes back from the container.
 - The lockfile job runs `npm audit fix --package-lock-only --ignore-scripts` in the same way, without Tirion, and its pull request says so. If its tests fail, it is parked for a person without a second try.
-- The change policy still refuses every other forbidden change. A package file may change only in a package job: a package update may change the root `package.json`, and there only the version of its own package, and `package-lock.json`; the lockfile job may change only `package-lock.json`.
+- The change policy still refuses every other forbidden change. A package file may change only in a package job: a package update may change the root `package.json`, and there only the version of its own package, and `package-lock.json`; a group may change exactly the versions of exactly its packages there, and `package-lock.json`; the lockfile job may change only `package-lock.json`.
 - When a commit changes the package files, the tests run `npm ci --ignore-scripts` in the job's own folder, within `installTimeLimitSeconds`, instead of linking the installed packages.
 - If the tests fail after an update, the babysitter and Tirion get the second try, as for any job.
+
+### Small updates together
+
+With `groupSmallUpdates` set to `true`, patch and minor updates that the dependency scout calls safe and that fix no known vulnerability share a job and a pull request.
+
+- A group has 3 to 8 packages. More packages make more groups, and a rest of 1 or 2 gets jobs of its own. A package does not join if it has an open pull request or an unfinished job, or if this version of it had a job before.
+- The job id is made from the packages and their versions alone, so the same group is never made twice.
+- The pull request and the report list every package with its old and new version.
+- A group goes through the same checks as every job. If any of its packages needs a person, so does the group.
+- If it conflicts, or one of its packages has a newer version, it is made again as a whole, with the packages that the scouts still find. It waits while the scout skips one of its packages, for example because a release is too young.
+
+What happens to a group that does not pass:
+
+| How it ended | What happens |
+|---|---|
+| Rejected on both tries, no pull request | Split up: each package gets a job of its own, in the same night |
+| Rejected on both tries, with a pull request | The crew comments on its own pull request and closes it, and only then splits the group up |
+| A person must decide, no pull request | Split up |
+| A person must decide, with a pull request | It stays open and whole |
+| A timeout or another problem that says nothing about the change, no pull request | A later shift tries the group again, three jobs at most; after that it is split up |
+| You closed its pull request | Its packages get no job in these versions any more |
+
+If you pushed to the pull request, or GitHub refuses to close it, it stays open and the group is not split up. The same goes for a group that should have replaced an older pull request that is still open. The split is noted in `state/rebuilds.json` only after the closing, so a crash never leads to two open pull requests for one package.
 
 ## The foreman and the queue
 
@@ -178,6 +204,14 @@ After a person merges one update, others that change the same lockfile conflict.
 - If the new job is parked for another reason, the old pull request stays open. The same base commit is never tried twice.
 - After a crash, a repeat finds the new pull request, the comment and the closing that are already there. `state/rebuilds.json` lists the old pull requests that need no look any more.
 
+### Outdated update pull requests
+
+If the scouts find a newer version of a package whose pull request is open, a new job replaces it, under the rules above and also without a new base commit. The old one gets the comment "Replaced by #2, which updates the same package to a newer version." and is closed only after the new one passed everything. If the new job is parked, the old one stays open. The same version is tried once for each base commit, and three times at most. A pull request that also conflicts is rebuilt as above, with the comment about the conflict.
+
+### What a new job learns from the one before
+
+If an earlier job for the same work needed a second try, the new one gets what failed first and what the second try changed. Both are shortened. Tirion sees them as quoted data and as a hint that may be outdated. The Skeptic does not see them, and no check changes.
+
 ### Finished work that is found again
 
 If the scouts find the work of a finished job again, it depends on how that job ended:
@@ -189,7 +223,14 @@ If the scouts find the work of a finished job again, it depends on how that job 
 | Its pull request is open | No new job; a conflict is handled as above |
 | A person closed its pull request | Never a new job; "Left out" in the report says so |
 
-The new job gets the next id of the same row, such as `<first job id>-r2`. After three jobs without a pull request there is no further one, and the report says so. Rebuilds count in that number, and a merge starts it anew. A newer version of a package is other work. The plan is made from the saved jobs each time, so a crash never leads to two jobs for the same work.
+The new job gets the next id of the same row, such as `<first job id>-r2`. After three jobs without a pull request there is no further one, and the report says so. Rebuilds count in that number, and a merge starts it anew. A newer version of a package is other work. Groups of updates have [their own rules](#small-updates-together). The plan is made from the saved jobs each time, so a crash never leads to two jobs for the same work.
+
+### Old worktrees
+
+At its start, a shift removes the worktrees of finished jobs whose pull request was merged or closed. It removes only those that NightShift made and recorded, and never a branch.
+
+- A worktree stays if `git status` shows changed or untracked files in it, if it is on no branch, or if someone locked it. Ignored files such as `node_modules` go with it. A second try that was rejected before its commit also leaves changed files behind, so that worktree stays too.
+- One that stays or cannot be removed is logged, and the report names it under "Went wrong" with the reason.
 
 ### Flaky test checks
 
@@ -223,7 +264,8 @@ Every shift ends with `report.md` in its folder, also when a setup problem stops
 | Needs you | Open pull requests in four groups with the reasons, then the jobs without a pull request that need your decision, the other parked jobs, and those whose saved state cannot be read |
 | Merge in this order | The open pull requests, the ones ready to merge first and vulnerable packages first in each group, and which ones conflict |
 | Merged | What was merged, and how to undo it |
-| Rebuilt pull requests | One line for each one that conflicted: rebuilt, replaced, already fixed, or not possible and why. Left out if there was none |
+| Rebuilt pull requests | One line for each one that conflicted or was outdated: rebuilt, replaced, already fixed, or not possible and why. Left out if there was none |
+| Groups that were split up | Each group that did not pass, why, and its packages with both versions. Left out if there was none |
 | Rejected | What the rules in code and the Skeptic refused, and why |
 | Fixed on the second try | What failed first, its likely cause, and the result |
 | Went wrong | Crashes, pauses, timeouts, failures, and gaps of more than 15 minutes in the log, each with what it means and whether you must do something |
@@ -253,7 +295,7 @@ Together with `report.md`, every shift writes `report.html` in its folder and `r
 
 ### The report as a GitHub issue
 
-With `reportIssue` set to `true`, the end of a shift opens one issue in the fork, titled "NightShift report, <date and time>", with the answer, the steps, the pull requests and what went wrong. **In a public repo, everyone can read this issue.**
+With `reportIssue` set to `true`, the end of a shift opens one issue in the fork, titled "NightShift report, <date and time>", with the answer, the steps, the pull requests, those that were rebuilt or replaced, the groups that were split up, and what went wrong. **In a public repo, everyone can read this issue.**
 
 - There is one issue per shift. NightShift finds its own by an invisible mark in the first line and by its author, and looks before every try, also after a crash.
 - A shift that stops early opens its issue then. If the same shift goes on later, it updates that issue while it is open. No other issue is ever edited, and none is closed.
@@ -339,7 +381,7 @@ After the tests passed, the agent gets the job, the whole diff since the base co
 
 ## Pull requests and merging
 
-Every `gh` call names the fork, and a pull request is used only if its repos and branches are the expected ones. NightShift pushes one commit to `nightshift/<job id>`, never by force. It parks the job if that branch holds someone else's commit or if a person closed the pull request. It closes a pull request itself only when a rebuild replaces it (see [Conflicting pull requests](#conflicting-pull-requests)).
+Every `gh` call names the fork, and a pull request is used only if its repos and branches are the expected ones. NightShift pushes one commit to `nightshift/<job id>`, never by force. It parks the job if that branch holds someone else's commit or if a person closed the pull request. It closes a pull request itself only when a new job replaces it (see [Conflicting pull requests](#conflicting-pull-requests)) or when it splits up a group (see [Small updates together](#small-updates-together)).
 
 Code, not a model, writes the text of the pull request: the changed lines, the size and the result of each check, in a code block. The job's final state in `state/` holds the same summary, the reason if it was parked, the pull request's address, and the merge commit with how to undo it.
 

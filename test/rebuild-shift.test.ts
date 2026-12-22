@@ -1,27 +1,14 @@
 /* Whole shifts with real git: a person changes the base branch between two nights, so the open pull requests conflict. */
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { expect, onTestFinished, test, vi } from "vitest";
-import { runCli } from "../src/cli.ts";
+import { expect, test, vi } from "vitest";
 import { updateJobId } from "../src/dependency-scout.ts";
 import { debtJobId } from "../src/scout.ts";
-import type { TestSeams } from "../src/services.ts";
-import type { Settings } from "../src/settings.ts";
-import { folderName } from "../src/shift-record.ts";
-import { readLog } from "../src/step-log.ts";
-import { fastClock, issue, issuePage, stubSonar } from "./fake-sonar.ts";
-import { readGitHub, seamsFor, writeFakes } from "./fake-services.ts";
-import type { FakeAnswer } from "./fixtures/fake-claude.ts";
+import { fastClock } from "./fake-sonar.ts";
 import type { FakeDocker } from "./fixtures/fake-docker.ts";
-import type { FakeGitHub } from "./fixtures/fake-gh.ts";
 import type { FakeRun } from "./fixtures/fake-tirion.ts";
-import { createTarget, gitIn, planRuns, settingsFor } from "./target-repo.ts";
-
-const LIMIT = 180_000;
-const NIGHT_1 = Date.parse("2026-12-21T18:00:00Z");
-const NIGHT_2 = NIGHT_1 + 24 * 60 * 60_000;
-const minutesAfter = (start: number, minutes: number): string => new Date(start + minutes * 60_000).toISOString();
+import { answer, LIMIT, NIGHT_1, NIGHT_2, order, QUIET, safe, setUpNight, type NightPlan } from "./shift-setup.ts";
+import { gitIn } from "./target-repo.ts";
 
 const manifest = (range: string) => `${JSON.stringify({ name: "target", dependencies: { "left-pad": range } }, null, 2)}\n`;
 const lockfile = (extra: object = {}) => JSON.stringify({
@@ -35,71 +22,10 @@ const npmWith = (version: string): FakeDocker["npm"] => ({
 const UPDATE = updateJobId("left-pad", "1.3.0");
 const NEWER = updateJobId("left-pad", "1.4.0");
 const DEBT = debtJobId("src.ts", "typescript:S7773");
-const answer = (value: object | string): FakeAnswer => ({ costUsd: 0.01, result: typeof value === "string" ? value : JSON.stringify(value) });
-const safe = (id: string) => answer({ decisions: [{ id, verdict: "safe", reason: "A small step." }] });
 const keep = answer({ decisions: [{ id: DEBT, decision: "keep", reason: "Mechanical." }] });
-const order = (...ids: string[]) => answer({ order: ids, hold: [] });
-const QUIET = answer("The night was quiet.");
 
-interface Plan {
-  answers: FakeAnswer[];
-  tirion: FakeRun[];
-  /** Whether src.ts has an open SonarQube issue. */
-  hasIssue?: boolean;
-  docker?: Partial<FakeDocker>;
-  settings?: Partial<Settings>;
-}
-
-async function setUp({ answers, tirion, hasIssue = false, docker = {}, settings = {} }: Plan) {
-  const target = await createTarget();
-  const commitAndPush = async (files: Record<string, string>, message: string) => {
-    for (const [name, contents] of Object.entries(files)) {
-      await writeFile(path.join(target.repo, name), contents);
-    }
-    gitIn(target.repo, "add", "--all");
-    gitIn(target.repo, "commit", "--quiet", "-m", message);
-    gitIn(target.repo, "push", "--quiet", "origin", "master");
-  };
-  await commitAndPush({ "package.json": manifest("^1.2.0"), "package-lock.json": lockfile(), "a.txt": "original\n", "src.ts": "const a = parseInt(x);\n" }, "Start of the night");
-  const { folder: planFolder, recorded } = await planRuns(target.root, tirion);
-  const services = await writeFakes(target.root, target.origin, { realConflicts: true }, { npm: npmWith("1.3.0")!, ...docker }, answers);
-  await mkdir(path.join(services, "fs", "work", "project"), { recursive: true });
-  await writeFile(path.join(services, "fs", "work", "project", "package-lock.json"), lockfile());
-  const file = path.join(target.root, "settings.json");
-  await writeFile(file, JSON.stringify({ ...settingsFor(target), autoMerge: false, ...settings }));
-
-  const headOf = (branch: string) => gitIn(target.origin, "for-each-ref", "--format=%(objectname)", `refs/heads/${branch}`);
-  stubSonar(async ({ path: address, query }) => {
-    if (address === "api/project_analyses/search") {
-      return { analyses: [{ key: headOf("master"), revision: headOf("master") }] };
-    }
-    if (address === "api/project_pull_requests/list") {
-      const { pulls } = await readGitHub(services);
-      return { pullRequests: pulls.map(({ number, head }) => ({ key: String(number), commit: { sha: headOf(head.ref) }, analysisDate: "today" })) };
-    }
-    if (address === "api/issues/search") {
-      return issuePage(hasIssue && query["pullRequest"] === undefined ? [issue("1", "src.ts")] : []);
-    }
-    return { projectStatus: { status: "OK", conditions: [] } };
-  });
-  const print = vi.spyOn(console, "log").mockImplementation(() => {});
-  onTestFinished(() => void print.mockRestore());
-
-  const change = async <T>(name: string, changes: Partial<T>) => {
-    const place = path.join(services, name);
-    await writeFile(place, JSON.stringify({ ...JSON.parse(await readFile(place, "utf8")) as T, ...changes }));
-  };
-  const shift = (start: number, minutes: number, seams: TestSeams = {}) =>
-    runCli(["shift", file, "--until", minutesAfter(start, minutes)], target.root, { ...seamsFor(services, planFolder), clock: fastClock(start), ...seams });
-  return {
-    ...target, services, recorded, shift, headOf, commitAndPush,
-    changeGitHub: (changes: Partial<FakeGitHub>) => change<FakeGitHub>("github.json", changes),
-    changeDocker: (changes: Partial<FakeDocker>) => change<FakeDocker>("docker.json", changes),
-    github: () => readGitHub(services),
-    log: (start: number) => readLog(path.join(target.root, "runs", folderName(new Date(start)))),
-    report: (start: number) => readFile(path.join(target.root, "runs", folderName(new Date(start)), "report.md"), "utf8"),
-  };
-}
+const FILES = { "package.json": manifest("^1.2.0"), "package-lock.json": lockfile(), "a.txt": "original\n", "src.ts": "const a = parseInt(x);\n" };
+const setUp = ({ docker = {}, ...plan }: Omit<NightPlan, "files">) => setUpNight({ files: FILES, docker: { npm: npmWith("1.3.0")!, ...docker }, ...plan });
 
 test("a package update and a SonarQube fix that conflict in the next night are rebuilt from today's base and replaced", async () => {
   const night = await setUp({
@@ -173,6 +99,28 @@ test.each(["before open", "after open", "after comment", "after close"] as const
   expect(comments).toEqual({ 1: ["Replaced by #2, because this one conflicted with the base branch."] });
   expect(await night.recorded()).toHaveLength(2);
   expect(await night.report(NIGHT_2)).toContain("**replaced** by [pull request 2]");
+}, LIMIT);
+
+test("a newer version replaces an open pull request without a conflict, and the next night removes the old worktree", async () => {
+  const night = await setUp({
+    answers: [safe(UPDATE), QUIET, safe(NEWER), QUIET, safe(NEWER), QUIET],
+    tirion: [{ write: { "package.json": manifest("^1.3.0") } }, { write: { "package.json": manifest("^1.4.0") } }],
+  });
+  expect(await night.shift(NIGHT_1, 6)).toBe(0);
+  const head = night.headOf(`nightshift/${UPDATE}`);
+  await night.changeDocker({ npm: npmWith("1.4.0")! });
+  expect(await night.shift(NIGHT_2, 6)).toBe(0);
+  const { pulls, comments } = await night.github();
+  expect(pulls.map(({ number, state }) => [number, state])).toEqual([[1, "closed"], [2, "open"]]);
+  expect(comments).toEqual({ 1: ["Replaced by #2, which updates the same package to a newer version."] });
+  expect(pulls[1]!.body).toContain("which was outdated, because there is a newer version now");
+  expect(await night.report(NIGHT_2)).toContain("**replaced** by [pull request 2](https://github.com/owner/target/pull/2), which updates to a newer version, and closed");
+
+  const worktree = (id: string) => existsSync(path.join(night.worktreesFolder, id));
+  expect(worktree(UPDATE)).toBe(true);
+  expect(await night.shift(NIGHT_2 + 24 * 60 * 60_000, 6)).toBe(0);
+  expect([worktree(UPDATE), worktree(`${UPDATE}-r2`)]).toEqual([false, true]);
+  expect([night.headOf(`nightshift/${UPDATE}`), gitIn(night.repo, "rev-parse", `nightshift/${UPDATE}`)]).toEqual([head, head]);
 }, LIMIT);
 
 test("an idle shift runs the tests of the base commit in the container and reports the broken command", async () => {

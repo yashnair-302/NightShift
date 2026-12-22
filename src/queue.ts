@@ -2,7 +2,7 @@ import { readText, writeFileAtomic } from "./atomic-file.ts";
 import { DamagedCheckpoint } from "./checkpoint-store.ts";
 import { systemClock, type Clock } from "./clock.ts";
 import type { HeldJob } from "./foreman.ts";
-import { assertJobId, cleanJob, isPackageChange, isRepeatedJob, isReplacedPull, type Job } from "./job.ts";
+import { assertJobId, cleanJob, isEarlierTry, isPackageChange, isRepeatedJob, isReplacedPull, type Job } from "./job.ts";
 import type { JobQueue } from "./ports.ts";
 import { SetupError } from "./setup-error.ts";
 
@@ -45,7 +45,7 @@ export interface QueueOptions {
 
 function isEntry(value: unknown): value is QueueEntry {
   const { job, status, reason, updatedAt } = (value ?? {}) as Record<string, unknown>;
-  const { id, title, instructions, package: change, replaces, repeats } = (job ?? {}) as Record<string, unknown>;
+  const { id, title, instructions, package: change, replaces, repeats, earlierTry } = (job ?? {}) as Record<string, unknown>;
   try {
     assertJobId(id as string);
   } catch {
@@ -53,6 +53,7 @@ function isEntry(value: unknown): value is QueueEntry {
   }
   return typeof title === "string" && typeof instructions === "string" && (change === undefined || isPackageChange(change))
     && (replaces === undefined || isReplacedPull(replaces)) && (repeats === undefined || isRepeatedJob(repeats))
+    && (earlierTry === undefined || isEarlierTry(earlierTry))
     && STATUSES.includes(status as QueueStatus) && (reason === null || typeof reason === "string") && typeof updatedAt === "string";
 }
 

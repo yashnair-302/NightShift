@@ -15,7 +15,7 @@ import type { StepLog } from "./step-log.ts";
 import { compareText, withoutCodeBlock } from "./text.ts";
 import { questionAfter } from "./usable-answer.ts";
 
-const ID_PREFIX = "deps-";
+export const ID_PREFIX = "deps-";
 const HASH_LENGTH = 16;
 const NPM_LIMIT_MS = 5 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
@@ -98,7 +98,7 @@ export function levelOf(from: string, to: string): UpdateLevel | undefined {
   return index === 1 ? "minor" : "patch";
 }
 
-function hashOf(value: unknown): string {
+export function hashOf(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, HASH_LENGTH);
 }
 
@@ -192,7 +192,7 @@ interface Candidate {
 type Choice = Candidate | { skip: string } | undefined;
 
 /** "^1.2.0" becomes "^1.3.0". A range that is not a plain version is left to a person. */
-function newRangeOf(range: string, to: string): string | undefined {
+export function newRangeOf(range: string, to: string): string | undefined {
   const prefix = range.startsWith("^") || range.startsWith("~") ? range[0]! : "";
   return parseVersion(range.slice(prefix.length)) === undefined ? undefined : `${prefix}${to}`;
 }

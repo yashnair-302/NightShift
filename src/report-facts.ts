@@ -5,9 +5,9 @@ import { FLAKY_FILE, readFlakyState } from "./flaky-check.ts";
 import { flakyFactsIn, type FlakyFacts } from "./flaky-story.ts";
 import { plainOrder } from "./foreman.ts";
 import type { Git } from "./git.ts";
-import { PERSON_DECIDES, type FirstFailure, type Job, type JobState, type Review } from "./job.ts";
+import { isGroup, PERSON_DECIDES, updatesOf, type FirstFailure, type Job, type JobState, type Review } from "./job.ts";
 import {
-  baseIn, debtIn, goneTime, jobTime, rebuildsIn, rejectionsIn, spentIn, stopReason, timelineIn, troublesIn, useByRole,
+  baseIn, debtIn, goneTime, jobTime, rebuildsIn, rejectionsIn, spentIn, splitsIn, stopReason, timelineIn, troublesIn, useByRole,
   type DebtCount, type Event, type Rejection, type RoleUse, type Span,
 } from "./log-story.ts";
 import { tryMerges, type MergeTry } from "./merge-order.ts";
@@ -15,7 +15,7 @@ import { checksOf, groupOf, hasMoved, readChange, reviewNow, type ChangeFacts, t
 import type { PullRequestReport } from "./pull-request-watch.ts";
 import { READY } from "./pull-requests.ts";
 import { createFileQueue, type QueueEntry } from "./queue.ts";
-import { othersPassed, type RebuildNews } from "./rebuild.ts";
+import { othersPassed, type RebuildNews, type SplitNews } from "./rebuild.ts";
 import { describeReview, reviewOf } from "./review.ts";
 import type { Settings } from "./settings.ts";
 import { SetupError } from "./setup-error.ts";
@@ -66,8 +66,11 @@ export interface FinishedJob {
   link: string | null;
 }
 
-/** Whether a job without a pull request waits for a person's decision. Any other parked one was only given up. */
-export const needsDecision = ({ state }: FinishedJob): boolean => state.parkReason?.startsWith(PERSON_DECIDES) === true;
+/**
+ * Whether a job without a pull request waits for a person's decision. Any other parked one was only given up, and the
+ * packages of a group get jobs of their own.
+ */
+export const needsDecision = ({ state }: FinishedJob): boolean => !isGroup(state.job) && state.parkReason?.startsWith(PERSON_DECIDES) === true;
 
 export interface LeftOut {
   reason: string;
@@ -105,7 +108,9 @@ export interface ReportFacts {
   troubles: Event[];
   /** Null if it is not known. */
   leftOut: LeftOut[] | null;
-  /** What became of the conflicting pull requests. */
+  /** The groups of updates that did not pass, and why. */
+  splits: (SplitNews & { link: string | null })[];
+  /** What became of the conflicting and the outdated pull requests. */
   rebuilds: (RebuildNews & { title: string; link: string; newLink: string | null })[];
   flaky: FlakyFacts;
   debt: { start: DebtCount | undefined; end: DebtCount | undefined };
@@ -172,8 +177,9 @@ function checkReasons(state: JobState): string[] {
   ];
 }
 
-function jobReasons({ package: change, risky, mayMergeAlone }: Job): string[] {
-  const isMajor = change?.kind === "update" && change.level === "major";
+function jobReasons(job: Job): string[] {
+  const { risky, mayMergeAlone } = job;
+  const isMajor = updatesOf(job).some(({ level }) => level === "major");
   if (isMajor || risky === true) {
     return [isMajor ? "it is a major update" : "the debt scout, an AI model, thought this fix risky"];
   }
@@ -255,11 +261,13 @@ export async function readLatest(stateFolder: string): Promise<ShiftRecord> {
   return record;
 }
 
-/** Why a conflicting pull request is not needed any more, or null. */
+const workAgain = ({ replaces }: Job): string => (replaces?.because === undefined ? "does the same work again" : "updates to a newer version");
+
+/** Why a conflicting or outdated pull request is not needed any more, or null. */
 function whyClose(pull: OpenPull, open: readonly OpenPull[], rebuilds: readonly RebuildNews[]): string | null {
   const newer = open.find(({ job }) => job.replaces?.number === pull.number);
   if (newer !== undefined && isReady(newer)) {
-    return `pull request ${newer.number} does the same work again and is ready to merge`;
+    return `pull request ${newer.number} ${workAgain(newer.job)} and is ready to merge`;
   }
   return rebuilds.some(({ number, outcome }) => number === pull.number && outcome === "fixed")
     ? "it conflicts with the base branch, and the scouts no longer find its work there"
@@ -304,7 +312,11 @@ export async function collectFacts(place: ReportPlace, earlier?: ShiftRecord): P
     .map((state): FinishedJob => ({ state, link: state.prNumber === null ? null : linkTo(state.prNumber) }));
 
   const rebuilds = rebuildsIn(entries);
-  const closedByCrew = new Set(rebuilds.filter(({ outcome }) => outcome === "replaced").map(({ number }) => number));
+  const splits = splitsIn(entries);
+  const closedByCrew = new Set([
+    ...rebuilds.filter(({ outcome }) => outcome === "replaced").map(({ number }) => number),
+    ...splits.filter(({ outcome }) => outcome === "split").map(({ number }) => number),
+  ]);
   const open: OpenPull[] = [];
   const knownOf = new Map<OpenPull, Known>();
   const decided: ReportFacts["decided"] = [];
@@ -337,7 +349,7 @@ export async function collectFacts(place: ReportPlace, earlier?: ShiftRecord): P
     const newer = open.find(({ job }) => job.replaces?.number === pull.number);
     if (newer !== undefined) {
       pull.isRebuilt = true;
-      pull.reasons.push(`pull request ${newer.number} does the same work again`);
+      pull.reasons.push(`pull request ${newer.number} ${workAgain(newer.job)}`);
     }
   }
   for (const pull of open) {
@@ -377,6 +389,7 @@ export async function collectFacts(place: ReportPlace, earlier?: ShiftRecord): P
     secondTry: finished.filter(({ state }) => state.firstFailure !== undefined && state.firstFailure !== null && passedAll(state)),
     troubles: [...troublesIn(entries), ...cutOffJobs(record, queue, lastSign)],
     leftOut: earlier === undefined ? await findLeftOut(stateFolder, entries, queue, record.start) : null,
+    splits: splits.map((news) => ({ ...news, link: news.number === undefined ? null : linkTo(news.number) })),
     rebuilds: rebuilds.map((news) => ({
       ...news,
       title: titles.get(news.jobId) ?? news.jobId,

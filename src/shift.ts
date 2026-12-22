@@ -4,7 +4,8 @@ import type { JobResult } from "./crew.ts";
 import type { DependencyScoutResult } from "./dependency-scout.ts";
 import type { FlakyChecks } from "./flaky-check.ts";
 import { plainOrder, type ForemanResult } from "./foreman.ts";
-import type { Job } from "./job.ts";
+import { isRejectedTwice } from "./groups.ts";
+import { isGroup, type Job, type JobState } from "./job.ts";
 import { describeGone } from "./log-story.ts";
 import type { Queue } from "./queue.ts";
 import type { RebuildPlan, Rebuilds } from "./rebuild.ts";
@@ -62,8 +63,10 @@ export interface ShiftOptions {
   runJob: (job: Job) => Promise<JobResult>;
   /** The pull request recheck at the end of the shift. */
   recheck: () => Promise<void>;
-  /** Has conflicting pull requests made again. */
+  /** Has conflicting and outdated pull requests made again, and forms and splits up groups of updates. */
   rebuilds?: Rebuilds;
+  /** Removes the worktrees of jobs whose pull request was merged or closed. */
+  tidy?: () => Promise<void>;
   /** Runs the tests of the base commit again while there is nothing else to do. */
   flaky?: FlakyChecks;
   idleWaitSeconds: number;
@@ -90,6 +93,9 @@ function describeResult(result: Extract<JobResult, { finished: true }>): string 
   return parts.join(" ");
 }
 
+/** Whether a group may have been split up, so that its packages need jobs of their own. */
+const mayBeSplit = (state: JobState): boolean => isGroup(state.job) && (state.prNumber === null || isRejectedTwice(state));
+
 /** Runs the scouts, the foreman and the jobs, one at a time, until the end time. */
 export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
   const { until, clock, log, scouts, queue, rebuilds, flaky, say = () => {}, whyCapped = () => undefined, countDebt = async () => {}, goneMs = null } = options;
@@ -99,6 +105,8 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
   const resting = new Set<string>();
   /** The base commit that the queue was planned for. */
   let plannedBase: string | undefined;
+  /** A group ended without a good pull request since the last plan. */
+  let hasFreed = false;
 
   const note = async ({ step, event, detail, data }: Note): Promise<void> => {
     await log.write({ jobId: "shift", step, attempt: 1, event, ...(detail === undefined ? {} : { detail }), ...(data === undefined ? {} : { data }) });
@@ -228,6 +236,18 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     }
   };
 
+  /** Old worktrees only take up space, so nothing but a setup problem in this may stop the shift. */
+  const tidy = async (): Promise<void> => {
+    try {
+      await options.tidy?.();
+    } catch (error) {
+      if (error instanceof SetupError) {
+        throw error;
+      }
+      await note({ step: "shift", event: endsWork(error) ? "unfinished" : "failed", detail: `removing old worktrees: ${(error as Error).message}` });
+    }
+  };
+
   /** The checks only fill the time, so nothing but a setup problem in them may stop the shift. */
   const checkSafely = async <T>(work: (checks: FlakyChecks) => Promise<T>): Promise<T | undefined> => {
     try {
@@ -292,9 +312,10 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     }
     report.ran.push(job.id);
     if (result.finished) {
-      if (job.replaces !== undefined) {
+      if (job.replaces !== undefined || isGroup(job)) {
         await settle();
       }
+      hasFreed ||= mayBeSplit(result.state);
       await queue.finish(job.id, describeResult(result));
       await note({ step: "shift", event: "finished", detail: `job ${job.id}: ${describeResult(result)}` });
       if (result.state.outcome === "merged") {
@@ -321,6 +342,7 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
   await countDebt("start");
   // A crash may have come between a finished rebuild and the closing of the old pull request.
   await settle();
+  await tidy();
   let scanNeeded = true;
   let waitsForScan = false;
   while (!isOver()) {
@@ -354,7 +376,8 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     const mergesBefore = report.merged.length;
     await run(next.job);
     // A merge changes the base branch, and with it what the scouts find. A person may have changed it too.
-    scanNeeded ||= report.merged.length > mergesBefore || (await hasNewBase());
+    scanNeeded ||= hasFreed || report.merged.length > mergesBefore || (await hasNewBase());
+    hasFreed = false;
   }
   await note({ step: "shift", event: "started", detail: "the end time has come, so no new job starts; the pull requests are checked again" });
   try {

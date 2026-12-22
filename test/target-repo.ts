@@ -78,6 +78,7 @@ export function settingsFor(target: { repo: string; worktreesFolder: string }): 
     maxMergeLines: 60,
     autoMerge: true,
     reportIssue: false,
+    groupSmallUpdates: false,
   };
 }
 

@@ -39,6 +39,7 @@ import { checkServices, createServices, type TestSeams } from "./services.ts";
 import { loadJob, loadSettings, readAutoMerge, type Settings } from "./settings.ts";
 import { SetupError } from "./setup-error.ts";
 import { createSkeptic, SKEPTIC_INSTRUCTIONS } from "./skeptic.ts";
+import { removeOldWorktrees } from "./old-worktrees.ts";
 import { createSonarClient, readSonarToken } from "./sonar.ts";
 import { createFileStepLog, type StepLog } from "./step-log.ts";
 import { createStubPorts } from "./stub-ports.ts";
@@ -347,6 +348,12 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
   const rebuilds = createRebuilds({
     checkpoints, github, place: settings, patiently, clock, log, file: path.join(stateFolder, "rebuilds.json"),
     contains: (commit, base) => containsCommit(git, settings.targetRepo, commit, base),
+    groupSmallUpdates: settings.groupSmallUpdates,
+    shift: shift.record.start,
+    queuedJobs: async () => (await queue.entries()).map(({ job }) => job),
+  });
+  const worktrees = createWorktrees({
+    ...settings, recordsFolder: path.join(stateFolder, "worktrees"), fetchBase: () => patiently(() => remote.fetchBase()),
   });
   const flaky = createFlakyChecks({
     file: path.join(stateFolder, FLAKY_FILE),
@@ -460,6 +467,7 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
       foreman: (jobs) => orderJobs(jobs, foreman(), log),
       queue,
       rebuilds,
+      tidy: () => removeOldWorktrees({ worktrees, checkpoints, github, place: settings, patiently, log }),
       flaky,
       runJob: (job) => runJob(job, { ports, checkpoints, log }),
       recheck: async () => saveRecheck(shift.folder, clock.now(), await runBabysit({ settings, stateFolder, seams })),

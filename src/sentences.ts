@@ -4,7 +4,7 @@
  */
 import type { CommandCount } from "./flaky-check.ts";
 import type { FlakyFacts } from "./flaky-story.ts";
-import { SEVERITIES, type Job, type PackageChange } from "./job.ts";
+import { SEVERITIES, updatesOf, type Job, type PackageChange, type PackageUpdate } from "./job.ts";
 import { localTime } from "./local-time.ts";
 import { LONGEST_GAP_MS } from "./log-story.ts";
 import type { ChangeFacts, PullGroup } from "./pull-facts.ts";
@@ -180,6 +180,10 @@ export function stepsToTake(facts: ReportFacts): string[] {
   return steps.length <= MOST_STEPS ? steps : [...steps.slice(0, MOST_STEPS - 1), steps.slice(MOST_STEPS - 1).join(" ")];
 }
 
+/** Every package with its old and its new version. */
+export const listUpdates = (updates: readonly Pick<PackageUpdate, "name" | "from" | "to">[]): string =>
+  joinAnd(updates.map(({ name, from, to }) => `${said(name, LONGEST_NAME)} from ${said(from, LONGEST_NAME)} to ${said(to, LONGEST_NAME)}`));
+
 function describePackage(change: PackageChange): { what: string; why: string } {
   if (change.kind === "lockfile") {
     const worst = SEVERITIES.find((severity) => change.packages.some((one) => one.severity === severity));
@@ -190,9 +194,17 @@ function describePackage(change: PackageChange): { what: string; why: string } {
       why: `It is made to fix known security holes, the worst of them rated "${worst ?? "not known"}" by npm.`,
     };
   }
-  const { name, from, to, level, vulnerability } = change;
+  if (change.kind === "group") {
+    const fixes = change.packages.filter(({ vulnerability }) => vulnerability !== null).length;
+    return {
+      what: `Updates ${count(change.packages.length, "package")} together: ${listUpdates(change.packages)}.`,
+      why: `Keeps the packages up to date with small updates in one pull request. ${
+        fixes === 0 ? "npm named no known security hole that they fix." : `${fixes} of them ${fixes === 1 ? "fixes" : "fix"} a known security hole.`}`,
+    };
+  }
+  const { level, vulnerability } = change;
   return {
-    what: `Updates the package ${said(name, LONGEST_NAME)} from ${said(from, LONGEST_NAME)} to ${said(to, LONGEST_NAME)}.`,
+    what: `Updates the package ${listUpdates([change])}.`,
     why: vulnerability === null
       ? `Keeps the package up to date (a ${level} update). npm named no known security hole that it fixes.`
       : `Fixes a known security hole that npm rates "${vulnerability.severity}".`,
@@ -268,7 +280,7 @@ const hasOnlyPackageFiles = ({ files, packageFiles }: ChangeFacts): boolean => p
 /** Each risk that code knows of, in a few words and as a sentence. */
 function risksOf({ job, change, review }: OpenPull): { short: string; long: string }[] {
   const found: [boolean, string, string][] = [
-    [job.package?.kind === "update" && job.package.level === "major", "a major update", "It is a major update, which may change how the package works."],
+    [updatesOf(job).some(({ level }) => level === "major"), "a major update", "It is a major update, which may change how the package works."],
     [job.risky === true, "the debt scout, an AI model, thought it risky", "The debt scout, an AI model, thought this fix risky."],
     [change !== null && change.testFiles > 0, "it changes tests", "It changes tests, so passed tests say less about it."],
     [change?.isLarge === true && !hasOnlyPackageFiles(change), "a large change", "It is a large change, so more can hide in it."],
@@ -317,12 +329,9 @@ export const UNDO = "To undo a merge, press Revert at the bottom of that pull re
 
 /** What the open pull requests fix, as their jobs say. One that can be closed fixes nothing that is still there or that no other one fixes. */
 export function fixedByOpen(open: readonly OpenPull[]): { issues: number; packages: number } {
-  const vulnerable = ({ package: change }: Job): number => {
-    if (change?.kind === "lockfile") {
-      return change.packages.length;
-    }
-    return change === undefined || change.vulnerability === null ? 0 : 1;
-  };
+  const vulnerable = (job: Job): number => (job.package?.kind === "lockfile"
+    ? job.package.packages.length
+    : updatesOf(job).filter(({ vulnerability }) => vulnerability !== null).length);
   const counted = open.filter(({ isRebuilt, group }) => !isRebuilt && group !== "close");
   return {
     issues: counted.reduce((sum, { job }) => sum + (job.issues?.length ?? 0), 0),
@@ -332,10 +341,52 @@ export function fixedByOpen(open: readonly OpenPull[]): { issues: number; packag
 
 export type Rebuild = ReportFacts["rebuilds"][number];
 
-/** What became of a conflicting pull request: the main word, then the rest around a job or a pull request that it names. */
-export function describeRebuild({ outcome, newJobId, newNumber, newLink, why }: Rebuild): {
-  word: string; before: string; job?: string; pull?: { number: number; link: string }; after: string;
-} {
+interface Described {
+  word: string;
+  before: string;
+  job?: string;
+  pull?: { number: number; link: string };
+  after: string;
+}
+
+export type Split = ReportFacts["splits"][number];
+
+/** What became of a group that did not pass: the main word, then why and which packages it held. */
+export function describeSplit({ outcome, why, packages, number }: Split): { word: string; after: string } {
+  const held = `It held ${listUpdates(packages)}.`;
+  if (outcome === "kept") {
+    return { word: "not split up", after: `, so its pull request stays open: ${said(why)}. ${held}` };
+  }
+  const closed = number === undefined ? "It had no pull request." : "Its pull request was closed first.";
+  const reason = said(why);
+  return { word: "split up", after: `, so each package gets a job of its own. Why: ${reason}${reason.endsWith(".") ? "" : "."} ${closed} ${held}` };
+}
+
+/** The same for a pull request whose package has a newer version now. */
+function describeOutdated({ outcome, newJobId, newNumber, newLink, why }: Rebuild): Described {
+  const job = newJobId === undefined ? {} : { job: newJobId };
+  const reason = said(why ?? "no reason was saved");
+  switch (outcome) {
+    case "planned":
+      return { word: "outdated", before: ", because there is a newer version. Job ", ...job, after: " updates to that one and has not finished, so this one stays open" };
+    case "replaced":
+      return {
+        word: "replaced", before: " by ", ...(newNumber === undefined || newLink === null ? {} : { pull: { number: newNumber, link: newLink } }),
+        after: ", which updates to a newer version, and closed",
+      };
+    case "kept":
+      return { word: "outdated", before: ", and job ", ...job, after: ` updates to a newer version, but this one stays open: ${reason}` };
+    default:
+      return { word: "outdated", before: "", after: `, because there is a newer version, but it was not replaced: ${reason}` };
+  }
+}
+
+/** What became of a conflicting or outdated pull request: the main word, then the rest around a job or a pull request that it names. */
+export function describeRebuild(rebuild: Rebuild): Described {
+  const { outcome, newJobId, newNumber, newLink, why, because } = rebuild;
+  if (because !== undefined) {
+    return describeOutdated(rebuild);
+  }
   const job = newJobId === undefined ? {} : { job: newJobId };
   const reason = said(why ?? "no reason was saved");
   switch (outcome) {

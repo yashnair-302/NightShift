@@ -20,17 +20,17 @@ test("good settings are accepted", async () => {
   expect(await loadSettings(target.file)).toEqual(settingsFor(target));
 });
 
-test("a settings file from before reportIssue existed means false, and a wrong value is refused", async () => {
-  const { file } = await setUp({ reportIssue: undefined });
-  expect(await loadSettings(file)).toMatchObject({ reportIssue: false });
-  const wrong = await setUp({ reportIssue: "yes" });
-  await expect(loadSettings(wrong.file)).rejects.toThrow('"reportIssue" must be true or false');
+test.each(["reportIssue", "groupSmallUpdates"])("a settings file from before %s existed means false, and a wrong value is refused", async (name) => {
+  const { file } = await setUp({ [name]: undefined });
+  expect(await loadSettings(file)).toMatchObject({ [name]: false });
+  const wrong = await setUp({ [name]: "yes" });
+  await expect(loadSettings(wrong.file)).rejects.toThrow(`"${name}" must be true or false`);
 });
 
 test("the example file has exactly the known settings", async () => {
   const example = JSON.parse(await readFile("settings.example.json", "utf8")) as object;
   expect(Object.keys(example)).toEqual(Object.keys(settingsFor({ repo: "", worktreesFolder: "" })));
-  expect(example).toMatchObject({ autoMerge: false, reportIssue: false, maxMergeFiles: 2, maxMergeLines: 60, flakyCheckSeconds: 900 });
+  expect(example).toMatchObject({ autoMerge: false, reportIssue: false, groupSmallUpdates: true, maxMergeFiles: 2, maxMergeLines: 60, flakyCheckSeconds: 900 });
 });
 
 test.each([[0, true], [900, true], [-1, false], [1.5, false], ["900", false]])("flakyCheckSeconds %j is accepted: %s", async (flakyCheckSeconds, isAccepted) => {
@@ -118,6 +118,8 @@ test("unreadable settings and incomplete jobs are refused", async () => {
   await expect(loadJob(file)).rejects.toThrow('must not have "replaces"');
   await writeFile(file, JSON.stringify({ id: "job-1", title: "Fix", instructions: "Fix it.", repeats: { jobId: "job-0" } }));
   await expect(loadJob(file)).rejects.toThrow('must not have "repeats"');
+  await writeFile(file, JSON.stringify({ id: "job-1", title: "Fix", instructions: "Fix it.", earlierTry: { jobId: "job-0" } }));
+  await expect(loadJob(file)).rejects.toThrow('must not have "earlierTry"');
   await expect(readAutoMerge(file)).rejects.toThrow('true or false for "autoMerge"');
 });
 

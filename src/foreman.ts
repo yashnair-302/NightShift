@@ -1,5 +1,5 @@
 import type { AskAgent } from "./agent.ts";
-import { SEVERITIES, type Job } from "./job.ts";
+import { SEVERITIES, updatesOf, type Job } from "./job.ts";
 import { LOCKFILE, MANIFEST } from "./lockfile.ts";
 import { SetupError } from "./setup-error.ts";
 import { endsWork } from "./shift-over.ts";
@@ -39,14 +39,16 @@ export interface ForemanResult {
   held: HeldJob[];
 }
 
-export function groupOf({ package: change, risky, sonarType }: Job): number {
-  if (change?.kind === "update") {
-    if (change.vulnerability !== null) {
+export function groupOf(job: Job): number {
+  const { package: change, risky, sonarType } = job;
+  const updates = updatesOf(job);
+  if (updates.length > 0) {
+    if (updates.some(({ vulnerability }) => vulnerability !== null)) {
       return 0;
     }
-    return change.level === "major" ? 4 : 2;
+    return updates.some(({ level }) => level === "major") ? 4 : 2;
   }
-  if (change?.kind === "lockfile") {
+  if (change !== undefined) {
     return 4;
   }
   if (risky === true) {
@@ -55,15 +57,16 @@ export function groupOf({ package: change, risky, sonarType }: Job): number {
   return sonarType !== undefined && URGENT_TYPES.has(sonarType) ? 1 : 3;
 }
 
-function severityRank({ package: change }: Job): number {
-  const severity = change?.kind === "update" ? change.vulnerability?.severity : undefined;
-  return severity === undefined ? SEVERITIES.length : SEVERITIES.indexOf(severity);
+/** By the most severe vulnerability that the job fixes. */
+function severityRank(job: Job): number {
+  const ranks = updatesOf(job).flatMap(({ vulnerability }) => (vulnerability === null ? [] : [SEVERITIES.indexOf(vulnerability.severity)]));
+  return Math.min(SEVERITIES.length, ...ranks);
 }
 
 /** The files a job will change, as far as code knows them. */
 export function filesOf({ package: change, file }: Job): string[] {
   if (change !== undefined) {
-    return change.kind === "update" ? [MANIFEST, LOCKFILE] : [LOCKFILE];
+    return change.kind === "lockfile" ? [LOCKFILE] : [MANIFEST, LOCKFILE];
   }
   return file === undefined ? [] : [file];
 }

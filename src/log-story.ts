@@ -1,4 +1,4 @@
-import type { RebuildNews } from "./rebuild.ts";
+import type { RebuildNews, SplitNews } from "./rebuild.ts";
 import { amountOr, createTally, type Spent } from "./spending.ts";
 import type { LoggedEntry } from "./step-log.ts";
 import { count } from "./text.ts";
@@ -12,7 +12,7 @@ const STOPPED = "the shift stopped: ";
 /** What sort of trouble it was, from which the report tells what it means for a person. */
 export type TroubleKind =
   | "crash" | "stopped" | "cut short" | "timeout" | "fixer" | "scout" | "job" | "damaged" | "unfinished" | "recheck" | "report"
-  | "no review" | "no brief" | "pause" | "gap" | "other";
+  | "worktree" | "no review" | "no brief" | "pause" | "gap" | "other";
 
 /** Something that the log shows, with the time of its line. The text may hold someone else's words. */
 export interface Event {
@@ -115,6 +115,9 @@ function kindOfFailure({ jobId, detail = "" }: LoggedEntry): TroubleKind {
   if (jobId === "scout" || jobId === "dependency-scout") {
     return "scout";
   }
+  if (jobId === "worktrees") {
+    return "worktree";
+  }
   return (jobId === "shift" ? SHIFT_FAILURES.find(([start]) => detail.startsWith(start))?.[1] : undefined) ?? "other";
 }
 
@@ -132,8 +135,8 @@ function describeFailure(entry: LoggedEntry): Omit<Event, "time"> | undefined {
   if (event !== "failed") {
     return undefined;
   }
-  if (["shift", "foreman", "scout", "dependency-scout", "rebuild", "flaky-tests"].includes(jobId)) {
-    return { kind: kindOfFailure(entry), text: jobId === "shift" ? detail : `${jobId}: ${detail}` };
+  if (["shift", "foreman", "scout", "dependency-scout", "rebuild", "worktrees", "flaky-tests"].includes(jobId)) {
+    return { kind: kindOfFailure(entry), text: jobId === "shift" || jobId === "worktrees" ? detail : `${jobId}: ${detail}` };
   }
   // The shift itself reports a job that stopped. These two agents fail without stopping one.
   const silent = ([["no review: ", "no review"], ["no brief", "no brief"]] as const).find(([start]) => detail.startsWith(start));
@@ -285,7 +288,13 @@ export function debtIn(entries: readonly LoggedEntry[], at: "start" | "end"): De
   };
 }
 
-/** The latest news about each conflicting pull request, by its number. */
+/** The latest news about each group of updates that did not pass. */
+export function splitsIn(entries: readonly LoggedEntry[]): SplitNews[] {
+  const news = entries.filter(({ event }) => event === "split").map(({ data }) => data as unknown as SplitNews);
+  return [...new Map(news.map((one) => [one.jobId, one])).values()];
+}
+
+/** The latest news about each conflicting or outdated pull request, by its number. */
 export function rebuildsIn(entries: readonly LoggedEntry[]): RebuildNews[] {
   const news = entries.filter(({ event }) => event === "rebuild").map(({ data }) => data as unknown as RebuildNews);
   return [...new Map(news.map((one) => [one.number, one])).values()].toSorted((one, other) => one.number - other.number);

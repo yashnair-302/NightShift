@@ -1,7 +1,7 @@
 import type { GitHub, Issue } from "./github.ts";
 import { localTime } from "./local-time.ts";
 import type { OpenPull, ReportFacts } from "./report-facts.ts";
-import { sentence, writeAnswer } from "./report.ts";
+import { sentence, writeAnswer, writeRebuilds, writeSplits } from "./report.ts";
 import { describeChange, describeRisks, describeSize, GROUPS, pullsIn, recommendation } from "./sentences.ts";
 import type { ShiftRecord } from "./shift-record.ts";
 import type { Patiently } from "./temporary-problem.ts";
@@ -25,7 +25,9 @@ function writePull(pull: OpenPull): string {
   ].join("\n");
 }
 
-/** Items 1 to 4 of the shift's page as Markdown. */
+const section = (name: string, lines: readonly string[]): string[] => (lines.length === 0 ? [] : [`## ${name}`, ...lines]);
+
+/** Items 1 to 4 of the shift's page as Markdown, and what became of replaced pull requests and of groups. */
 export function writeIssue(facts: ReportFacts): string {
   const troubles = wentWrong(facts);
   const blocks = [
@@ -37,6 +39,8 @@ export function writeIssue(facts: ReportFacts): string {
       const pulls = pullsIn(facts, group);
       return pulls.length === 0 ? [] : [`### ${name} (${pulls.length})`, ...pulls.map(writePull)];
     }),
+    ...section("Rebuilt pull requests", writeRebuilds(facts)),
+    ...section("Groups that were split up", writeSplits(facts)),
     "## What went wrong",
     ...(troubles.length === 0 ? ["The log names nothing that went wrong."] : []),
     ...troubles.map(({ time, what, means, needsYou, act }) =>

@@ -1,6 +1,6 @@
 import { isSmall, type ChangeReader, type ChangeSize, type FileChange, type SizeLimits } from "./diff.ts";
 import { describeIssue } from "./gate.ts";
-import type { FirstFailure, Job, NewIssues } from "./job.ts";
+import type { FirstFailure, Job, NewIssues, PackageUpdate, ReplacedPull } from "./job.ts";
 import type { Change, Summaries } from "./ports.ts";
 import { describeReview, reviewOf } from "./review.ts";
 import { plainLine } from "./text.ts";
@@ -67,6 +67,9 @@ function describeFile({ path, oldMode, mode }: FileChange, isBinary: boolean): s
   return `${plainLine(path)}${notes.length === 0 ? "" : ` (${notes.join(", ")})`}`;
 }
 
+const describeUpdate = ({ name, from, to, level, releasedAt }: PackageUpdate): string =>
+  `${plainLine(name)} from ${plainLine(from)} to ${plainLine(to)} (${level} update, released ${releasedAt ?? "at an unknown time"})`;
+
 function describePackage(change: Job["package"]): string[] {
   if (change === undefined) {
     return [];
@@ -78,22 +81,35 @@ function describePackage(change: Job["package"]): string[] {
       `Vulnerable packages that are not direct: ${names}`,
     ];
   }
-  const { name, from, to, level, vulnerability, releasedAt } = change;
+  const made = "Tirion changed package.json; npm made package-lock.json from it in the container.";
+  if (change.kind === "group") {
+    return [
+      `Packages, all in this one pull request: ${change.packages.length}`,
+      ...change.packages.map((update) => `- ${describeUpdate(update)}${update.vulnerability === null ? "" : `, fixes a known vulnerability: ${update.vulnerability.severity}`}`),
+      made,
+    ];
+  }
+  const { vulnerability } = change;
   const advisories = vulnerability?.advisories.map((advisory) => `, ${plainLine(advisory)}`).join("") ?? "";
   return [
-    `Package: ${plainLine(name)} from ${plainLine(from)} to ${plainLine(to)} (${level} update, released ${releasedAt ?? "at an unknown time"})`,
+    `Package: ${describeUpdate(change)}`,
     `Known vulnerability fixed: ${vulnerability?.severity ?? "none"}${advisories}`,
-    "Tirion changed package.json; npm made package-lock.json from it in the container.",
+    made,
   ];
+}
+
+function describeReplaced({ number, url, because }: ReplacedPull): string {
+  const start = `Replaces pull request ${number} (${plainLine(url)}), which`;
+  return because === undefined
+    ? `${start} conflicted with the base branch. The work was done again from the latest base commit.`
+    : `${start} was outdated, because there is a newer version now. The work was done again from the latest base commit.`;
 }
 
 function describeJob({ id, title, file, rule, issues = [], package: change, replaces }: Job): string[] {
   const left = issues.length - MOST_ISSUES;
   return [
     `Job: ${plainLine(title)} (${id})`,
-    ...(replaces === undefined ? [] : [
-      `Replaces pull request ${replaces.number} (${plainLine(replaces.url)}), which conflicted with the base branch. The work was done again from the latest base commit.`,
-    ]),
+    ...(replaces === undefined ? [] : [describeReplaced(replaces)]),
     ...describePackage(change),
     ...(file === undefined ? [] : [`File: ${plainLine(file)}`]),
     ...(rule === undefined ? [] : [`Rule: ${plainLine(rule)}`]),

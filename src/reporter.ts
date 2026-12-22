@@ -17,7 +17,7 @@ Answer with the sentences only, without a title, a list or any Markdown.`;
 
 /** The facts for the reporter. The cost is left out, because the reporter's own question still changes it. */
 export function reporterData(facts: ReportFacts): string {
-  const { record, finished, open, parked, damaged, merged, rejected, secondTry, troubles, leftOut, rebuilds, flaky, debt, capReachedAt, stoppedBecause } = facts;
+  const { record, finished, open, parked, damaged, merged, rejected, secondTry, troubles, leftOut, rebuilds, splits, flaky, debt, capReachedAt, stoppedBecause } = facts;
   const short = (text: string): string => oneLine(text, 200);
   const ready = open.filter(isReady);
   return JSON.stringify({
@@ -36,7 +36,9 @@ export function reporterData(facts: ReportFacts): string {
     changesRejected: rejected.length,
     fixedOnTheSecondTry: secondTry.length,
     thingsThatWentWrong: troubles.length,
-    conflictingPullRequestsReplaced: rebuilds.filter(({ outcome }) => outcome === "replaced").length,
+    conflictingPullRequestsReplaced: rebuilds.filter(({ outcome, because }) => outcome === "replaced" && because === undefined).length,
+    outdatedPullRequestsReplaced: rebuilds.filter(({ outcome, because }) => outcome === "replaced" && because !== undefined).length,
+    groupsOfUpdatesSplitUp: splits.filter(({ outcome }) => outcome === "split").length,
     flakyTestCommands: flaky.failing.filter(({ passed }) => passed > 0).length,
     brokenTestCommands: flaky.failing.filter(({ passed }) => passed === 0).length,
     leftOut: (leftOut ?? []).reduce((sum, { names }) => sum + names.length, 0),

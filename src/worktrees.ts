@@ -1,4 +1,4 @@
-import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomic } from "./atomic-file.ts";
 import { changedFiles, forbiddenChange } from "./diff.ts";
@@ -37,9 +37,20 @@ export interface JobWorktrees extends Worktrees {
   open(jobId: string): Promise<JobWorktree>;
 }
 
+/** Removes worktrees that nobody needs any more. It never touches a branch. */
+export interface OldWorktrees {
+  /** Whether NightShift made and recorded a worktree for this job, and something of it is still there. */
+  hasOld(jobId: string): Promise<boolean>;
+  /** Removes it, or says why it was left as it is. It throws if it could not be removed. */
+  removeOld(jobId: string): Promise<{ left: string } | "removed">;
+}
+
 export function branchOf(jobId: string): string {
   return `nightshift/${jobId}`;
 }
+
+/** How many changed files are named as the reason to keep a worktree. */
+const MOST_NAMED = 3;
 
 interface Place {
   path: string;
@@ -183,8 +194,31 @@ function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: strin
   };
 }
 
+/**
+ * Why a worktree must stay: it holds work that is in no branch, or nobody can tell. Git is told where everything is, because
+ * the .git file in the worktree can be edited by whoever works there. Ignored files are no reason.
+ */
+async function whyKeep(git: Git, worktree: string, gitDir: string | undefined): Promise<string | undefined> {
+  if (gitDir === undefined) {
+    return "git does not know it as a worktree any more, so nobody can tell whether it holds uncommitted work";
+  }
+  if (await exists(path.join(gitDir, "locked"))) {
+    return "someone locked it with git";
+  }
+  const run = (args: string[]) => git(args, { cwd: worktree, env: { GIT_DIR: gitDir, GIT_WORK_TREE: worktree } });
+  const status = await run(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"]);
+  const changed = status.split("\0").filter((entry) => entry !== "");
+  if (changed.length > 0) {
+    const names = changed.slice(0, MOST_NAMED).map((entry) => entry.slice(3)).join(", ");
+    return `it holds uncommitted work: ${names}${changed.length > MOST_NAMED ? ` and ${changed.length - MOST_NAMED} more` : ""}`;
+  }
+  // Commits that are on no branch would be lost with the worktree.
+  const head = (await run(["rev-parse", "--symbolic-full-name", "HEAD"])).trim();
+  return head.startsWith("refs/heads/") ? undefined : "it is on no branch, so its commits could be lost";
+}
+
 /** Gives each job one worktree and one branch, and touches nothing else. */
-export function createWorktrees(options: WorktreeOptions): JobWorktrees {
+export function createWorktrees(options: WorktreeOptions): JobWorktrees & OldWorktrees {
   const { targetRepo, fetchBase } = options;
   const git = createGit(options.gitExecutable);
 
@@ -200,7 +234,44 @@ export function createWorktrees(options: WorktreeOptions): JobWorktrees {
     return { path: worktree, branch: branchOf(jobId), record: path.join(options.recordsFolder, `${jobId}.json`) };
   };
 
+  /**
+   * Where a worktree goes in one move once it was checked. What is in there needs no second check, so a crash in the middle
+   * of deleting it leaves nothing that looks like someone's work. No job id starts with a dot.
+   */
+  const trashOf = async (place: Place): Promise<string> => {
+    const trash = path.join(path.dirname(place.path), `.removing-${path.basename(place.path)}`);
+    await assertRealFolder(trash);
+    return trash;
+  };
+
   return {
+    async hasOld(jobId) {
+      const place = await placeOf(jobId);
+      return (await isOurs(place, targetRepo))
+        && ((await exists(place.path)) || (await exists(await trashOf(place))) || (await findGitDir(git, targetRepo, place.path)) !== undefined);
+    },
+    async removeOld(jobId) {
+      const place = await placeOf(jobId);
+      const trash = await trashOf(place);
+      if (!(await isOurs(place, targetRepo))) {
+        return { left: "NightShift did not make it" };
+      }
+      const gitDir = await findGitDir(git, targetRepo, place.path);
+      const remove = () => rm(trash, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      if (await exists(place.path)) {
+        const why = await whyKeep(git, place.path, gitDir);
+        if (why !== undefined) {
+          return { left: why };
+        }
+        await remove();
+        await rename(place.path, trash);
+      }
+      await remove();
+      if (gitDir !== undefined) {
+        await git(["worktree", "remove", "--force", "--force", place.path], { cwd: targetRepo });
+      }
+      return "removed";
+    },
     /** Nothing in the worktree is worth keeping yet, so a repeat simply makes it again. */
     async prepare(job: Job) {
       const place = await placeOf(job.id);

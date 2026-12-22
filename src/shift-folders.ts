@@ -11,7 +11,7 @@ export const FACTS_FILE = "facts.json";
 const VERSION = 1;
 
 /** Long texts that no page shows. */
-const NOT_SHOWN = new Set(["instructions", "summary", "worktreePath", "feedback"]);
+const NOT_SHOWN = new Set(["instructions", "summary", "worktreePath", "feedback", "earlierTry"]);
 
 /** The facts as they may be published. They are cleaned before anything is written from them, so that every page says the same. */
 export const publicFacts = (facts: ReportFacts): ReportFacts =>
@@ -58,8 +58,8 @@ export async function readEarlier(place: ReportPlace, name: string): Promise<Rep
   const [saved, entries] = [await readSaved(folder), await readLog(folder)];
   const lastSign = entries.findLast(({ jobId }) => jobId !== "reporter")?.time;
   if (saved !== undefined) {
-    // It may have been saved while the shift still ran.
-    return { ...saved, seenAt: (place.now?.() ?? new Date()).toISOString(), lastSign: lastSign ?? saved.lastSign };
+    // It may have been saved while the shift still ran, or before groups could be split up.
+    return { ...saved, splits: saved.splits ?? [], seenAt: (place.now?.() ?? new Date()).toISOString(), lastSign: lastSign ?? saved.lastSign };
   }
   return publicFacts(await collectFacts(place, recordFrom(name, entries[0]?.time ?? startIn(name)!, entries)));
 }
