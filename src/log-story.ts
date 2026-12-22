@@ -4,14 +4,29 @@ import type { LoggedEntry } from "./step-log.ts";
 import { count } from "./text.ts";
 
 const MINUTE_MS = 60_000;
-const LONGEST_GAP_MS = 15 * MINUTE_MS;
+/** The heartbeat writes every 10 minutes, so a longer silence means that something was wrong. */
+export const LONGEST_GAP_MS = 15 * MINUTE_MS;
 const REJECTED = "rejected: ";
 const STOPPED = "the shift stopped: ";
+
+/** What sort of trouble it was, from which the report tells what it means for a person. */
+export type TroubleKind =
+  | "crash" | "stopped" | "cut short" | "timeout" | "fixer" | "scout" | "job" | "damaged" | "unfinished" | "recheck" | "report"
+  | "no review" | "no brief" | "pause" | "gap" | "other";
 
 /** Something that the log shows, with the time of its line. The text may hold someone else's words. */
 export interface Event {
   time: string;
+  kind: TroubleKind;
   text: string;
+}
+
+/** A part of the night, from one line of the log to another. */
+export interface Span {
+  kind: "job" | "pause" | "restart" | "gap";
+  start: string;
+  end: string;
+  label: string;
 }
 
 export interface Rejection {
@@ -53,58 +68,84 @@ export function goneTime(entries: readonly LoggedEntry[]): number {
   return entries.filter(({ event }) => event === "restarted").reduce((sum, { data }) => sum + (amountOr(data?.["goneMs"]) ?? 0), 0);
 }
 
-/** How each pause went, from its own line to the next one that is no heartbeat. */
-function pausesIn(entries: readonly LoggedEntry[]): Event[] {
+/** Each pause, from its own line to the next one that is no heartbeat. */
+function pausesIn(entries: readonly LoggedEntry[]): { entry: LoggedEntry; end: LoggedEntry; isOpen: boolean }[] {
   const lines = entries.filter(({ event }) => event !== "heartbeat");
   return lines.flatMap((entry, index) => {
-    if (entry.event !== "paused") {
-      return [];
-    }
     const after = lines[index + 1];
-    const end = after ?? entries.at(-1)!;
-    const length = duration(timeOf(end) - timeOf(entry));
-    const isOpen = after === undefined ? ", with no line after it" : "";
-    return [{ time: entry.time, text: `pause of ${length}${isOpen} (${entry.jobId}, ${entry.step}): ${entry.detail ?? "no reason given"}` }];
+    return entry.event === "paused" ? [{ entry, end: after ?? entries.at(-1)!, isOpen: after === undefined }] : [];
   });
 }
 
-/** A restart already names its own gap. */
-function gapsIn(entries: readonly LoggedEntry[]): Event[] {
+function describePauses(entries: readonly LoggedEntry[]): Event[] {
+  return pausesIn(entries).map(({ entry, end, isOpen }) => {
+    const length = duration(timeOf(end) - timeOf(entry));
+    const note = isOpen ? ", with no line after it" : "";
+    return { time: entry.time, kind: "pause", text: `pause of ${length}${note} (${entry.jobId}, ${entry.step}): ${entry.detail ?? "no reason given"}` };
+  });
+}
+
+/** The long silences. A restart already names its own gap. */
+function gapsIn(entries: readonly LoggedEntry[]): { start: string; end: string; text: string }[] {
   return entries.flatMap((entry, index) => {
     const before = entries[index - 1];
     if (before === undefined || entry.event === "restarted") {
       return [];
     }
     const gap = timeOf(entry) - timeOf(before);
-    return gap > LONGEST_GAP_MS ? [{ time: before.time, text: `nothing was logged for ${duration(gap)}` }] : [];
+    return gap > LONGEST_GAP_MS ? [{ start: before.time, end: entry.time, text: `nothing was logged for ${duration(gap)}` }] : [];
   });
 }
 
-function describeFailure({ jobId, step, event, detail = "no reason given" }: LoggedEntry): string | undefined {
+/** How the shift's own failures start, as `shift.ts` and `cli.ts` write them. */
+const SHIFT_FAILURES: [string, TroubleKind][] = [
+  [STOPPED, "stopped"],
+  ["job ", "job"],
+  ["the debt scout", "scout"],
+  ["the dependency scout", "scout"],
+  ["fetching the base branch", "scout"],
+  ["the pull request recheck", "recheck"],
+  ["the report", "report"],
+];
+
+function kindOfFailure({ jobId, detail = "" }: LoggedEntry): TroubleKind {
+  if (detail.includes("its saved state cannot be read")) {
+    return "damaged";
+  }
+  if (jobId === "scout" || jobId === "dependency-scout") {
+    return "scout";
+  }
+  return (jobId === "shift" ? SHIFT_FAILURES.find(([start]) => detail.startsWith(start))?.[1] : undefined) ?? "other";
+}
+
+function describeFailure(entry: LoggedEntry): Omit<Event, "time"> | undefined {
+  const { jobId, step, event, detail = "no reason given" } = entry;
   if (event === "restarted") {
-    return `crash or stop: ${detail}`;
+    return { kind: "crash", text: `crash or stop: ${detail}` };
   }
   if (event === "unfinished") {
-    return jobId === "shift" ? `stopped by the end time or the cap: ${detail}` : undefined;
+    return jobId === "shift" ? { kind: "cut short", text: `stopped by the end time or the cap: ${detail}` } : undefined;
   }
   if (event === "timeout") {
-    return `${jobId}: ${detail}`;
+    return { kind: "timeout", text: `${jobId}: ${detail}` };
   }
   if (event !== "failed") {
     return undefined;
   }
   if (["shift", "foreman", "scout", "dependency-scout", "rebuild", "flaky-tests"].includes(jobId)) {
-    return jobId === "shift" ? detail : `${jobId}: ${detail}`;
+    return { kind: kindOfFailure(entry), text: jobId === "shift" ? detail : `${jobId}: ${detail}` };
   }
   // The shift itself reports a job that stopped. These two agents fail without stopping one.
-  return detail.startsWith("no review: ") || detail.startsWith("no brief") ? `${jobId}, ${step}: ${detail}` : undefined;
+  const silent = ([["no review: ", "no review"], ["no brief", "no brief"]] as const).find(([start]) => detail.startsWith(start));
+  return silent && { kind: silent[1], text: `${jobId}, ${step}: ${detail}` };
 }
 
 /** The Tirion runs that ended badly, which are no verdict about a change. */
 function badRunsIn(entries: readonly LoggedEntry[]): Event[] {
   return entries.filter(({ event, detail }) => event === "tirion" && detail !== "success" && detail !== "temporary").map(({ time, jobId, attempt, detail, data }) => {
-    const end = data?.["timedOut"] === true || data?.["exitCode"] === 143 ? "timeout" : `ended as "${detail ?? "unknown"}"`;
-    return { time, text: `${jobId}, try ${attempt}: the fixer's run: ${end}` };
+    const isTimeout = data?.["timedOut"] === true || data?.["exitCode"] === 143;
+    const end = isTimeout ? "timeout" : `ended as "${detail ?? "unknown"}"`;
+    return { time, kind: isTimeout ? "timeout" : "fixer", text: `${jobId}, try ${attempt}: the fixer's run: ${end}` };
   });
 }
 
@@ -112,11 +153,52 @@ function badRunsIn(entries: readonly LoggedEntry[]): Event[] {
 export function troublesIn(all: readonly LoggedEntry[]): Event[] {
   const entries = all.filter(({ jobId }) => jobId !== "reporter");
   const failures = entries.flatMap((entry) => {
-    const text = describeFailure(entry);
-    return text === undefined ? [] : [{ time: entry.time, text }];
+    const failure = describeFailure(entry);
+    return failure === undefined ? [] : [{ time: entry.time, ...failure }];
   });
-  return [...failures, ...badRunsIn(entries), ...pausesIn(entries), ...gapsIn(entries)]
+  const gaps = gapsIn(entries).map(({ start, text }): Event => ({ time: start, kind: "gap", text }));
+  return [...failures, ...badRunsIn(entries), ...describePauses(entries), ...gaps]
     .toSorted((one, other) => Date.parse(one.time) - Date.parse(other.time));
+}
+
+const isJobLine = ({ jobId, step, detail }: LoggedEntry): boolean => jobId === "shift" && step === "shift" && detail?.startsWith("job ") === true;
+
+function jobSpans(entries: readonly LoggedEntry[]): Span[] {
+  const spans: Span[] = [];
+  let open: LoggedEntry | undefined;
+  const close = (end: LoggedEntry, how: string): void => {
+    if (open !== undefined) {
+      spans.push({ kind: "job", start: open.time, end: end.time, label: `${open.detail!} (${how})` });
+    }
+    open = undefined;
+  };
+  entries.forEach((entry, index) => {
+    if (entry.event === "restarted") {
+      close(entries[index - 1] ?? entry, "cut off");
+    } else if (isJobLine(entry) && entry.event === "started") {
+      open = entry;
+    } else if (isJobLine(entry)) {
+      close(entry, entry.event);
+    }
+  });
+  if (open !== undefined) {
+    close(entries.at(-1)!, "no end in the log");
+  }
+  return spans;
+}
+
+/** The night in parts, by the time they started: the jobs, and when nothing went on. */
+export function timelineIn(all: readonly LoggedEntry[]): Span[] {
+  const entries = all.filter(({ jobId }) => jobId !== "reporter");
+  const pauses = pausesIn(entries).map(({ entry, end }): Span => ({
+    kind: "pause", start: entry.time, end: end.time, label: `pause: ${entry.detail ?? "no reason given"}`,
+  }));
+  const restarts = entries.filter(({ event }) => event === "restarted").map(({ time, data, detail }): Span => {
+    const start = new Date(Date.parse(time) - (amountOr(data?.["goneMs"]) ?? 0)).toISOString();
+    return { kind: "restart", start, end: time, label: detail ?? "started again" };
+  });
+  const gaps = gapsIn(entries).map(({ start, end, text }): Span => ({ kind: "gap", start, end, label: text }));
+  return [...jobSpans(entries), ...pauses, ...restarts, ...gaps].toSorted((one, other) => Date.parse(one.start) - Date.parse(other.start));
 }
 
 /** Why the shift stopped early, or undefined. A restart after it makes it history. */
@@ -224,7 +306,7 @@ export function jobTime(entries: readonly LoggedEntry[]): number {
       total += timeOf(entries[index - 1] ?? entry) - start;
       start = undefined;
     }
-    if (entry.jobId !== "shift" || entry.step !== "shift" || entry.detail?.startsWith("job ") !== true) {
+    if (!isJobLine(entry)) {
       return;
     }
     if (entry.event === "started") {

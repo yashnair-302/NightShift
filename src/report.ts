@@ -1,32 +1,30 @@
 import type { CommandCount } from "./flaky-check.ts";
 import type { Job } from "./job.ts";
+import { localTime, zoneOf } from "./local-time.ts";
 import { duration, type DebtCount } from "./log-story.ts";
-import { isReady, type FinishedJob, type OpenPull, type ReportFacts } from "./report-facts.ts";
+import { needsDecision, type FinishedJob, type OpenPull, type ReportFacts } from "./report-facts.ts";
+import { describeFailing, describeFlaky, describeRebuild, fixedByOpen, GROUPS, headline, pullsIn, stepsToTake } from "./sentences.ts";
 import { describeSpent, dollars } from "./spending.ts";
-import { codeBlock, count, plainLine, safeWords } from "./text.ts";
+import { codeBlock, count, safeWords } from "./text.ts";
+import { DECISION, LONGEST_PARK_REASON, meaningOf } from "./went-wrong.ts";
 
 const MOST_LINES = 15;
 const MOST_NAMES = 5;
 const LONGEST_TITLE = 120;
 const LONGEST_REASON = 220;
+/** Our own sentences hold short pieces of someone else's words, which are cut already. */
+const LONGEST_SENTENCE = 4_000;
 const MOST_FAILING = 5;
-const MOST_OUTPUT_LINES = 15;
 
 /** What became of the reporter's paragraph. */
 export type Paragraph = { text: string } | { why: string };
 
-const two = (value: number): string => String(value).padStart(2, "0");
+/** A sentence of `sentences.ts` as Markdown, in which nothing from outside works as a mark, a mention or a link. */
+export const sentence = (text: string): string => safeWords(text, LONGEST_SENTENCE);
 
-/** Local time, as in "2026-12-22 22:00". */
-export function localTime(time: string): string {
-  const date = new Date(time);
-  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
-}
-
-function zoneOf(time: string): string {
-  const minutes = -new Date(time).getTimezoneOffset();
-  const size = Math.abs(minutes);
-  return `UTC${minutes < 0 ? "-" : "+"}${two(Math.floor(size / 60))}:${two(size % 60)}`;
+/** Items 1 and 2 of the page, which `report.md` and the issue start with. */
+export function writeAnswer(facts: ReportFacts): string[] {
+  return [`**${sentence(headline(facts))}**`, "", "## What to do now", "", ...stepsToTake(facts).map((step, index) => `${index + 1}. ${sentence(step)}`)];
 }
 
 const reasonText = (reason: string): string => safeWords(reason, LONGEST_REASON);
@@ -65,10 +63,12 @@ function glance(facts: ReportFacts): string[] {
   const { record, ranMs, finished, open, parked, merged, decided, spent, capReachedAt, isCapAssumed } = facts;
   const waiting = open.filter(({ isFromEarlierNight }) => !isFromEarlierNight).length;
   const earlier = open.length - waiting;
+  const decisions = parked.filter(needsDecision).length;
   return bullets([
     `Start: ${localTime(record.start)}. End: ${describeEnd(facts)}. Planned end: ${localTime(record.end)}. Times are local (${zoneOf(record.start)}).`,
     `It ran for ${duration(ranMs)}.`,
-    `${count(finished.length, "job")} done: ${waiting} waiting for you, ${parked.length} parked, ${merged.length} merged by the crew${
+    `${count(finished.length, "job")} done: ${waiting} waiting for you, ${parked.length} parked${
+      decisions === 0 ? "" : ` (${decisions} of them ${decisions === 1 ? "needs" : "need"} your decision)`}, ${merged.length} merged by the crew${
       decided.length === 0 ? "" : `, ${decided.length} already decided by a person`}.${
       earlier === 0 ? "" : ` From earlier nights, ${count(earlier, "pull request")} may still wait for you.`}`,
     `The models cost ${describeSpent(spent)}.`,
@@ -82,7 +82,11 @@ function describeOpen({ job, link, reasons, isFromEarlierNight }: OpenPull): str
   return `${describeJob(job, link)}${isFromEarlierNight ? ", from an earlier night" : ""}${why}`;
 }
 
-function needsYou({ open, parked, damaged, recheckedAt }: ReportFacts): string[] {
+const describeParked = ({ state }: FinishedJob): string =>
+  `${describeJob(state.job, null)}: ${safeWords(state.parkReason ?? "no reason was saved", LONGEST_PARK_REASON)}`;
+
+function needsYou(facts: ReportFacts): string[] {
+  const { open, parked, damaged, recheckedAt } = facts;
   if (open.length + parked.length + damaged.length === 0) {
     return ["Nothing needs you."];
   }
@@ -91,16 +95,17 @@ function needsYou({ open, parked, damaged, recheckedAt }: ReportFacts): string[]
     ...(open.length === 0 ? [] : [
       recheckedAt === null ? "The pull requests were not checked again at the end." : `The pull requests were checked again at ${localTime(recheckedAt)}.`, "",
     ]),
-    ...group("Ready to merge", open.filter(isReady).map(describeOpen)),
-    ...group("Look first", open.filter((pull) => !isReady(pull)).map(describeOpen)),
-    ...group("Parked without a pull request", parked.map(({ state }) => `${describeJob(state.job, null)}: ${reasonText(state.parkReason ?? "no reason was saved")}`)),
+    ...GROUPS.flatMap(({ group: one, name }) => group(name, pullsIn(facts, one).map(describeOpen))),
+    ...group("Needs your decision, without a pull request", parked.filter(needsDecision).map((one) => `${describeParked(one)} *${DECISION.act}*`)),
+    ...group("Parked without a pull request", parked.filter((one) => !needsDecision(one)).map(describeParked)),
     ...group("Held back, with a file that cannot be read", damaged.map(({ jobId, reason }) => `\`${safeWords(jobId, LONGEST_TITLE)}\`: ${reasonText(reason)}`)),
   ].slice(0, -1);
 }
 
 function mergeOrder({ open, mergeOrder: tries }: ReportFacts): string[] {
-  const lines = open.map(({ job, link }, index) => {
-    const { result, problem } = tries[index]!;
+  // Those that can be closed come last in `open` and were not tried.
+  const lines = tries.map(({ result, problem }, index) => {
+    const { job, link } = open[index]!;
     const note = problem === null ? "" : `, because ${reasonText(problem)}`;
     return `${index + 1}. ${describeJob(job, link)}: ${result === "clean" ? "no conflict" : result}${note}`;
   });
@@ -120,59 +125,42 @@ function describeSecondTry({ state, link }: FinishedJob): string {
 const known = (value: number | null | undefined): string => (value === null || value === undefined ? "not known" : String(value));
 const timeOf = (debt: DebtCount | undefined): string => (debt === undefined ? "not read" : localTime(debt.time));
 
-/** What the open pull requests fix, as their jobs say. */
-export function fixedByOpen(open: readonly OpenPull[]): { issues: number; packages: number } {
-  const vulnerable = ({ package: change }: Job): number => {
-    if (change?.kind === "lockfile") {
-      return change.packages.length;
-    }
-    return change === undefined || change.vulnerability === null ? 0 : 1;
-  };
-  const counted = open.filter(({ isRebuilt }) => !isRebuilt);
-  return {
-    issues: counted.reduce((sum, { job }) => sum + (job.issues?.length ?? 0), 0),
-    packages: counted.reduce((sum, { job }) => sum + vulnerable(job), 0),
-  };
-}
-
 /** One line for each conflicting pull request. */
-function describeRebuilds({ rebuilds }: ReportFacts): string[] {
-  return rebuilds.map(({ outcome, number, newJobId, newNumber, why, title, link, newLink }) => {
-    const texts = {
-      planned: `**rebuilt** as job \`${newJobId}\`, which has not finished, so this one stays open`,
-      replaced: `**replaced** by [pull request ${newNumber}](${newLink}) and closed`,
-      kept: `**rebuilt** as job \`${newJobId}\`, but this one stays open: ${reasonText(why ?? "")}`,
-      fixed: "**already fixed**: the scouts no longer find its work, so you can close it",
-      left: `**not possible**: ${reasonText(why ?? "")}`,
-    };
-    return `- [pull request ${number}](${link}) ${safeWords(title, LONGEST_TITLE)}: ${texts[outcome]}`;
+function writeRebuilds({ rebuilds }: ReportFacts): string[] {
+  return rebuilds.map((rebuild) => {
+    const { word, before, job, pull, after } = describeRebuild(rebuild);
+    const name = job === undefined ? "" : `\`${job}\``;
+    const newer = pull === undefined ? "" : `[pull request ${pull.number}](${pull.link})`;
+    // `sentence` would drop the spaces at the edges, which are our own.
+    const end = after.startsWith(" ") ? ` ${sentence(after)}` : sentence(after);
+    return `- [pull request ${rebuild.number}](${rebuild.link}) ${safeWords(rebuild.title, LONGEST_TITLE)}: **${word}**${before}${name}${newer}${end}`;
   });
 }
 
-function describeFailing({ command, commit, passed, failed, failures }: CommandCount): string[] {
-  const kind = passed > 0 ? "is **flaky**" : "is **broken**, because it never passed";
-  const output = (failures.at(-1)?.text ?? "(no output was saved)").split("\n");
-  const end = output.length > MOST_OUTPUT_LINES ? [output[0]!, "[...]", ...output.slice(-MOST_OUTPUT_LINES)] : output;
+function writeFailing(failing: CommandCount): string[] {
+  const { command, word, after, output } = describeFailing(failing);
+  return ["", `${sentence(command)} is **${word}**${after}`, "", codeBlock(output)];
+}
+
+function writeFlaky({ flaky }: ReportFacts): string[] {
+  const failing = flaky.whyNone === null ? flaky.failing : [];
+  const left = failing.length - MOST_FAILING;
   return [
-    "",
-    `${safeWords(command.join(" "), LONGEST_TITLE)} ${kind}: on base commit ${commit.slice(0, 10)} it passed ${count(passed, "time")} and failed ${count(failed, "time")}, counted over all shifts. The end of its latest failure:`,
-    "",
-    codeBlock(end.map((line) => plainLine(line)).join("\n")),
+    sentence(describeFlaky(flaky)),
+    ...failing.slice(0, MOST_FAILING).flatMap(writeFailing),
+    ...(left > 0 ? ["", `And ${count(left, "more command")} that failed.`] : []),
   ];
 }
 
-function describeFlaky({ flaky }: ReportFacts): string[] {
-  const { checks, commits, failing, whyNone, lost } = flaky;
-  if (whyNone !== null) {
-    return [`No flaky test check ran to its end: ${safeWords(whyNone, 600)}.`];
+function writeLeftOut({ leftOut }: ReportFacts): string[] {
+  if (leftOut === null) {
+    return ["What was left out is not known for this shift."];
   }
-  const noResult = lost === 0 ? "" : ` ${count(lost, "more check")} gave no result.`;
-  const runs = `The same tests ran again ${count(checks, "time")} on ${count(commits, "unchanged base commit")}, while there was nothing else to do. These are repeated runs and not jobs.${noResult}`;
-  if (failing.length === 0) {
-    return [`${runs} Every test command passed each time.`];
-  }
-  const left = failing.length - MOST_FAILING;
-  return [runs, ...failing.slice(0, MOST_FAILING).flatMap(describeFailing), ...(left > 0 ? ["", `And ${count(left, "more command")} that failed.`] : [])];
+  return leftOut.length === 0 ? ["Nothing was left out."] : bullets(leftOut.map(({ reason, names }) => {
+    const left = names.length - MOST_NAMES;
+    const shown = names.slice(0, MOST_NAMES).map((name) => safeWords(name, LONGEST_TITLE)).join(", ");
+    return `${names.length}: ${reasonText(reason)} (${shown}${left > 0 ? ` and ${left} more` : ""})`;
+  }));
 }
 
 function numbers({ debt, open, roles, finished, jobMs }: ReportFacts): string[] {
@@ -208,7 +196,7 @@ function describeParagraph(paragraph: Paragraph): string[] {
 
 /** The whole report as Markdown. */
 export function writeMarkdown(facts: ReportFacts, paragraph: Paragraph): string {
-  const { open, merged, decided, rejected, secondTry, troubles, leftOut } = facts;
+  const { open, merged, decided, rejected, secondTry, troubles } = facts;
   const mergedLines = [
     ...merged.map(({ state, link }) => `${describeJob(state.job, link)}: ${reasonText(state.undo ?? "how to undo it was not saved")}`),
     ...decided.map(({ job, link, how }) => `${describeJob(job, link)}: ${how} by a person`),
@@ -218,21 +206,22 @@ export function writeMarkdown(facts: ReportFacts, paragraph: Paragraph): string 
     ["Needs you", needsYou(facts)],
     ["Merge in this order", open.length === 0 ? [] : mergeOrder(facts)],
     [merged.length === 0 && decided.length > 0 ? "Decided by a person" : "Merged", bullets(mergedLines)],
-    ["Rebuilt pull requests", foldRest(describeRebuilds(facts))],
+    ["Rebuilt pull requests", foldRest(writeRebuilds(facts))],
     ["Rejected", rejected.length === 0 ? ["No change was refused by a rule in code or by the Skeptic."] : bullets(rejected.map(({ jobId, title, attempt, by, reason }) =>
       `${safeWords(title, LONGEST_TITLE)} (\`${jobId}\`), try ${attempt}, by ${by}: ${reasonText(reason)}`))],
     ["Fixed on the second try", secondTry.length === 0 ? ["None."] : bullets(secondTry.map(describeSecondTry))],
-    ["Went wrong", troubles.length === 0 ? ["Nothing went wrong."] : bullets(troubles.map(({ time, text }) => `${localTime(time)}: ${reasonText(text)}`))],
-    ["Flaky tests", describeFlaky(facts)],
-    ["Left out", leftOut.length === 0 ? ["Nothing was left out."] : bullets(leftOut.map(({ reason, names }) => {
-      const left = names.length - MOST_NAMES;
-      const shown = names.slice(0, MOST_NAMES).map((name) => safeWords(name, LONGEST_TITLE)).join(", ");
-      return `${names.length}: ${reasonText(reason)} (${shown}${left > 0 ? ` and ${left} more` : ""})`;
+    ["Went wrong", troubles.length === 0 ? ["Nothing went wrong."] : bullets(troubles.map(({ time, kind, text }) => {
+      const { means, act } = meaningOf(kind);
+      return `${localTime(time)}: ${reasonText(text)}. *${means} ${act}*`;
     }))],
+    ["Flaky tests", writeFlaky(facts)],
+    ["Left out", writeLeftOut(facts)],
     ["Numbers", numbers(facts)],
   ];
   return [
     `# NightShift report, ${localTime(facts.record.start)}`,
+    "",
+    ...writeAnswer(facts),
     "",
     ...describeParagraph(paragraph),
     ...sections.filter(([, lines]) => lines.length > 0).flatMap(([name, lines]) => ["", `## ${name}`, "", ...lines]),

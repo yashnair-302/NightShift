@@ -1,4 +1,4 @@
-import { MAX_ATTEMPTS, type FirstFailure, type JobState, type StepName } from "./job.ts";
+import { MAX_ATTEMPTS, PERSON_DECIDES, type FirstFailure, type JobState, type StepName } from "./job.ts";
 import type { Change, Parked, Ports, Verdict } from "./ports.ts";
 
 export type Step = (state: JobState) => Promise<JobState>;
@@ -74,7 +74,7 @@ export function createSteps(ports: Ports): Record<StepName, Step> {
       : null;
     const firstFailure: FirstFailure = { reason, commit, brief, secondTry: null };
     if (brief?.needsPerson) {
-      const parkReason = `the babysitter, an AI model, says that a person must decide: ${brief.cause}`;
+      const parkReason = `${PERSON_DECIDES}${brief.cause}`;
       return { ...withVerdict(state, { passed: false, reason: parkReason, isFinal: true }), canRetry: false, firstFailure };
     }
     return { ...state, canRetry: true, attempt: attempt + 1, firstFailure };

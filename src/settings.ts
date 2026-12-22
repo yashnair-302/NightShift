@@ -51,6 +51,8 @@ export interface Settings {
   maxMergeLines: number;
   /** While this is false, the crew never merges anything. */
   autoMerge: boolean;
+  /** Whether each shift opens one issue with its report in the fork. A file without it means false. */
+  reportIssue: boolean;
 }
 
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -138,6 +140,7 @@ const CHECKS: Record<keyof Settings, Check> = {
   maxMergeFiles: wholeNumber,
   maxMergeLines: wholeNumber,
   autoMerge: yesOrNo,
+  reportIssue: yesOrNo,
 };
 
 function problemsInFields(values: Record<string, unknown>): string[] {
@@ -223,7 +226,8 @@ function refuse(file: string, problems: readonly string[]): void {
 
 /** Reads and checks the settings, and reports every problem it finds at once. */
 export async function loadSettings(file: string): Promise<Settings> {
-  const values = await readObject(file);
+  // Settings files from before this setting existed stay good.
+  const values = { reportIssue: false, ...(await readObject(file)) };
   refuse(file, problemsInFields(values));
   const settings = values as unknown as Settings;
   const gitTrouble = await gitProblem(settings);

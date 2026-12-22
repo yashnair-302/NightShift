@@ -40,6 +40,8 @@ export interface FakeGitHub {
   moveHeadOnMerge?: boolean;
   /** The texts of the comments, by the number of the pull request. */
   comments?: Record<string, string[]>;
+  /** The repo's issues, apart from pull requests. */
+  issues?: { number: number; state: string; user: { login: string }; title: string; body: string }[];
   /** Works out with real git whether an open pull request conflicts, instead of using its `mergeable`. */
   realConflicts?: boolean;
   /** Never end, once, at this moment. */
@@ -164,6 +166,16 @@ async function answer(method: string, address: string, stdin: string): Promise<u
       await (pull.state === "closed" ? hangAt("after close") : undefined);
     }
     return withHead(pull);
+  }
+  if (route === `${inRepo}/issues`) {
+    const issues = state.issues ?? [];
+    if (method === "GET") {
+      return issues;
+    }
+    const issue = { number: 100 + issues.length, state: "open", user: { login: state.login }, ...(JSON.parse(stdin) as { title: string; body: string }) };
+    state.issues = [...issues, issue];
+    save();
+    return issue;
   }
   if (route.startsWith(`${inRepo}/issues/`) && route.endsWith("/comments")) {
     const number = route.split("/").at(-2)!;

@@ -6,6 +6,8 @@ An overnight maintenance crew for one repository. It will fix technical debt, up
 
 Waiting for a paused container and the install of packages that do not fit the base branch were each tried once with the real container on December 22, outside a shift, and worked. **These other parts have only been tested with stand-ins so far**, never in a real shift: waiting for a container that is stopped or does not answer, the lock on the state folder, going on with a damaged or locked file, new jobs for finished work, asking again after a refused answer, assumed costs at the cap, noticing a new commit between two jobs, and the second run of tests that ran out of time. Only the lock was also tested with real processes on Windows; on Linux and macOS it has not been tried.
 
+**The pages `report.html` and `index.html`, the `dashboard` command and the report as a GitHub issue have also only been tested with stand-ins so far**, with made-up nights and with saved files of an earlier version, apart from one try: on December 22 the `dashboard` command wrote the pages of two real shifts once, from a copy of their files, and they looked right. No page has been written at the end of a real shift yet, and no real issue was ever opened.
+
 On December 22 the real Skeptic was tried on 8 changes: 4 real ones, of which it approved 3 and sent 1 to a person, and 4 planted bad ones, which were all refused, 2 by the rules in code and 2 by the agent. One complete live job also ran with the Skeptic that day: the first attempt was lost to a refused shell command, the second passed the tests, the Skeptic and the quality gate, and its pull request waits for a person.
 
 Also on December 22 a real shift of 38 minutes ran 17 jobs with the dependency scout, the foreman and the queue: 16 pull requests with passed tests and gate, one update refused by the change policy, nothing merged. This was before the Skeptic existed.
@@ -26,9 +28,10 @@ node dist/main.js settings.json jobs/<job id>.json
 node dist/main.js babysit settings.json
 node dist/main.js shift settings.json --until 06:00
 node dist/main.js report settings.json
+node dist/main.js dashboard settings.json
 ```
 
-The first `main.js` command finds jobs, the second runs one, the third looks at the pull requests that are waiting, the fourth runs a whole night (see [The shift](#the-shift)), and the fifth writes the latest shift's report again (see [The morning report](#the-morning-report)).
+The first `main.js` command finds jobs, the second runs one, the third looks at the pull requests that are waiting, the fourth runs a whole night (see [The shift](#the-shift)), the fifth writes the latest shift's report again (see [The morning report](#the-morning-report)), and the sixth writes the pages of all shifts again (see [The pages](#the-pages)).
 
 Without a job file, it only resumes unfinished jobs. The exit code is 0 when every job finished, 1 when one did not, and 2 when something needs you, such as a wrong setting or a missing sign-in.
 
@@ -63,6 +66,7 @@ Copy `settings.example.json` to `settings.json` (git ignores it) and fill it in:
 | `maxShiftUsd` | Spending cap of one shift in US dollars, an estimate at list prices (see [The spending cap](#the-spending-cap)) |
 | `maxMergeFiles`, `maxMergeLines` | Largest change that may merge by itself. Added and removed lines both count |
 | `autoMerge` | `false`: the crew never merges. It is read again right before each merge |
+| `reportIssue` | `true`: each shift opens one GitHub issue with its report in the fork (see [The report as a GitHub issue](#the-report-as-a-github-issue)). A settings file without it means `false` |
 
 Before a run, NightShift checks that `gh` is signed in as the owner of the fork and may push, that the fork is not archived and its default branch is `baseBranch`, that the target's `origin` is exactly the fork, and that the container is running. `gh`, git and Docker get no variable that starts with `GH_`, `GITHUB_`, `SONAR`, `ANTHROPIC` or `CLAUDE`; `gh` uses its own saved login.
 
@@ -144,7 +148,7 @@ node dist/main.js shift settings.json --until 2026-12-23T06:00
 `--until` takes the next time the clock shows `HH:MM`, or a full date and time.
 
 - It checks the setup once, then runs both scouts, the foreman and the jobs, one at a time.
-- Only one `shift` or single job run works with a state folder at a time. A second one ends at once with exit code 2 and changes no file. The lock is a named pipe on Windows and a socket elsewhere, so it ends with the process: after a crash or a power cut, the next start works right away. `report`, `scout` and `babysit` need no lock and work while a shift runs.
+- Only one `shift` or single job run works with a state folder at a time. A second one ends at once with exit code 2 and changes no file. The lock is a named pipe on Windows and a socket elsewhere, so it ends with the process: after a crash or a power cut, the next start works right away. `report`, `dashboard`, `scout` and `babysit` need no lock and work while a shift runs. Only for a missing GitHub issue does `report` take it, and it leaves the issue alone if a shift has it.
 - When the queue is empty, after a merge, and when a quick look between two jobs finds a new commit on the base branch, it runs the scouts again. A look that fails changes nothing. If SonarQube has not scanned the latest base commit yet, the debt scout tries again after each job and each wait. If there is still nothing to do, it waits `idleWaitSeconds` and looks again.
 - A scout that fails keeps its last list for the same base commit, and the failure is logged. A job that stops with an error is skipped, and queued again after the next wait.
 - It starts no new job after the end time; a job that is running then may finish. At the end it runs the pull request recheck of `babysit`.
@@ -161,7 +165,7 @@ node dist/main.js shift settings.json --until 2026-12-23T06:00
 
 After a crash, start `shift` with the same end time, best written as a full date and time. It continues the same shift, with the same folder, start and spending, and logs how long it was gone. If the earlier shift finished or had another end time, a new one starts.
 
-The log and the report may be published, so the home folder is written as `~` in both.
+The log, the report, the pages and `facts.json` may be published, so the home folder is written as `~` in all of them.
 
 ### Conflicting pull requests
 
@@ -209,26 +213,53 @@ The Claude plan is not billed per request, so every cost here is **an estimate a
 
 ## The morning report
 
-Every shift ends with `report.md` in its folder, also when a setup problem stops it. `node dist/main.js report settings.json` writes it again from the files on disk, also after a crash. That asks no model and no service.
+Every shift ends with `report.md` in its folder, also when a setup problem stops it. `node dist/main.js report settings.json` writes it again from the files on disk, also after a crash. That asks no model, and GitHub only if `reportIssue` is `true` and a finished shift may lack its issue.
 
 | Section | What it says |
 |---|---|
+| (the first line) | The answer in one sentence: how many changes are ready, need a look, should wait or can be closed, how many jobs without a pull request need your decision, and what was merged. A shift that stopped early or still runs says that first |
+| What to do now | At most five steps, in the order in which they work |
 | At a glance | Start, end, time run, jobs and the estimated cost |
-| Needs you | Open pull requests, as "ready to merge" or "look first" with the reasons, then the parked jobs and those whose saved state cannot be read |
+| Needs you | Open pull requests in four groups with the reasons, then the jobs without a pull request that need your decision, the other parked jobs, and those whose saved state cannot be read |
 | Merge in this order | The open pull requests, the ones ready to merge first and vulnerable packages first in each group, and which ones conflict |
 | Merged | What was merged, and how to undo it |
 | Rebuilt pull requests | One line for each one that conflicted: rebuilt, replaced, already fixed, or not possible and why. Left out if there was none |
 | Rejected | What the rules in code and the Skeptic refused, and why |
 | Fixed on the second try | What failed first, its likely cause, and the result |
-| Went wrong | Crashes, pauses, timeouts, failures, and gaps of more than 15 minutes in the log |
+| Went wrong | Crashes, pauses, timeouts, failures, and gaps of more than 15 minutes in the log, each with what it means and whether you must do something |
 | Flaky tests | How often the same tests ran again, which command was flaky or broken and the end of one failure, or why no check ran |
 | Left out | Skipped and held back work, and finished work that is not done again, by reason |
 | Numbers | Issues and vulnerable packages at the start and the end, tokens and estimated cost per role, time per job |
 
-- "Ready to merge" means that the tests and the gate passed, the Skeptic approved exactly this commit, code found no fact for a person, there is no conflict, and the pull request still holds the commit that the crew checked. Everything else is "look first".
+- "Ready to merge" means that the tests and the gate passed, the Skeptic approved exactly this commit, code found no fact for a person, there is no conflict, and the pull request still holds the commit that the crew checked.
+- "Do not merge yet" means that something is known to be wrong: a conflict, failed tests, a failed gate or check, or a rejection by the Skeptic. "Can be closed" means that the scouts no longer find its work, or that a newer pull request that is ready does it again. Everything else is "look first", also what is only not known.
 - The merge order is tried with `git merge-tree` in the target repo. No branch and no worktree changes.
+- A parked job without a pull request needs your decision if the babysitter, an AI model, said that a person must decide. The report then gives its whole reason and the choice: make the change by hand, or leave it. Any other parked job was only given up.
 - What is not known is called that.
 - Code writes everything except one short paragraph at the top, by the reporter, an AI model without tools. Code drops it if it is too long or holds a number, job id or link that is not in the facts. The reporter is asked once; if there is no paragraph, the report says why.
+
+### The pages
+
+Together with `report.md`, every shift writes `report.html` in its folder and `runs/index.html`, the list of all shifts with the newest first. Double-click one to open it. They work offline: no server, no script, and nothing from outside. Links go only to GitHub, SonarQube Cloud and the other pages.
+
+- A shift's page shows the answer, a row of numbers that lead to their sections, the steps, one card for each open pull request, what went wrong, the night as a timeline, the numbers before and after, what was left out, and a short glossary.
+- The cards are in the merge order and carry their number in it. Each names what changes and why, what to do, the four checks, and on one line the size and what could go wrong as far as code knows; the rest is under "Details". The first 5 of each group are shown and the others are folded. How to undo a merge is said once above them. The order is the one of "Merge in this order" in `report.md`.
+- The files cannot prove that a shift still runs. If its log is silent for more than 15 minutes, the page says that it was probably cut off.
+- `report.md`, the pages and the issue are written from the same facts and the same sentences. These facts are saved as `facts.json` in the shift's folder, so that its page can be made again when the state folder has moved on.
+- `node dist/main.js dashboard settings.json` writes the pages of all shifts again and prints the path of `index.html`. It asks no model and no service. The exit code is 1 if a page could not be written.
+- A shift from before there was a `facts.json` gets its page from its log and the jobs that are still in `state/`. What these do not tell is called "not known". An earlier shift's page shows its pull requests as that shift saw them last.
+- Text from outside, such as titles, test output and the words of the models, is escaped in one place, and each page has a policy that forbids scripts and requests.
+- A page that cannot be written is logged as failed. The shift and `report.md` go on.
+
+### The report as a GitHub issue
+
+With `reportIssue` set to `true`, the end of a shift opens one issue in the fork, titled "NightShift report, <date and time>", with the answer, the steps, the pull requests and what went wrong. **In a public repo, everyone can read this issue.**
+
+- There is one issue per shift. NightShift finds its own by an invisible mark in the first line and by its author, and looks before every try, also after a crash.
+- A shift that stops early opens its issue then. If the same shift goes on later, it updates that issue while it is open. No other issue is ever edited, and none is closed.
+- If a shift died after its end but before its issue was there, `report` opens it. `report` changes no issue that exists.
+- `@name` and `#number` in text from outside do not notify or link anything.
+- If the fork has issues switched off, which is GitHub's default for a fork, that is logged and nothing else changes.
 
 ## The quality gate
 

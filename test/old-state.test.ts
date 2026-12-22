@@ -18,6 +18,7 @@ import { readShift } from "../src/shift-record.ts";
 import { createFileStepLog } from "../src/step-log.ts";
 import { fastClock } from "./fake-sonar.ts";
 import { temporaryDirectory } from "./helpers.ts";
+import { reportSettings } from "./night.ts";
 import { recordingPorts } from "./recording-ports.ts";
 
 const DONE = "deps-left-pad-1-3-0-0123456789abcdef";
@@ -57,8 +58,13 @@ test("the queue, the checkpoints, the pull requests and the shift of an earlier 
   expect((await readFlakyState(path.join(stateFolder, "flaky-tests.json"))).counts).toEqual([]);
 
   const git = async (args: readonly string[]) => (args[0] === "merge-tree" ? "tree\n" : "tip\n");
-  const report = await writeReport({ settings: { targetRepo: root, githubRepo: "owner/target", baseBranch: "master" }, stateFolder, runsFolder: path.join(root, "runs"), git });
-  const text = await readFile(report, "utf8");
+  const { file, problems } = await writeReport({ settings: reportSettings(root), stateFolder, runsFolder: path.join(root, "runs"), git });
+  expect(problems).toEqual([]);
+  const text = await readFile(file, "utf8");
+  const page = await readFile(path.join(path.dirname(file), "report.html"), "utf8");
+  for (const words of ["1 change should not be merged yet, and", "nobody reviewed this commit", "The size of the change and the kinds of files in it are not known.", "When the jobs ran is not known"]) {
+    expect(page).toContain(words.replace(", and", " and"));
+  }
   expect(text).toContain("it has a conflict with the base branch");
   expect(text).toContain("No flaky test check ran to its end: the log of this shift says nothing about such checks");
   expect(text).not.toContain("## Rebuilt pull requests");

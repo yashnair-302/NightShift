@@ -1,5 +1,6 @@
-import { fixedByOpen, localTime } from "./report.ts";
-import { isReady, type ReportFacts } from "./report-facts.ts";
+import { localTime } from "./local-time.ts";
+import { isReady, needsDecision, type ReportFacts } from "./report-facts.ts";
+import { fixedByOpen } from "./sentences.ts";
 import { oneLine } from "./text.ts";
 
 const LONGEST_PARAGRAPH = 700;
@@ -29,6 +30,7 @@ export function reporterData(facts: ReportFacts): string {
     readyToMerge: ready.length,
     lookFirst: open.length - ready.length,
     parkedWithoutPullRequest: parked.length,
+    parkedThatNeedAPersonsDecision: parked.filter(needsDecision).length,
     heldBackWithAnUnreadableFile: damaged.length,
     mergedByTheCrew: merged.length,
     changesRejected: rejected.length,
@@ -37,7 +39,7 @@ export function reporterData(facts: ReportFacts): string {
     conflictingPullRequestsReplaced: rebuilds.filter(({ outcome }) => outcome === "replaced").length,
     flakyTestCommands: flaky.failing.filter(({ passed }) => passed > 0).length,
     brokenTestCommands: flaky.failing.filter(({ passed }) => passed === 0).length,
-    leftOut: leftOut.reduce((sum, { names }) => sum + names.length, 0),
+    leftOut: (leftOut ?? []).reduce((sum, { names }) => sum + names.length, 0),
     issues: { start: debt.start?.openIssues ?? null, end: debt.end?.openIssues ?? null },
     vulnerablePackages: { start: debt.start?.vulnerablePackages ?? null, end: debt.end?.vulnerablePackages ?? null },
     openPullRequestsFix: fixedByOpen(open),

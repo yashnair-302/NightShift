@@ -5,12 +5,13 @@ import { FLAKY_FILE, readFlakyState } from "./flaky-check.ts";
 import { flakyFactsIn, type FlakyFacts } from "./flaky-story.ts";
 import { plainOrder } from "./foreman.ts";
 import type { Git } from "./git.ts";
-import type { Job, JobState } from "./job.ts";
+import { PERSON_DECIDES, type FirstFailure, type Job, type JobState, type Review } from "./job.ts";
 import {
-  baseIn, debtIn, goneTime, jobTime, rebuildsIn, rejectionsIn, spentIn, stopReason, troublesIn, useByRole,
-  type DebtCount, type Event, type Rejection, type RoleUse,
+  baseIn, debtIn, goneTime, jobTime, rebuildsIn, rejectionsIn, spentIn, stopReason, timelineIn, troublesIn, useByRole,
+  type DebtCount, type Event, type Rejection, type RoleUse, type Span,
 } from "./log-story.ts";
 import { tryMerges, type MergeTry } from "./merge-order.ts";
+import { checksOf, groupOf, hasMoved, readChange, reviewNow, type ChangeFacts, type Check, type Known, type PullGroup } from "./pull-facts.ts";
 import type { PullRequestReport } from "./pull-request-watch.ts";
 import { READY } from "./pull-requests.ts";
 import { createFileQueue, type QueueEntry } from "./queue.ts";
@@ -26,10 +27,11 @@ import { finalStateOf } from "./workflow.ts";
 export const RECHECK_FILE = "pull-requests.json";
 
 export interface ReportPlace {
-  settings: Pick<Settings, "targetRepo" | "githubRepo" | "baseBranch">;
+  settings: Pick<Settings, "targetRepo" | "githubRepo" | "baseBranch" | "sonarProjectKey" | "maxMergeFiles" | "maxMergeLines">;
   stateFolder: string;
   runsFolder: string;
   git: Git;
+  now?: () => Date;
 }
 
 export interface OpenPull {
@@ -44,6 +46,16 @@ export interface OpenPull {
   commit: string | null;
   /** Another open pull request does the same work again, so this one's fixes must not count twice. */
   isRebuilt: boolean;
+  group: PullGroup;
+  /** Why nobody needs it any more, or null. */
+  closeBecause: string | null;
+  /** Tests, Skeptic, quality gate and conflict. */
+  checks: Check[];
+  /** Null if it is not known. */
+  change: ChangeFacts | null;
+  /** The Skeptic's review of exactly this commit, or null if there is none. */
+  review: Review | null;
+  firstFailure: FirstFailure | null;
 }
 
 /** Every part of the report that tells ready pull requests from the others asks this. */
@@ -54,6 +66,9 @@ export interface FinishedJob {
   link: string | null;
 }
 
+/** Whether a job without a pull request waits for a person's decision. Any other parked one was only given up. */
+export const needsDecision = ({ state }: FinishedJob): boolean => state.parkReason?.startsWith(PERSON_DECIDES) === true;
+
 export interface LeftOut {
   reason: string;
   names: string[];
@@ -61,6 +76,13 @@ export interface LeftOut {
 
 export interface ReportFacts {
   record: ShiftRecord;
+  /** When these facts were collected. */
+  seenAt: string;
+  /** The target's project on SonarQube Cloud. */
+  sonarLink: string;
+  /** What this shift's files do not tell, in words. */
+  notKnown: string[];
+  timeline: Span[];
   /** The shift's own end, or null if none was recorded. */
   stoppedBecause: string | undefined;
   lastSign: string;
@@ -76,11 +98,13 @@ export interface ReportFacts {
   merged: FinishedJob[];
   /** Pull requests of this shift that a person merged or closed. */
   decided: { job: Job; link: string; how: "merged" | "closed" }[];
+  /** One for each open pull request that is not to be closed, in the order of `open`. */
   mergeOrder: MergeTry[];
   rejected: (Rejection & { title: string })[];
   secondTry: FinishedJob[];
   troubles: Event[];
-  leftOut: LeftOut[];
+  /** Null if it is not known. */
+  leftOut: LeftOut[] | null;
   /** What became of the conflicting pull requests. */
   rebuilds: (RebuildNews & { title: string; link: string; newLink: string | null })[];
   flaky: FlakyFacts;
@@ -219,32 +243,70 @@ const passedAll = ({ attempt, commit, resetTo, checks }: JobState): boolean =>
 /** Jobs that were cut off without a line about it. */
 function cutOffJobs(record: ShiftRecord, queue: readonly QueueEntry[], lastSign: string): Event[] {
   return record.finished ? [] : queue.filter(({ status }) => status === "running")
-    .map(({ job }) => ({ time: lastSign, text: `job ${job.id} is unfinished; it continues in the next shift` }));
+    .map(({ job }) => ({ time: lastSign, kind: "unfinished", text: `job ${job.id} is unfinished; it continues in the next shift` }));
 }
 
-/** Everything the report says, from the files on disk and the target's own git objects. It asks no model and no service. */
-export async function collectFacts({ settings, stateFolder, runsFolder, git }: ReportPlace): Promise<ReportFacts> {
+/** The newest shift's record. */
+export async function readLatest(stateFolder: string): Promise<ShiftRecord> {
   const record = await readShift(stateFolder);
   if (record === undefined) {
     throw new SetupError("There is no shift to report on yet.");
   }
+  return record;
+}
+
+/** Why a conflicting pull request is not needed any more, or null. */
+function whyClose(pull: OpenPull, open: readonly OpenPull[], rebuilds: readonly RebuildNews[]): string | null {
+  const newer = open.find(({ job }) => job.replaces?.number === pull.number);
+  if (newer !== undefined && isReady(newer)) {
+    return `pull request ${newer.number} does the same work again and is ready to merge`;
+  }
+  return rebuilds.some(({ number, outcome }) => number === pull.number && outcome === "fixed")
+    ? "it conflicts with the base branch, and the scouts no longer find its work there"
+    : null;
+}
+
+const GROUP_ORDER: PullGroup[] = ["ready", "look", "not yet", "close"];
+
+/** What the files of an earlier shift cannot tell, because they are about the newest one or gone. */
+function findUnknown(isEarlier: boolean, entries: readonly LoggedEntry[], withoutState: number): string[] {
+  return [
+    ...(entries.length === 0 ? ["everything that its log would say, because the log is missing or empty"] : []),
+    ...(isEarlier ? ["which work was left out, and which jobs were held back because their saved state could not be read"] : []),
+    ...(withoutState === 0 ? [] : [`what became of ${withoutState} of its finished jobs, because their saved state is gone`]),
+  ];
+}
+
+/**
+ * Everything the report says, from the files on disk and the target's own git objects. It asks no model and no service.
+ * `earlier` is the record of an earlier shift; what the state folder says only about the newest one is then not known.
+ */
+export async function collectFacts(place: ReportPlace, earlier?: ShiftRecord): Promise<ReportFacts> {
+  const { settings, stateFolder, runsFolder, git, now = () => new Date() } = place;
+  const record = earlier ?? (await readLatest(stateFolder));
   const folder = path.join(runsFolder, record.folder);
   const entries = await readLog(folder);
   const recheck = await readRecheck(folder);
-  const queue = await createFileQueue({ file: path.join(stateFolder, "queue.json"), hasFinished: async () => false }).entries();
+  const queue = earlier === undefined
+    ? await createFileQueue({ file: path.join(stateFolder, "queue.json"), hasFinished: async () => false }).entries()
+    : [];
   const checkpoints = createFileCheckpointStore(stateFolder);
   const records = await checkpoints.list();
-  const states = records.map(({ checkpoint }) => finalStateOf(checkpoint)).filter((state) => state !== undefined);
   const titles = new Map(records.map(({ job }) => [job.id, job.title]));
 
   const linkTo = (number: number): string => `https://github.com/${settings.githubRepo}/pull/${number}`;
   const endedNow = new Set(entries.filter(({ step, event }) => step === "log" && event === "finished").map(({ jobId }) => jobId));
+  // The state folder also holds the jobs of later shifts.
+  const belongs = ({ job: { id } }: JobState): boolean =>
+    earlier === undefined || endedNow.has(id) || recheck?.pullRequests.some(({ jobId }) => jobId === id) === true;
+  const states = records.map(({ checkpoint }) => finalStateOf(checkpoint)).filter((state) => state !== undefined).filter(belongs);
   const finished = states.filter(({ job }) => endedNow.has(job.id))
     .map((state): FinishedJob => ({ state, link: state.prNumber === null ? null : linkTo(state.prNumber) }));
 
   const rebuilds = rebuildsIn(entries);
   const closedByCrew = new Set(rebuilds.filter(({ outcome }) => outcome === "replaced").map(({ number }) => number));
   const open: OpenPull[] = [];
+  const knownOf = new Map<OpenPull, Known>();
   const decided: ReportFacts["decided"] = [];
   for (const state of states) {
     const { job, prNumber: number, outcome } = state;
@@ -262,11 +324,14 @@ export async function collectFacts({ settings, stateFolder, runsFolder, git }: R
       }
       continue;
     }
-    const hasMoved = report?.state === "open" && report.headCommit !== state.resetTo;
-    open.push({
-      job, number, link, reasons: whyLookFirst(state, report), isFromEarlierNight: !endedNow.has(job.id), commit: hasMoved ? null : state.resetTo,
-      isRebuilt: false,
-    });
+    const known = { state, report };
+    const pull: OpenPull = {
+      job, number, link, reasons: whyLookFirst(state, report), isFromEarlierNight: !endedNow.has(job.id), commit: hasMoved(known) ? null : state.resetTo,
+      isRebuilt: false, group: "look", closeBecause: null, checks: [], change: await readChange(git, settings.targetRepo, known, settings),
+      review: reviewNow(known) ?? null, firstFailure: state.firstFailure ?? null,
+    };
+    open.push(pull);
+    knownOf.set(pull, known);
   }
   for (const pull of open) {
     const newer = open.find(({ job }) => job.replaces?.number === pull.number);
@@ -275,14 +340,28 @@ export async function collectFacts({ settings, stateFolder, runsFolder, git }: R
       pull.reasons.push(`pull request ${newer.number} does the same work again`);
     }
   }
-  const byGroup = plainOrder(open.map(({ job }) => job)).map((job) => open.find((one) => one.job === job)!);
+  for (const pull of open) {
+    pull.closeBecause = whyClose(pull, open, rebuilds);
+    pull.group = groupOf(knownOf.get(pull)!, isReady(pull), pull.closeBecause);
+  }
+  const byJob = plainOrder(open.map(({ job }) => job)).map((job) => open.find((one) => one.job === job)!);
   // Else a ready one could be listed as conflicting with one that nobody should merge without a look.
-  const ordered = [...byGroup.filter(isReady), ...byGroup.filter((pull) => !isReady(pull))];
+  const ordered = GROUP_ORDER.flatMap((group) => byJob.filter((pull) => pull.group === group));
+  const mergeOrder = await tryMerges(
+    git, settings.targetRepo, baseIn(entries), ordered.filter(({ group }) => group !== "close").map(({ job, commit }) => ({ id: job.id, commit })),
+  );
+  ordered.forEach((pull, index) => {
+    pull.checks = checksOf(knownOf.get(pull)!, mergeOrder[index]);
+  });
   const lastSign = entries.findLast(({ jobId }) => jobId !== "reporter")?.time ?? record.start;
   const end = Date.parse(record.finishedAt ?? lastSign);
 
   return {
     record,
+    seenAt: now().toISOString(),
+    sonarLink: `https://sonarcloud.io/project/overview?id=${encodeURIComponent(settings.sonarProjectKey)}`,
+    notKnown: findUnknown(earlier !== undefined, entries, endedNow.size - finished.length),
+    timeline: timelineIn(entries),
     stoppedBecause: record.finished ? undefined : stopReason(entries),
     lastSign,
     ranMs: Math.max(0, end - Date.parse(record.start) - goneTime(entries)),
@@ -290,14 +369,14 @@ export async function collectFacts({ settings, stateFolder, runsFolder, git }: R
     open: ordered,
     recheckedAt: recheck?.time ?? null,
     parked: finished.filter(({ state }) => state.outcome === "parked" && state.prNumber === null),
-    damaged: await checkpoints.damaged(),
+    damaged: earlier === undefined ? await checkpoints.damaged() : [],
     merged: finished.filter(({ state }) => state.outcome === "merged"),
     decided,
-    mergeOrder: await tryMerges(git, settings.targetRepo, baseIn(entries), ordered.map(({ job, commit }) => ({ id: job.id, commit }))),
+    mergeOrder,
     rejected: rejectionsIn(entries).map((rejection) => ({ ...rejection, title: titles.get(rejection.jobId) ?? rejection.jobId })),
     secondTry: finished.filter(({ state }) => state.firstFailure !== undefined && state.firstFailure !== null && passedAll(state)),
     troubles: [...troublesIn(entries), ...cutOffJobs(record, queue, lastSign)],
-    leftOut: await findLeftOut(stateFolder, entries, queue, record.start),
+    leftOut: earlier === undefined ? await findLeftOut(stateFolder, entries, queue, record.start) : null,
     rebuilds: rebuilds.map((news) => ({
       ...news,
       title: titles.get(news.jobId) ?? news.jobId,

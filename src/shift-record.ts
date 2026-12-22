@@ -30,10 +30,13 @@ export interface OpenShift {
 const fileIn = (stateFolder: string): string => path.join(stateFolder, "shift.json");
 const isDate = (value: unknown): boolean => typeof value === "string" && !Number.isNaN(Date.parse(value));
 
+/** Whether a name can be that of a shift's folder. It also becomes part of a link. */
+export const isShiftFolder = (name: string): boolean => /^[\dT-]{1,40}$/.test(name);
+
 function isRecord(value: unknown): value is ShiftRecord {
   const { version, start, end, finished, finishedAt, folder } = (value ?? {}) as Record<string, unknown>;
   return version === 1 && isDate(start) && isDate(end) && typeof finished === "boolean" && (finishedAt === null || isDate(finishedAt))
-    && typeof folder === "string" && /^[\dT-]{1,40}$/.test(folder);
+    && typeof folder === "string" && isShiftFolder(folder);
 }
 
 export async function readShift(stateFolder: string): Promise<ShiftRecord | undefined> {

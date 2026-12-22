@@ -95,6 +95,9 @@ export type NewIssues = { total: number; issues: FoundIssue[] };
 /** What the babysitter, an AI model, makes of a failed check. It is advice and never a fact. */
 export type Brief = { cause: string; advice: string; needsPerson: boolean };
 
+/** How the park reason starts when no change to the code can settle a job. The babysitter's words follow. */
+export const PERSON_DECIDES = "the babysitter, an AI model, says that a person must decide: ";
+
 export type FirstFailure = {
   /** The full reason from code. */
   reason: string;

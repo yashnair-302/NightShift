@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { runCli } from "../src/cli.ts";
@@ -9,7 +9,7 @@ import type { Settings } from "../src/settings.ts";
 import { folderName } from "../src/shift-record.ts";
 import { readLog } from "../src/step-log.ts";
 import { fastClock, stubSonar } from "./fake-sonar.ts";
-import { seamsFor, sonarAnswer, writeFakes } from "./fake-services.ts";
+import { readGitHub, seamsFor, sonarAnswer, writeFakes } from "./fake-services.ts";
 import type { FakeAnswer, RecordedAnswer } from "./fixtures/fake-claude.ts";
 import type { FakeDocker, RecordedDocker } from "./fixtures/fake-docker.ts";
 import type { FakeRun } from "./fixtures/fake-tirion.ts";
@@ -78,8 +78,13 @@ async function setUp({ docker = {}, tirion = [GOOD], laterAnswers = [], settings
   const run = (args: string[], changes: TestSeams = {}) => runCli(args, target.root, { ...seams, ...changes });
   const runs = path.join(target.root, "runs");
   const folderOf = (start = NOW) => path.join(runs, folderName(new Date(start)));
+  /** How many shifts have a folder, and the files next to those folders. */
+  const listRuns = async () => {
+    const found = await readdir(runs, { withFileTypes: true });
+    return { shifts: found.filter((entry) => entry.isDirectory()).length, files: found.filter((entry) => entry.isFile()).map(({ name }) => name) };
+  };
   return {
-    ...target, file, services, recorded, print, errors, run, runs,
+    ...target, file, services, recorded, print, errors, run, runs, listRuns,
     shift: (...args: string[]) => run(["shift", file, ...args]),
     shiftWith: (until: string, changes: TestSeams) => run(["shift", file, "--until", until], changes),
     log: (start?: number) => readLog(folderOf(start)),
@@ -132,14 +137,14 @@ test("idle rounds without news ask no model and npm at most once an hour", async
 }, LIMIT);
 
 test("a shift that dies in a job and starts again keeps one folder, one sum and one report that names the restart", async () => {
-  const { shiftWith, runs, log, report, recorded, entries } = await setUp({ tirion: [limitedFor("10m"), GOOD] });
+  const { shiftWith, listRuns, log, report, recorded, entries } = await setUp({ tirion: [limitedFor("10m"), GOOD] });
   const until = "2026-12-21T19:00:00Z";
   // The first shift never wakes up from its pause, so it writes nothing more, as if its process had died.
   void shiftWith(until, { clock: { now: () => new Date(NOW), sleep: () => new Promise(() => {}) }, timer: () => () => {}, lockState: noLock });
   await vi.waitFor(async () => expect((await log()).at(-1)?.event).toBe("paused"), { timeout: 60_000, interval: 50 });
 
   expect(await shiftWith(until, { clock: fastClock(NOW + 20 * 60_000) })).toBe(0);
-  expect(await readdir(runs)).toHaveLength(1);
+  expect(await listRuns()).toEqual({ shifts: 1, files: ["index.html"] });
   expect(await recorded()).toHaveLength(2);
   expect(await entries()).toMatchObject([{ status: "finished" }]);
   expect((await log()).filter(({ event }) => event === "restarted")).toMatchObject([{ data: { goneMs: 20 * 60_000 } }]);
@@ -161,7 +166,7 @@ test("a job that reaches the cap may finish; then no model is asked, and the shi
 }, LIMIT);
 
 test("a limit that resets after the end time leaves the job to the next shift, with the same try", async () => {
-  const { shift, shiftWith, runs, log, report, recorded, entries } = await setUp({ tirion: [limitedFor("3d"), GOOD] });
+  const { shift, shiftWith, listRuns, log, report, recorded, entries } = await setUp({ tirion: [limitedFor("3d"), GOOD] });
   expect(await shift("--until", "2026-12-21T19:00:00Z")).toBe(0);
   expect(await entries()).toMatchObject([{ status: "running" }]);
   expect((await log()).filter(({ jobId, event }) => jobId === JOB_ID && event === "failed")).toEqual([]);
@@ -169,7 +174,7 @@ test("a limit that resets after the end time leaves the job to the next shift, w
 
   const next = NOW + 4 * 24 * 60 * 60_000;
   expect(await shiftWith("2026-12-25T19:00:00Z", { clock: fastClock(next) })).toBe(0);
-  expect(await readdir(runs)).toHaveLength(2);
+  expect(await listRuns()).toEqual({ shifts: 2, files: ["index.html"] });
   expect(await recorded()).toHaveLength(2);
   expect(await entries()).toMatchObject([{ status: "finished" }]);
   expect((await log(next)).filter(({ jobId }) => jobId === JOB_ID).every(({ attempt }) => attempt === 1)).toBe(true);
@@ -239,6 +244,43 @@ test("a night in which the scout fails still ends with a report", async () => {
   const text = await report();
   expect(text).toContain("the dependency scout: ");
   expect(text).toContain("| Vulnerable packages | not known | not known | 0 |");
+}, LIMIT);
+
+test("a shift writes its pages and opens one issue, and a report or a dashboard afterwards opens no second one", async () => {
+  const { shift, run, file, runs, services, print } = await setUp({ settings: { autoMerge: false, reportIssue: true } });
+  expect(await shift("--until", "2026-12-21T18:30:00Z")).toBe(0);
+  const answer = "1 change is ready to merge and nothing was merged.";
+  const page = path.join(runs, folderName(new Date(NOW)), "report.html");
+  expect(await readFile(page, "utf8")).toContain(answer);
+  expect((await readGitHub(services)).issues).toMatchObject([{ title: expect.stringContaining("NightShift report, "), body: expect.stringContaining(answer) }]);
+
+  expect(await run(["report", file])).toBe(0);
+  await rm(page);
+  expect(await run(["dashboard", file])).toBe(0);
+  expect(print).toHaveBeenLastCalledWith(path.join(runs, "index.html"));
+  expect(await readFile(page, "utf8")).toContain(answer);
+  expect((await readGitHub(services)).issues).toHaveLength(1);
+
+  // As if the shift had died right before it opened the issue.
+  const github = await readGitHub(services);
+  await writeFile(path.join(services, "github.json"), JSON.stringify({ ...github, issues: [] }));
+  expect(await run(["report", file])).toBe(0);
+  expect((await readGitHub(services)).issues).toHaveLength(1);
+}, LIMIT);
+
+test("a fork without issues is logged, and the shift ends as usual", async () => {
+  const { shift, services, log } = await setUp({ settings: { reportIssue: true } });
+  const github = await readGitHub(services);
+  await writeFile(path.join(services, "github.json"), JSON.stringify({ ...github, failures: [{ on: "/issues?", stderr: "gh: Issues are disabled for this repo (HTTP 410)" }] }));
+  expect(await shift("--until", "2026-12-21T18:30:00Z")).toBe(0);
+  expect((await log()).at(-1)).toMatchObject({ jobId: "reporter", event: "failed", detail: expect.stringContaining("Issues are disabled") });
+}, LIMIT);
+
+test("a dashboard without any shift writes an empty list, and one without settings stops with exit code 2", async () => {
+  const { run, file, runs } = await setUp();
+  expect(await run(["dashboard", file])).toBe(0);
+  expect(await readFile(path.join(runs, "index.html"), "utf8")).toContain("There is no shift yet.");
+  expect(await run(["dashboard"])).toBe(2);
 }, LIMIT);
 
 test("a report without any shift stops with exit code 2", async () => {

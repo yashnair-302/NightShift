@@ -14,7 +14,8 @@ import { createFlakyChecks, FLAKY_FILE } from "./flaky-check.ts";
 import { FOREMAN_INSTRUCTIONS, orderJobs } from "./foreman.ts";
 import { startHeartbeat } from "./heartbeat.ts";
 import { createLockfileMaker } from "./lockfile.ts";
-import { askReporter, forgetParagraph, saveRecheck, writeReport } from "./night-report.ts";
+import { askReporter, forgetParagraph, saveRecheck, writeDashboard, writeReport, type WrittenReport } from "./night-report.ts";
+import { ensureIssue } from "./report-issue.ts";
 import { createRebuilds } from "./rebuild.ts";
 import { rememberAnswers, rememberForAnHour, withoutAges } from "./remembered.ts";
 import { REPORTER_INSTRUCTIONS } from "./reporter.ts";
@@ -50,10 +51,13 @@ const USAGE = `Usage: node dist/main.js <settings.json> [job.json]
        node dist/main.js scout <settings.json> <output folder>
        node dist/main.js babysit <settings.json>
        node dist/main.js shift <settings.json> --until <HH:MM or date and time>
-       node dist/main.js report <settings.json>`;
+       node dist/main.js report <settings.json>
+       node dist/main.js dashboard <settings.json>`;
 
 /** The report never waits long for its paragraph. */
 const REPORTER_LIMIT_SECONDS = 300;
+/** Nor does a finished shift wait long for GitHub to take its issue. */
+const ISSUE_LIMIT_MS = 10 * 60_000;
 
 export interface RealPortOptions {
   settings: Settings;
@@ -274,6 +278,30 @@ async function run([settingsFile, jobFile]: readonly string[], root: string, sea
   return results.every((result) => result.finished) ? 0 : 1;
 }
 
+function showProblems({ problems }: Pick<WrittenReport, "problems">): void {
+  for (const problem of problems) {
+    console.error(`Not written: ${problem}`);
+  }
+}
+
+/** Opens the shift's issue if there is none. Whatever goes wrong is only logged, because the report is already on disk. */
+async function reportAsIssue(
+  { facts }: Pick<WrittenReport, "facts">, { settings, seams, log, mayUpdate }: { settings: Settings; seams: TestSeams; log: StepLog; mayUpdate: boolean },
+): Promise<void> {
+  const about = { jobId: "reporter", step: "reporter", attempt: 1 } as const;
+  const { clock = systemClock } = seams;
+  const endsAt = new Date(clock.now().getTime() + ISSUE_LIMIT_MS);
+  try {
+    const done = await ensureIssue(facts, { ...createServices(settings, seams, endsAt), mayUpdate });
+    console.log(`the report on GitHub: ${done}`);
+    await log.write({ ...about, event: "finished", detail: `the report on GitHub: ${done}` });
+  } catch (error) {
+    const detail = `the report's issue on GitHub: ${(error as Error).message}`;
+    console.error(`Not written: ${detail}`);
+    await log.write({ ...about, event: "failed", detail }).catch(() => {});
+  }
+}
+
 export interface ShiftCommandOptions {
   settings: Settings;
   settingsFile: string;
@@ -400,12 +428,17 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
   const failed = (detail: string) => log.write({ jobId: "shift", step: "shift", attempt: 1, event: "failed", detail });
   /** Written before the reporter is asked and again after it, so that a crash in between leaves a full report. */
   const report = async (whyNoReporter: string | undefined): Promise<void> => {
-    const place = { settings, stateFolder, runsFolder, git };
+    const place = { settings, stateFolder, runsFolder, git, now: () => clock.now() };
     await forgetParagraph(shift.folder);
-    say(`the report is in ${await writeReport(place)}`);
+    say(`the report is in ${(await writeReport(place)).file}`);
     const reporter = agent("reporter", "Reporter", REPORTER_INSTRUCTIONS, clock.now(), Math.min(timeLimitSeconds, REPORTER_LIMIT_SECONDS));
     await askReporter({ ...place, log, ask: reporter, whyNot: whyNoReporter ?? whyCapped() });
-    await writeReport(place);
+    const written = await writeReport(place);
+    showProblems(written);
+    if (settings.reportIssue) {
+      // A shift that stopped early may go on later, and then its own issue gets the new text.
+      await reportAsIssue(written, { settings, seams, log, mayUpdate: true });
+    }
   };
   /** A report that cannot be written must not hide how the shift ended. */
   const reportSafely = async (whyNoReporter?: string): Promise<void> => {
@@ -466,18 +499,52 @@ async function shiftCommand(args: readonly string[], root: string, seams: TestSe
   });
 }
 
-/** Writes the latest shift's report again from the files on disk. It asks no model and no service. */
-async function reportCommand([settingsFile]: readonly string[], root: string): Promise<number> {
+/** A finished shift may have died before it opened its issue. The lock keeps a shift that is just doing so apart. */
+async function openMissingIssue(written: WrittenReport, settings: Settings, stateFolder: string, seams: TestSeams): Promise<void> {
+  const log = createFileStepLog(path.dirname(written.file), () => (seams.clock ?? systemClock).now());
+  try {
+    await withLockedState(stateFolder, seams, () => reportAsIssue(written, { settings, seams, log, mayUpdate: false }));
+  } catch (error) {
+    if (!(error instanceof SetupError)) {
+      throw error;
+    }
+    console.log("No issue was looked for on GitHub, because another NightShift run is at work.");
+  }
+}
+
+async function placeFor(settingsFile: string | undefined, root: string, { clock = systemClock }: TestSeams) {
   if (settingsFile === undefined) {
     throw new SetupError(USAGE);
   }
   const settings = await loadSettings(settingsFile);
-  const stateFolder = path.join(root, "state");
-  console.log(await writeReport({ settings, stateFolder, runsFolder: path.join(root, "runs"), git: createGit(settings.gitExecutable) }));
+  return {
+    settings, stateFolder: path.join(root, "state"), runsFolder: path.join(root, "runs"), git: createGit(settings.gitExecutable), now: () => clock.now(),
+  };
+}
+
+/** Writes the latest shift's report again from the files on disk. It asks no model, and GitHub only for a missing issue. */
+async function reportCommand([settingsFile]: readonly string[], root: string, seams: TestSeams): Promise<number> {
+  const place = await placeFor(settingsFile, root, seams);
+  const written = await writeReport(place);
+  console.log(written.file);
+  showProblems(written);
+  if (place.settings.reportIssue && written.facts.record.finished) {
+    await openMissingIssue(written, place.settings, place.stateFolder, seams);
+  }
   return 0;
 }
 
-const COMMANDS = new Map([["scout", scoutCommand], ["babysit", babysitCommand], ["shift", shiftCommand], ["report", reportCommand]]);
+/** Writes the pages of all shifts again from the files on disk. It asks no model and no service. */
+async function dashboardCommand([settingsFile]: readonly string[], root: string, seams: TestSeams): Promise<number> {
+  const written = await writeDashboard(await placeFor(settingsFile, root, seams));
+  showProblems(written);
+  console.log(written.index);
+  return written.problems.length === 0 ? 0 : 1;
+}
+
+const COMMANDS = new Map([
+  ["scout", scoutCommand], ["babysit", babysitCommand], ["shift", shiftCommand], ["report", reportCommand], ["dashboard", dashboardCommand],
+]);
 
 /**
  * Returns the exit code: 0 for all done, 1 for an unfinished job or an unreadable pull request, 2 for something only

@@ -1,123 +1,22 @@
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, test, vi } from "vitest";
-import { createFileCheckpointStore, type JobRecord } from "../src/checkpoint-store.ts";
 import type { Git } from "../src/git.ts";
-import { initialState, type Job, type JobState, type PackageUpdate } from "../src/job.ts";
-import { askReporter, REPORT_FILE, saveRecheck, writeReport } from "../src/night-report.ts";
+import { initialState, type Job, type JobState } from "../src/job.ts";
+import { localTime } from "../src/local-time.ts";
+import { askReporter } from "../src/night-report.ts";
 import type { OpenPullRequest, PullRequestReport } from "../src/pull-request-watch.ts";
-import { READY } from "../src/pull-requests.ts";
-import { createFileQueue } from "../src/queue.ts";
 import type { RebuildNews } from "../src/rebuild.ts";
 import { collectFacts } from "../src/report-facts.ts";
-import { localTime } from "../src/report.ts";
 import { checkParagraph } from "../src/reporter.ts";
 import { ShiftOver } from "../src/shift-over.ts";
 import { whyCapped } from "../src/spending.ts";
-import { finishShift, openShift } from "../src/shift-record.ts";
-import { createFileStepLog, type StepLogEntry } from "../src/step-log.ts";
-import { fastClock } from "./fake-sonar.ts";
-import { temporaryDirectory } from "./helpers.ts";
-
-const START = Date.parse("2026-12-21T18:00:00Z");
-const at = (minute: number): Date => new Date(START + minute * 60_000);
-
-const job = (id: string, changes: Partial<Job> = {}): Job => ({ id, title: `Fix ${id}`, instructions: "Fix it.", mayMergeAlone: true, ...changes });
-
-/** A job whose pull request is open and as good as it gets. */
-function ready(one: Job, number: number, changes: Partial<JobState> = {}): JobState {
-  const commit = `commit-${number}`;
-  return {
-    ...initialState(one),
-    commit,
-    resetTo: commit,
-    checks: { tests: "passed", skeptic: "passed", gate: "passed", others: "there are none" },
-    reviews: [{ attempt: 1, commit, verdict: "approve", reason: "Nothing is wrong.", advice: "", facts: [] }],
-    prNumber: number,
-    outcome: "parked",
-    parkReason: READY,
-    ...changes,
-  };
-}
-
-function openReport({ job: { id }, prNumber, resetTo }: JobState, changes: Partial<OpenPullRequest> = {}): PullRequestReport {
-  return {
-    jobId: id, number: prNumber!, url: null, state: "open", hasConflict: false, headCommit: resetTo, checkedCommit: resetTo,
-    holdsCheckedCommit: true, gate: "passed", gateReason: null, newIssues: null, ...changes,
-  };
-}
-
-type Line = [minute: number, entry: Partial<StepLogEntry>];
-
-interface Night {
-  states?: JobState[];
-  recheck?: PullRequestReport[];
-  lines?: Line[];
-  isFinished?: boolean;
-  running?: Job;
-  held?: { job: Job; reason: string }[];
-  skipped?: object[];
-}
-
-/** Every merge works, except one of a commit that is named here. */
-const fakeGit = (conflicts: readonly string[] = []): Git => async (args) => {
-  if (args[0] === "merge-tree" && conflicts.includes(args.at(-1)!)) {
-    throw new Error("git merge-tree failed", { cause: { code: 1 } });
-  }
-  return args[0] === "merge-tree" ? "tree\n" : "tip\n";
-};
-
-/** Writes what a shift leaves on disk. */
-async function setUp({ states = [], recheck, lines = [], isFinished = true, running, held = [], skipped }: Night = {}, git = fakeGit()) {
-  const root = await temporaryDirectory();
-  const stateFolder = path.join(root, "state");
-  const runsFolder = path.join(root, "runs");
-  const { record, folder } = await openShift({ stateFolder, runsFolder, until: at(60), now: at(0) });
-  let now = at(0);
-  const log = createFileStepLog(folder, () => now);
-  const write = async ([minute, entry]: Line) => {
-    now = at(minute);
-    await log.write({ jobId: "shift", step: "shift", attempt: 1, event: "started", ...entry });
-  };
-  for (const line of lines) {
-    await write(line);
-  }
-  const queue = createFileQueue({ file: path.join(stateFolder, "queue.json"), hasFinished: async () => false, clock: fastClock(START) });
-  const checkpoints = createFileCheckpointStore(stateFolder);
-  await queue.plan(running === undefined ? [] : [running], held);
-  if (running !== undefined) {
-    await queue.claim(running);
-  }
-  for (const state of states) {
-    const checkpoint = { state: { nodes: { log: { content: state } } } } as unknown as JobRecord["checkpoint"];
-    await checkpoints.save({ version: 1, job: state.job, checkpoint });
-    await write([1, { jobId: state.job.id, step: "log", event: "finished", detail: state.outcome! }]);
-  }
-  if (recheck !== undefined) {
-    await saveRecheck(folder, at(50), recheck);
-  }
-  if (skipped !== undefined) {
-    await mkdir(path.join(stateFolder, "scouts", "debt"), { recursive: true });
-    await writeFile(path.join(stateFolder, "scouts", "debt", "skipped.json"), JSON.stringify({ skipped }));
-  }
-  if (isFinished) {
-    await finishShift(stateFolder, record, at(60));
-  }
-  const place = { settings: { targetRepo: root, githubRepo: "owner/target", baseBranch: "master" }, stateFolder, runsFolder, git };
-  const read = async () => {
-    await writeReport(place);
-    return readFile(path.join(folder, REPORT_FILE), "utf8");
-  };
-  return { place, folder, log, read };
-}
+import type { StepLogEntry } from "../src/step-log.ts";
+import { at, fakeGit, job, openReport, ready, setUp, update, type Line } from "./night.ts";
 
 /** The text under one heading. */
 const section = (report: string, name: string): string => report.split(`\n## ${name}\n`)[1]?.split("\n## ")[0]?.trim() ?? "";
 const lineWith = (text: string, part: string): string => text.split("\n").find((line) => line.includes(part)) ?? "";
-
-const update = (name: string, changes: Partial<PackageUpdate> = {}): PackageUpdate => ({
-  kind: "update", name, from: "1.0.0", to: "1.1.0", range: "^1.0.0", level: "minor", vulnerability: null, releasedAt: null, ...changes,
-});
 
 describe("what needs a person", () => {
   async function needsYou(state: JobState, report: PullRequestReport | undefined = openReport(state)): Promise<string> {

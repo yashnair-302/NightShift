@@ -45,6 +45,14 @@ export interface CommitCheck {
   detail: string;
 }
 
+export interface Issue {
+  number: number;
+  /** Null if the account was deleted. */
+  author: string | null;
+  isOpen: boolean;
+  body: string;
+}
+
 export interface RepoFacts {
   name: string;
   isArchived: boolean;
@@ -75,6 +83,10 @@ export interface GitHub {
   /** The texts of all comments, the oldest first. */
   comments(number: number): Promise<string[]>;
   comment(number: number, body: string): Promise<void>;
+  /** The issues that this account opened, also closed ones, if they changed since then. Pull requests are left out. */
+  issues(author: string, since: string): Promise<Issue[]>;
+  openIssue(request: { title: string; body: string }): Promise<Issue>;
+  editIssue(number: number, body: string): Promise<void>;
   /** Closes a pull request without merging it. Its branch stays. */
   close(number: number): Promise<void>;
   /** The checks on a commit, without SonarQube's own one. */
@@ -108,6 +120,16 @@ function pullRequestFrom(value: Json): PullRequest {
     headBranch: text(head["ref"], "a head branch"),
     headCommit: text(head["sha"], "a head commit"),
     mergeCommit: optional(value["merge_commit_sha"], "a merge commit", text),
+    body: typeof value["body"] === "string" ? value["body"] : "",
+  };
+}
+
+function issueFrom(value: Json): Issue {
+  const author = optional(value["user"], "an issue's author", object);
+  return {
+    number: wholeNumber(value["number"], "an issue's number"),
+    author: author === null ? null : text(author["login"], "an issue's author"),
+    isOpen: value["state"] === "open",
     body: typeof value["body"] === "string" ? value["body"] : "",
   };
 }
@@ -187,7 +209,7 @@ export function createGitHub({ gh, repo, waitSeconds, clock = systemClock }: Git
   const pages = async (path: string, name?: string): Promise<Json[]> => {
     const entries: Json[] = [];
     for (let page = 1; ; page += 1) {
-      const answer = await api("GET", inRepo(`${path}?per_page=${PAGE_SIZE}&page=${page}`));
+      const answer = await api("GET", inRepo(`${path}${path.includes("?") ? "&" : "?"}per_page=${PAGE_SIZE}&page=${page}`));
       const found = name === undefined ? list(answer, path) : list(object(answer, path)[name], name);
       entries.push(...found);
       if (found.length < PAGE_SIZE) {
@@ -219,6 +241,12 @@ export function createGitHub({ gh, repo, waitSeconds, clock = systemClock }: Git
     describe: async (number, body) => void (await api("PATCH", inRepo(`pulls/${number}`), { body })),
     comments: async (number) => (await pages(`issues/${number}/comments`)).map(({ body }) => (typeof body === "string" ? body : "")),
     comment: async (number, body) => void (await api("POST", inRepo(`issues/${number}/comments`), { body })),
+    async issues(author, since) {
+      const found = await pages(`issues?state=all&creator=${encodeURIComponent(author)}&since=${encodeURIComponent(since)}`);
+      return found.filter((issue) => issue["pull_request"] === undefined).map(issueFrom);
+    },
+    openIssue: async ({ title, body }) => issueFrom(object(await api("POST", inRepo("issues"), { title, body }), "the issue")),
+    editIssue: async (number, body) => void (await api("PATCH", inRepo(`issues/${number}`), { body })),
     close: async (number) => void (await api("PATCH", inRepo(`pulls/${number}`), { state: "closed" })),
     async checks(commit) {
       const runs = await pages(`commits/${commit}/check-runs`, "check_runs");

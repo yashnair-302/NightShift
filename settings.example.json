@@ -34,5 +34,6 @@
   "maxShiftUsd": 10,
   "maxMergeFiles": 2,
   "maxMergeLines": 60,
-  "autoMerge": false
+  "autoMerge": false,
+  "reportIssue": false
 }
