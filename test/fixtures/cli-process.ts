@@ -1,12 +1,11 @@
 /*
- * Runs one NightShift command in its own process, with gh and Docker that never answer, for the lock test:
- *   node cli-process.ts <root> <arguments>
+ * Runs one NightShift command in its own process and its current folder, with gh and Docker that never answer, for the
+ * lock test:
+ *   node cli-process.ts <arguments>
  */
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCli } from "../../src/cli.ts";
 
-const [root = "", ...args] = process.argv.slice(2);
-const hang = [fileURLToPath(new URL("./hang.ts", import.meta.url)), path.join(root, "called.txt")];
+const hang = [fileURLToPath(new URL("./hang.ts", import.meta.url))];
 
-process.exitCode = await runCli(args, root, { ghArguments: hang, dockerArguments: hang });
+process.exitCode = await runCli(process.argv.slice(2), process.cwd(), { ghArguments: hang, dockerArguments: hang });

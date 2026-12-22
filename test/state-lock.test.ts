@@ -24,7 +24,9 @@ async function setUp() {
   const job = path.join(root, "job.json");
   await writeFile(job, JSON.stringify({ id: "job-1", title: "t", instructions: "i" }));
   const start = (...args: string[]): ChildProcess => {
-    const child = spawn(process.execPath, [SCRIPT, root, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    // The stand-ins for gh and Docker start in the temporary folder and count their calls there.
+    const env = { ...process.env, TEMP: root, TMP: root, TMPDIR: root };
+    const child = spawn(process.execPath, [SCRIPT, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
     onTestFinished(() => void child.kill("SIGKILL"));
     return child;
   };
