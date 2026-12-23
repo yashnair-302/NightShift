@@ -1,3 +1,4 @@
+import type { Terminal } from "./approve.ts";
 import type { Clock } from "./clock.ts";
 import { createContainer, type Container } from "./docker.ts";
 import { createGit, type Git } from "./git.ts";
@@ -23,6 +24,8 @@ export interface TestSeams {
   timer?: Timer;
   /** For a run that a test only pretends to have died: its real process still lives, and would hold the real lock. */
   lockState?: LockState;
+  /** Answers instead of a person. */
+  terminal?: Terminal;
 }
 
 export interface Services {

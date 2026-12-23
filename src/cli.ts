@@ -1,5 +1,11 @@
 import path from "node:path";
 import { createAgent } from "./agent.ts";
+import { createApprovals, type ApprovedPlan, type Approvals, type PlanLimits, type Waiting } from "./approvals.ts";
+import { assertTerminal, createTerminal, runApprove, type Started, type Told } from "./approve.ts";
+import { createChoices } from "./choices.ts";
+import { ALREADY_SOLVED, tellProblem } from "./not-solved.ts";
+import { nameJob } from "./simple-words.ts";
+import { createLook } from "./still-there.ts";
 import { BABYSITTER_INSTRUCTIONS, createBabysitter } from "./babysitter.ts";
 import { createFileCheckpointStore } from "./checkpoint-store.ts";
 import { createClaudeProvider } from "./claude-provider.ts";
@@ -14,13 +20,13 @@ import { createFlakyChecks, FLAKY_FILE } from "./flaky-check.ts";
 import { FOREMAN_INSTRUCTIONS, orderJobs } from "./foreman.ts";
 import { startHeartbeat } from "./heartbeat.ts";
 import { createLockfileMaker } from "./lockfile.ts";
-import { askReporter, forgetParagraph, saveRecheck, writeDashboard, writeReport, type WrittenReport } from "./night-report.ts";
+import { askReporter, findSeenPulls, forgetParagraph, saveRecheck, writeDashboard, writeReport, type WrittenReport } from "./night-report.ts";
 import { ensureIssue } from "./report-issue.ts";
-import { createRebuilds } from "./rebuild.ts";
+import { createRebuilds, whyNotGood } from "./rebuild.ts";
 import { rememberAnswers, rememberForAnHour, withoutAges } from "./remembered.ts";
 import { REPORTER_INSTRUCTIONS } from "./reporter.ts";
 import { CapReached } from "./shift-over.ts";
-import { finishShift, openShift } from "./shift-record.ts";
+import { finishShift, openShift, queueFileOf, readShift } from "./shift-record.ts";
 import { createShiftWatch } from "./shift-watch.ts";
 import { describeSpent, whyCapped as whyCappedAt } from "./spending.ts";
 import { lockState } from "./state-lock.ts";
@@ -53,12 +59,15 @@ const USAGE = `Usage: node dist/main.js <settings.json> [job.json]
        node dist/main.js babysit <settings.json>
        node dist/main.js shift <settings.json> --until <HH:MM or date and time>
        node dist/main.js report <settings.json>
-       node dist/main.js dashboard <settings.json>`;
+       node dist/main.js dashboard <settings.json>
+       node dist/main.js approve <settings.json>`;
 
 /** The report never waits long for its paragraph. */
 const REPORTER_LIMIT_SECONDS = 300;
 /** Nor does a finished shift wait long for GitHub to take its issue. */
 const ISSUE_LIMIT_MS = 10 * 60_000;
+/** A shift for approved solutions ends after its last one. This only keeps a very long pause from holding the state for days. */
+const LONGEST_APPROVED_MS = 12 * 60 * 60_000;
 
 export interface RealPortOptions {
   settings: Settings;
@@ -206,10 +215,12 @@ export interface BabysitCommandOptions {
   settings: Settings;
   stateFolder: string;
   seams?: TestSeams;
+  /** Prints a line for each pull request, unless told otherwise. */
+  say?: (line: string) => void;
 }
 
 /** Looks at the pull requests of all finished jobs, writes the outcome and prints a line for each. It only reads. */
-export async function runBabysit({ settings, stateFolder, seams = {} }: BabysitCommandOptions): Promise<PullRequestReport[]> {
+export async function runBabysit({ settings, stateFolder, seams = {}, say = (line) => console.log(line) }: BabysitCommandOptions): Promise<PullRequestReport[]> {
   const { github, patiently } = createServices(settings, seams);
   const { clock = systemClock } = seams;
   const sonar = createSonarClient({ projectKey: settings.sonarProjectKey, token: readSonarToken(), clock });
@@ -224,7 +235,7 @@ export async function runBabysit({ settings, stateFolder, seams = {} }: BabysitC
     clock,
   });
   for (const report of reports) {
-    console.log(describeReport(report));
+    say(describeReport(report));
   }
   return reports;
 }
@@ -303,6 +314,41 @@ async function reportAsIssue(
   }
 }
 
+interface ApprovalsPlace {
+  settings: Settings;
+  stateFolder: string;
+  seams: TestSeams;
+  log: StepLog;
+  /** A shift and a command can look at the same time, so each uses its own folder in the container. */
+  folderName: "check-shift" | "check-command";
+}
+
+/** The solutions for what the crew could not solve. A look asks each service once and does not wait, because it is only a look. */
+function createApprovalsFor({ settings, stateFolder, seams, log, folderName }: ApprovalsPlace): Approvals {
+  const { clock = systemClock } = seams;
+  const { git, github, remote, container } = createServices(settings, seams);
+  return createApprovals({
+    checkpoints: createFileCheckpointStore(stateFolder), choices: createChoices(stateFolder), stateFolder, testTimeLimitSeconds: settings.testTimeLimitSeconds,
+    look: (base) => createLook({
+      fetchBase: base === undefined ? () => remote.fetchBase() : async () => base,
+      git, targetRepo: settings.targetRepo, github, container, folders: createContainerFolders(container, path.join(stateFolder, "archives")), folderName,
+      sonar: createSonarClient({ projectKey: settings.sonarProjectKey, token: readSonarToken(), clock }), now: () => clock.now(),
+    }),
+    now: () => clock.now(), log,
+  });
+}
+
+/** Brings the marks of all reports up to date. Returns what went wrong, which never stops anything. */
+async function refreshMarks(approvals: Approvals, runsFolder: string): Promise<string | undefined> {
+  const about = "the newest state of the reports";
+  try {
+    const { checkedAt, triedAt } = await approvals.refresh(await findSeenPulls({ runsFolder }));
+    return checkedAt === triedAt ? undefined : `${about}: GitHub did not answer everything, so the last known answers are used`;
+  } catch (error) {
+    return `${about}: ${(error as Error).message}`;
+  }
+}
+
 export interface ShiftCommandOptions {
   settings: Settings;
   settingsFile: string;
@@ -311,17 +357,21 @@ export interface ShiftCommandOptions {
   runsFolder: string;
   until: Date;
   seams?: TestSeams;
+  /** Works only on the solutions that a person approved for now, and tells here why one of them was not started. */
+  onlyApproved?: { waiting: Map<string, Waiting> };
 }
 
 /** Both scouts, the foreman and the queue of jobs, until the end time, then the pull request recheck and the report. */
 export async function runNightShift(options: ShiftCommandOptions): Promise<ShiftReport> {
-  const { settings, settingsFile, stateFolder, runsFolder, until, seams = {} } = options;
+  const { settings, settingsFile, stateFolder, runsFolder, until, seams = {}, onlyApproved } = options;
   const { clock = systemClock, claudeArguments: leadingArguments = [] } = seams;
   const { claudeExecutable, scoutModel, timeLimitSeconds, waitSeconds, sonarProjectKey, maxShiftUsd } = settings;
-  const shift = await openShift({ stateFolder, runsFolder, until, now: clock.now() });
+  const startedAt = clock.now();
+  const shift = await openShift({ stateFolder, runsFolder, until, now: startedAt, ...(onlyApproved === undefined ? {} : { only: "approved" }) });
   const watch = createShiftWatch(createFileStepLog(shift.folder, () => clock.now()), shift.earlier, () => clock.now());
   const { log } = watch;
-  const say = (line: string): void => console.log(line);
+  // The approve command says in simple words what happened, so the lines for a developer stay in the log.
+  const say = (line: string): void => (onlyApproved === undefined ? console.log(line) : undefined);
   const whyCapped = (): string | undefined => whyCappedAt(watch.spent(), watch.assumedUsd(), maxShiftUsd);
   const beforeAsking = (): void => {
     const why = whyCapped();
@@ -331,7 +381,23 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
   };
   const checkpoints = createFileCheckpointStore(stateFolder);
   const hasFinished = async (jobId: string) => finalStateOf((await checkpoints.load(jobId))?.checkpoint ?? null) !== undefined;
-  const queue = createFileQueue({ file: path.join(stateFolder, "queue.json"), hasFinished, clock });
+  const queue = createFileQueue({ file: path.join(stateFolder, queueFileOf(shift.record)), hasFinished, clock });
+  const approvals = createApprovalsFor({ settings, stateFolder, seams, log, folderName: "check-shift" });
+  // An answer that is given while the shift runs is for the next one.
+  const limits: PlanLimits = onlyApproved === undefined ? { before: startedAt } : { onlyNow: true };
+  const toldWaiting = new Set<string>();
+  const planApproved = async (base: string | undefined): Promise<ApprovedPlan> => {
+    const plan = await approvals.plan(base, limits);
+    for (const { key, job, why } of plan.waiting) {
+      onlyApproved?.waiting.set(key, why);
+      const detail = `the approved solution for job ${job.id} is not started: ${why}`;
+      if (!toldWaiting.has(detail)) {
+        toldWaiting.add(detail);
+        await log.write({ jobId: "approvals", step: "approvals", attempt: 1, event: "approved", detail, data: { key, why } });
+      }
+    }
+    return plan;
+  };
   const ports = createPorts({ settings, settingsFile, stateFolder, log, seams, queue, endsAt: until });
   // The scouts, the foreman and the reporter share the scout's model.
   const agent = (id: string, name: string, instructions: string, endsAt = until, limitSeconds = timeLimitSeconds) => {
@@ -351,6 +417,7 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
     groupSmallUpdates: settings.groupSmallUpdates,
     shift: shift.record.start,
     queuedJobs: async () => (await queue.entries()).map(({ job }) => job),
+    approvals: { plan: planApproved, remake: approvals.remake },
   });
   const worktrees = createWorktrees({
     ...settings, recordsFolder: path.join(stateFolder, "worktrees"), fetchBase: () => patiently(() => remote.fetchBase()),
@@ -433,10 +500,27 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
   };
 
   const failed = (detail: string) => log.write({ jobId: "shift", step: "shift", attempt: 1, event: "failed", detail });
+  const place = { settings, stateFolder, runsFolder, git, now: () => clock.now() };
+  const refresh = async (): Promise<void> => {
+    const problem = await refreshMarks(approvals, runsFolder);
+    if (problem !== undefined) {
+      await log.write({ jobId: "approvals", step: "approvals", attempt: 1, event: "failed", detail: problem });
+    }
+  };
+  /** The pages of the earlier shifts say from now on that they are old. */
+  const writeFirstPages = async (): Promise<void> => {
+    try {
+      await forgetParagraph(shift.folder);
+      await refresh();
+      showProblems(await writeReport(place));
+    } catch (error) {
+      await failed(`the report: ${(error as Error).message}`);
+    }
+  };
   /** Written before the reporter is asked and again after it, so that a crash in between leaves a full report. */
   const report = async (whyNoReporter: string | undefined): Promise<void> => {
-    const place = { settings, stateFolder, runsFolder, git, now: () => clock.now() };
     await forgetParagraph(shift.folder);
+    await refresh();
     say(`the report is in ${(await writeReport(place)).file}`);
     const reporter = agent("reporter", "Reporter", REPORTER_INSTRUCTIONS, clock.now(), Math.min(timeLimitSeconds, REPORTER_LIMIT_SECONDS));
     await askReporter({ ...place, log, ask: reporter, whyNot: whyNoReporter ?? whyCapped() });
@@ -470,11 +554,20 @@ export async function runNightShift(options: ShiftCommandOptions): Promise<Shift
       tidy: () => removeOldWorktrees({ worktrees, checkpoints, github, place: settings, patiently, log }),
       flaky,
       runJob: (job) => runJob(job, { ports, checkpoints, log }),
-      recheck: async () => saveRecheck(shift.folder, clock.now(), await runBabysit({ settings, stateFolder, seams })),
+      recheck: async () => saveRecheck(shift.folder, clock.now(), await runBabysit({ settings, stateFolder, seams, say })),
       idleWaitSeconds: settings.idleWaitSeconds,
       whyCapped,
       countDebt,
       goneMs: shift.goneMs,
+      onStart: writeFirstPages,
+      confirmApproved: async (job) => {
+        const found = await approvals.confirm(job, limits);
+        if (typeof found === "string" && job.approved !== undefined) {
+          onlyApproved?.waiting.set(job.approved.key, found);
+        }
+        return found;
+      },
+      ...(onlyApproved === undefined ? {} : { onlyApproved: async (tried: ReadonlySet<string>) => (await planApproved(undefined)).jobs.find(({ id }) => !tried.has(id)) }),
       say,
     });
     await finishShift(stateFolder, shift.record, clock.now());
@@ -542,16 +635,154 @@ async function reportCommand([settingsFile]: readonly string[], root: string, se
   return 0;
 }
 
-/** Writes the pages of all shifts again from the files on disk. It asks no model and no service. */
-async function dashboardCommand([settingsFile]: readonly string[], root: string, seams: TestSeams): Promise<number> {
-  const written = await writeDashboard(await placeFor(settingsFile, root, seams));
+type CommandPlace = Awaited<ReturnType<typeof placeFor>>;
+
+/** Asks GitHub and SonarQube what is solved by now, then writes all pages again. It asks no model. */
+async function writeAllPages(place: CommandPlace, seams: TestSeams, log: StepLog) {
+  const approvals = createApprovalsFor({ ...place, seams, log, folderName: "check-command" });
+  const problem = await refreshMarks(approvals, place.runsFolder);
+  if (problem !== undefined) {
+    console.error(`Not everything could be checked again. ${problem}`);
+  }
+  const written = await writeDashboard(place);
   showProblems(written);
+  return written;
+}
+
+async function dashboardCommand([settingsFile]: readonly string[], root: string, seams: TestSeams): Promise<number> {
+  const place = await placeFor(settingsFile, root, seams);
+  const written = await writeAllPages(place, seams, createFileStepLog(place.runsFolder));
   console.log(written.index);
   return written.problems.length === 0 ? 0 : 1;
 }
 
+const WAITING_WORDS: Record<Waiting, string> = {
+  solved: ALREADY_SOLVED,
+  "not known": "It was not started, because it could not be checked whether the problem is still there. Your choice is kept for the next shift.",
+  "pull request": "It was not started, because someone else has a new pull request for the same package. Run the approve command again to decide.",
+  changed: "It was not started, because the project has changed and this solution does not fit any more. Run the approve command again.",
+};
+
+/** What became of each solution that was started, in simple words. */
+async function tellResults(chosen: readonly { key: string; jobId: string }[], waiting: ReadonlyMap<string, Waiting>, { stateFolder, settings }: CommandPlace): Promise<Told[]> {
+  const records = await createFileCheckpointStore(stateFolder).list();
+  return chosen.map(({ key, jobId }) => {
+    const used = records.findLast(({ job }) => job.approved?.key === key);
+    const job = used?.job ?? records.find((record) => record.job.id === jobId)?.job;
+    const title = job === undefined ? "One piece of work" : nameJob(job);
+    const state = used === undefined ? undefined : finalStateOf(used.checkpoint);
+    if (state === undefined) {
+      const why = waiting.get(key);
+      const unused = why === undefined ? "It was not started. Your choice is kept for the next shift." : WAITING_WORDS[why];
+      return { title, text: used === undefined ? unused : "It is not finished yet. The next shift goes on with it." };
+    }
+    if (state.prNumber === null) {
+      return { title, text: `It did not work, because of this: ${tellProblem(state)}` };
+    }
+    const pull = `pull request ${state.prNumber}: https://github.com/${settings.githubRepo}/pull/${state.prNumber}`;
+    return { title, text: whyNotGood(state) === undefined ? `Solved once you merge ${pull}` : `There is a pull request, but not every check passed. Look at its card in the report before you merge ${pull}` };
+  });
+}
+
+/** What was not used stays approved, but for the next shift. */
+async function keepForNextShift(stateFolder: string): Promise<void> {
+  const choices = createChoices(stateFolder);
+  for (const choice of (await choices.read()).choices.filter((one) => one.choice === "now")) {
+    await choices.save({ ...choice, choice: "next" });
+  }
+}
+
+/**
+ * A shift of its own that works only on these approved solutions. They become "now" only once this run holds the state, so it
+ * never touches those of another run. After a crash, the next call goes on with the same shift.
+ */
+export async function startApproved(keys: readonly string[], place: CommandPlace, settingsFile: string, seams: TestSeams): Promise<Started> {
+  const { settings, stateFolder, runsFolder } = place;
+  const now = (seams.clock ?? systemClock).now();
+  let lock;
+  try {
+    lock = await (seams.lockState ?? lockState)(stateFolder);
+  } catch (error) {
+    if (!(error instanceof SetupError)) {
+      throw error;
+    }
+    return "shift runs";
+  }
+  try {
+    const saved = await readShift(stateFolder);
+    const isOpen = saved !== undefined && !saved.finished && Date.parse(saved.end) > now.getTime();
+    if (isOpen && saved.only === undefined) {
+      return "night cut off";
+    }
+    // After a crash, a job that was at work goes on too.
+    const atWork = (isOpen ? await createFileCheckpointStore(stateFolder).list() : [])
+      .filter(({ job, checkpoint }) => job.approved !== undefined && finalStateOf(checkpoint) === undefined)
+      .map(({ job }) => ({ key: job.approved!.key, jobId: job.id }));
+    const choices = createChoices(stateFolder);
+    for (const choice of (await choices.read()).choices.filter(({ key, choice: answer }) => answer === "next" && keys.includes(key))) {
+      await choices.save({ ...choice, choice: "now" });
+    }
+    const forNow = (await choices.read()).choices.filter(({ choice }) => choice === "now");
+    const chosen = [...atWork, ...forNow.filter(({ key }) => !atWork.some((one) => one.key === key))];
+    const waiting = new Map<string, Waiting>();
+    try {
+      await checkServices(settings, createServices(settings, seams));
+      const until = isOpen ? new Date(saved.end) : new Date(now.getTime() + LONGEST_APPROVED_MS);
+      await runNightShift({ settings, settingsFile, stateFolder, runsFolder, until, seams, onlyApproved: { waiting } });
+    } finally {
+      await keepForNextShift(stateFolder);
+    }
+    return await tellResults(chosen, waiting, place);
+  } finally {
+    await lock.release();
+  }
+}
+
+/** Whether another run holds the state now. It is only a look: the lock is given back at once, so that a shift can start while a person thinks. */
+async function isShiftRunning(stateFolder: string, seams: TestSeams): Promise<boolean> {
+  try {
+    await (await (seams.lockState ?? lockState)(stateFolder)).release();
+    return false;
+  } catch (error) {
+    if (error instanceof SetupError) {
+      return true;
+    }
+    throw error;
+  }
+}
+
+/** Asks a person about each solution. It asks no model, and it changes nothing on GitHub before a start that the person confirmed. */
+async function approveCommand([settingsFile]: readonly string[], root: string, seams: TestSeams): Promise<number> {
+  const place = await placeFor(settingsFile, root, seams);
+  const { stateFolder } = place;
+  const terminal = seams.terminal ?? createTerminal();
+  assertTerminal(terminal);
+  const { clock = systemClock } = seams;
+  const log = createFileStepLog(place.runsFolder, () => clock.now());
+  const say = (line: string): void => console.log(line);
+  const isRunning = await isShiftRunning(stateFolder, seams);
+  const start = (keys: readonly string[]) => startApproved(keys, place, settingsFile!, seams);
+  const saved = await readShift(stateFolder);
+  if (!isRunning && saved?.only !== undefined && !saved.finished && Date.parse(saved.end) > clock.now().getTime()) {
+    say("The work that you started before was cut off, so it goes on first.");
+    const told = await start([]);
+    if (typeof told !== "string") {
+      told.forEach(({ title, text }) => say(`${title}: ${text}`));
+    }
+  }
+  const approvals = createApprovalsFor({ ...place, seams, log, folderName: "check-command" });
+  try {
+    await runApprove({ approvals, terminal, isShiftRunning: isRunning, start, say });
+  } finally {
+    // Also after a start that failed, because the answers before it are saved.
+    await writeAllPages(place, seams, log);
+  }
+  return 0;
+}
+
 const COMMANDS = new Map([
   ["scout", scoutCommand], ["babysit", babysitCommand], ["shift", shiftCommand], ["report", reportCommand], ["dashboard", dashboardCommand],
+  ["approve", approveCommand],
 ]);
 
 /**

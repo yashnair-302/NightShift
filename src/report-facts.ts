@@ -19,7 +19,7 @@ import { othersPassed, type RebuildNews, type SplitNews } from "./rebuild.ts";
 import { describeReview, reviewOf } from "./review.ts";
 import type { Settings } from "./settings.ts";
 import { SetupError } from "./setup-error.ts";
-import { readShift, type ShiftRecord } from "./shift-record.ts";
+import { queueFileOf, readShift, type ShiftRecord } from "./shift-record.ts";
 import { nameJob } from "./simple-words.ts";
 import { ASSUMED_PART, type Spent } from "./spending.ts";
 import { readLog, type LoggedEntry } from "./step-log.ts";
@@ -306,7 +306,7 @@ export async function collectFacts(place: ReportPlace, earlier?: ShiftRecord): P
   const entries = await readLog(folder);
   const recheck = await readRecheck(folder);
   const queue = earlier === undefined
-    ? await createFileQueue({ file: path.join(stateFolder, "queue.json"), hasFinished: async () => false }).entries()
+    ? await createFileQueue({ file: path.join(stateFolder, queueFileOf(record)), hasFinished: async () => false }).entries()
     : [];
   const checkpoints = createFileCheckpointStore(stateFolder);
   const records = await checkpoints.list();

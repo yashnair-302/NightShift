@@ -124,7 +124,9 @@ function runNpm([subcommand = "", ...rest]: string[], place: string): void {
     writeFileSync(path.join(place, "package.json"), "{\"changed\": \"by npm\"}\n");
     process.exitCode = npm.exitCodes?.install ?? 0;
   } else if (subcommand === "view" && npm.times?.[rest[0]!] !== undefined) {
-    print(npm.times[rest[0]!], false);
+    const time = npm.times[rest[0]!]!;
+    // With more than one field, npm names each of them.
+    print(rest.includes("versions") ? { time, versions: Object.keys(time) } : time, false);
   } else {
     fail(`npm: unknown command ${subcommand} ${rest.join(" ")}`, 1);
   }

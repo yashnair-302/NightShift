@@ -12,6 +12,8 @@ export interface Trouble {
   needsYou: boolean;
   /** What to do, or that there is nothing to do. */
   act: string;
+  /** The job that ended without a pull request, if it is about one. */
+  jobId?: string;
 }
 
 type Meaning = Pick<Trouble, "means" | "needsYou" | "act">;
@@ -84,6 +86,7 @@ function describeParked(one: FinishedJob): Trouble {
   const givenUp = isGroup(job) ? GROUP_GIVEN_UP : GIVEN_UP;
   return {
     time: null,
+    jobId: job.id,
     what: `${isOpen ? "Needs your decision" : "Given up without a pull request"}: ${nameJob(job)}. ${whyParked(one.state)}`,
     ...(isOpen ? DECISION : givenUp),
   };

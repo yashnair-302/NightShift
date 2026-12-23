@@ -78,6 +78,10 @@ export interface GitHub {
   /** Every pull request from this branch, also closed ones, the latest first. */
   find(branch: string): Promise<PullRequest[]>;
   read(number: number): Promise<PullRequest>;
+  /** Every open pull request, whoever made it. */
+  openPulls(): Promise<PullRequest[]>;
+  /** The files that a pull request changes. The patch is null if GitHub does not send one, for example because it is too long. */
+  changedFiles(number: number): Promise<{ path: string; patch: string | null }[]>;
   open(request: { title: string; body: string; branch: string; base: string }): Promise<PullRequest>;
   describe(number: number, body: string): Promise<void>;
   /** The texts of all comments, the oldest first. */
@@ -235,6 +239,10 @@ export function createGitHub({ gh, repo, waitSeconds, clock = systemClock }: Git
       return found.map(pullRequestFrom).toSorted((one, other) => other.number - one.number);
     },
     read: async (number) => pullRequestFrom(object(await api("GET", inRepo(`pulls/${number}`)), "the pull request")),
+    openPulls: async () => (await pages("pulls?state=open")).map(pullRequestFrom),
+    changedFiles: async (number) => (await pages(`pulls/${number}/files`)).map(({ filename, patch }) => ({
+      path: text(filename, "a changed file's name"), patch: optional(patch, "a changed file's patch", text),
+    })),
     async open({ title, body, branch, base }) {
       return pullRequestFrom(object(await api("POST", inRepo("pulls"), { title, body, head: branch, base }), "the pull request"));
     },

@@ -1,13 +1,14 @@
 import { DamagedCheckpoint } from "./checkpoint-store.ts";
 import { sleepUntil, type Clock } from "./clock.ts";
 import type { JobResult } from "./crew.ts";
+import type { Waiting } from "./approvals.ts";
 import type { DependencyScoutResult } from "./dependency-scout.ts";
 import type { FlakyChecks } from "./flaky-check.ts";
-import { plainOrder, type ForemanResult } from "./foreman.ts";
+import { groupOf, plainOrder, type ForemanResult } from "./foreman.ts";
 import { isRejectedTwice } from "./groups.ts";
 import { isGroup, type Job, type JobState } from "./job.ts";
 import { describeGone } from "./log-story.ts";
-import type { Queue } from "./queue.ts";
+import type { Queue, QueueEntry } from "./queue.ts";
 import type { RebuildPlan, Rebuilds } from "./rebuild.ts";
 import { ScanNotReady, type Base, type ScoutResult } from "./scout.ts";
 import { SetupError } from "./setup-error.ts";
@@ -76,6 +77,12 @@ export interface ShiftOptions {
   countDebt?: (at: "start" | "end") => Promise<void>;
   /** How long nothing ran before a restart of the same shift, or null for a new one. */
   goneMs?: number | null;
+  /** Runs once, right after the log says that the shift started. It must not throw. */
+  onStart?: () => Promise<void>;
+  /** Looks at an approved job again right before it starts: the job from the newest base commit, or why it must wait. */
+  confirmApproved?: (job: Job) => Promise<Job | Waiting>;
+  /** For a shift that works only on what a person approved for now: the next of these jobs, or undefined after the last one. */
+  onlyApproved?: (tried: ReadonlySet<string>) => Promise<Job | undefined>;
   /** Prints one line for a person. */
   say?: (line: string) => void;
 }
@@ -95,6 +102,15 @@ function describeResult(result: Extract<JobResult, { finished: true }>): string 
 
 /** Whether a group may have been split up, so that its packages need jobs of their own. */
 const mayBeSplit = (state: JobState): boolean => isGroup(state.job) && (state.prNumber === null || isRejectedTwice(state));
+
+/** What a person approved comes before other work of the same rank, and nobody holds it back. */
+function approvedFirst({ order, held }: ForemanResult): ForemanResult {
+  const isApproved = ({ approved }: Job): boolean => approved !== undefined;
+  const all = [...order, ...held.map(({ job }) => job).filter(isApproved)];
+  const sorted = all.map((job, index) => ({ job, index })).toSorted((one, other) => groupOf(one.job) - groupOf(other.job)
+    || Number(isApproved(other.job)) - Number(isApproved(one.job)) || one.index - other.index);
+  return all.some(isApproved) ? { order: sorted.map(({ job }) => job), held: held.filter(({ job }) => !isApproved(job)) } : { order, held };
+}
 
 /** Runs the scouts, the foreman and the jobs, one at a time, until the end time. */
 export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
@@ -195,7 +211,7 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     }
     const scouted = [...(debt?.jobs ?? []), ...(deps?.jobs ?? []), ...(debt?.risky ?? [])];
     const jobs = [...rebuilt.jobs, ...scouted.filter(({ id }) => !rebuilt.covered.has(id))];
-    const foreman = await askForeman(jobs);
+    const foreman = approvedFirst(await askForeman(jobs));
     const held = [
       ...foreman.held.map(({ job, reason }) => ({ job, reason: `held back by the foreman: ${reason}` })),
       ...foreman.order.filter(({ id }) => resting.has(id)).map((job) => ({ job, reason: "it stopped with an error, so it waits until the shift has waited once" })),
@@ -332,14 +348,87 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     await note({ step: "shift", event: "failed", detail: `job ${job.id}: ${result.error}` });
   };
 
+  const finish = async (why: string): Promise<void> => {
+    await note({ step: "shift", event: "started", detail: `${why}, so no new job starts; the pull requests are checked again` });
+    try {
+      if (options.onlyApproved === undefined) {
+        await settle();
+      }
+      await options.recheck();
+    } catch (error) {
+      await note({ step: "shift", event: "failed", detail: `the pull request recheck: ${(error as Error).message}` });
+    }
+    await countDebt("end");
+    await note({ step: "shift", event: "finished", detail: `${report.ran.length} jobs ran, ${report.merged.length} merged` });
+  };
+
+  /** The job to run, or undefined for an approved one whose problem changed since it was planned. */
+  const confirm = async ({ job, status }: QueueEntry): Promise<Job | undefined> => {
+    if (job.approved === undefined || status !== "queued") {
+      return job;
+    }
+    let found: Job | Waiting;
+    try {
+      found = (await options.confirmApproved?.(job)) ?? job;
+    } catch (error) {
+      if (!isOwnTrouble(error)) {
+        throw error;
+      }
+      found = "not known";
+    }
+    if (typeof found === "string") {
+      await queue.skip(job.id, `its approved solution waits: ${found}`);
+      resting.add(job.id);
+      await note({ step: "shift", event: "finished", detail: `the approved job ${job.id} was not started: ${found}` });
+      return undefined;
+    }
+    await log.write({
+      jobId: "approvals", step: "approvals", attempt: 1, event: "used", detail: `the approval for job ${job.repeats?.jobId ?? job.replaces?.jobId} became job ${job.id}`,
+      data: { key: job.approved.key, jobId: job.id },
+    });
+    return found;
+  };
+
+  /** Only the approved jobs, one after another. It looks for no other work and does not wait for any. */
+  const runApproved = async (nextJob: NonNullable<ShiftOptions["onlyApproved"]>): Promise<void> => {
+    const tried = new Set<string>();
+    while (!isOver()) {
+      let next = await queue.next();
+      const capped = next?.status === "running" ? undefined : whyCapped();
+      if (capped !== undefined) {
+        await note({ step: "shift", event: "cap", detail: `${capped}, so no new job starts` });
+        return;
+      }
+      if (next?.status !== "running") {
+        const job = await nextJob(tried);
+        await queue.plan(job === undefined ? [] : [job], []);
+        next = await queue.next();
+      }
+      if (next === undefined || tried.has(next.job.id)) {
+        return;
+      }
+      tried.add(next.job.id);
+      const job = await confirm(next);
+      if (job !== undefined) {
+        await run(job);
+      }
+    }
+  };
+
   if (goneMs !== null) {
     await note({
       step: "shift", event: "restarted", detail: `the shift was started again, ${describeGone(goneMs)} after its last sign of life`, data: { goneMs },
     });
   }
   await note({ step: "shift", event: "started", detail: `the shift runs until ${until.toISOString()}` });
+  await options.onStart?.();
   await checkSafely((checks) => checks.begin());
   await countDebt("start");
+  if (options.onlyApproved !== undefined) {
+    await runApproved(options.onlyApproved);
+    await finish("every approved solution was tried");
+    return report;
+  }
   // A crash may have come between a finished rebuild and the closing of the old pull request.
   await settle();
   await tidy();
@@ -373,20 +462,16 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
     if (isOver()) {
       break;
     }
+    const job = await confirm(next);
+    if (job === undefined) {
+      continue;
+    }
     const mergesBefore = report.merged.length;
-    await run(next.job);
+    await run(job);
     // A merge changes the base branch, and with it what the scouts find. A person may have changed it too.
     scanNeeded ||= hasFreed || report.merged.length > mergesBefore || (await hasNewBase());
     hasFreed = false;
   }
-  await note({ step: "shift", event: "started", detail: "the end time has come, so no new job starts; the pull requests are checked again" });
-  try {
-    await settle();
-    await options.recheck();
-  } catch (error) {
-    await note({ step: "shift", event: "failed", detail: `the pull request recheck: ${(error as Error).message}` });
-  }
-  await countDebt("end");
-  await note({ step: "shift", event: "finished", detail: `${report.ran.length} jobs ran, ${report.merged.length} merged` });
+  await finish("the end time has come");
   return report;
 }

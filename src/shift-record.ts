@@ -15,7 +15,12 @@ export interface ShiftRecord {
   finishedAt: string | null;
   /** The name of its folder in `runs`. */
   folder: string;
+  /** Set for a shift that works only on approved solutions. */
+  only?: "approved";
 }
+
+/** The queue of such a shift is a file of its own, so that an unfinished job of a night stays where it is. */
+export const queueFileOf = ({ only }: Pick<ShiftRecord, "only">): string => (only === undefined ? "queue.json" : "approved-queue.json");
 
 export interface OpenShift {
   record: ShiftRecord;
@@ -34,9 +39,9 @@ const isDate = (value: unknown): boolean => typeof value === "string" && !Number
 export const isShiftFolder = (name: string): boolean => /^[\dT-]{1,40}$/.test(name);
 
 function isRecord(value: unknown): value is ShiftRecord {
-  const { version, start, end, finished, finishedAt, folder } = (value ?? {}) as Record<string, unknown>;
+  const { version, start, end, finished, finishedAt, folder, only } = (value ?? {}) as Record<string, unknown>;
   return version === 1 && isDate(start) && isDate(end) && typeof finished === "boolean" && (finishedAt === null || isDate(finishedAt))
-    && typeof folder === "string" && isShiftFolder(folder);
+    && typeof folder === "string" && isShiftFolder(folder) && (only === undefined || only === "approved");
 }
 
 export async function readShift(stateFolder: string): Promise<ShiftRecord | undefined> {
@@ -75,11 +80,11 @@ async function freeFolderName(runsFolder: string, start: Date): Promise<string> 
 }
 
 /** Continues the unfinished shift with the same end time, or starts a new one. */
-export async function openShift({ stateFolder, runsFolder, until, now }: {
-  stateFolder: string; runsFolder: string; until: Date; now: Date;
+export async function openShift({ stateFolder, runsFolder, until, now, only }: {
+  stateFolder: string; runsFolder: string; until: Date; now: Date; only?: ShiftRecord["only"];
 }): Promise<OpenShift> {
   const saved = await readShift(stateFolder);
-  if (saved !== undefined && !saved.finished && Date.parse(saved.end) === until.getTime()) {
+  if (saved !== undefined && !saved.finished && Date.parse(saved.end) === until.getTime() && saved.only === only) {
     const folder = path.join(runsFolder, saved.folder);
     const earlier = await readLog(folder);
     const lastSign = earlier.at(-1)?.time ?? saved.start;
@@ -87,6 +92,7 @@ export async function openShift({ stateFolder, runsFolder, until, now }: {
   }
   const record: ShiftRecord = {
     version: 1, start: now.toISOString(), end: until.toISOString(), finished: false, finishedAt: null, folder: await freeFolderName(runsFolder, now),
+    ...(only === undefined ? {} : { only }),
   };
   await save(stateFolder, record);
   return { record, folder: path.join(runsFolder, record.folder), earlier: [], goneMs: null };

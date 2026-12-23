@@ -120,6 +120,8 @@ test("unreadable settings and incomplete jobs are refused", async () => {
   await expect(loadJob(file)).rejects.toThrow('must not have "repeats"');
   await writeFile(file, JSON.stringify({ id: "job-1", title: "Fix", instructions: "Fix it.", earlierTry: { jobId: "job-0" } }));
   await expect(loadJob(file)).rejects.toThrow('must not have "earlierTry"');
+  await writeFile(file, JSON.stringify({ id: "job-1", title: "Fix", instructions: "Fix it.", approved: { key: "k", solution: { kind: "time", seconds: 1 } } }));
+  await expect(loadJob(file)).rejects.toThrow('must not have "approved"');
   await expect(readAutoMerge(file)).rejects.toThrow('true or false for "autoMerge"');
 });
 

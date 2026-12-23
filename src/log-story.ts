@@ -161,7 +161,7 @@ function describeFailure(entry: LoggedEntry): Omit<Event, "time"> | undefined {
   if (event !== "failed") {
     return undefined;
   }
-  if (["shift", "foreman", "scout", "dependency-scout", "rebuild", "worktrees", "flaky-tests"].includes(jobId)) {
+  if (["shift", "foreman", "scout", "dependency-scout", "rebuild", "worktrees", "flaky-tests", "approvals"].includes(jobId)) {
     return { kind: kindOfFailure(entry), text: jobId === "shift" || jobId === "worktrees" ? detail : `${jobId}: ${detail}` };
   }
   // The shift itself reports a job that stopped. These two agents fail without stopping one.

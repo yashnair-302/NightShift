@@ -5,11 +5,12 @@ import type { ChangeReader } from "./diff.ts";
 import { withoutWaiting, type WithContainer } from "./container-wait.ts";
 import { ANSWER_LIMIT_MS, type Container } from "./docker.ts";
 import { listFiles, type Git } from "./git.ts";
-import { assertJobId } from "./job.ts";
+import { assertJobId, type Job } from "./job.ts";
 import { lastLines } from "./outcome.ts";
 import type { Change, TestRunner, Verdict } from "./ports.ts";
 import type { ProgramRun } from "./program.ts";
 import { SetupError } from "./setup-error.ts";
+import { LONGEST_TEST_SECONDS } from "./solution.ts";
 import type { StepLog } from "./step-log.ts";
 import type { TestRecords } from "./test-record.ts";
 
@@ -146,6 +147,11 @@ const outOfTime = (reason: string): Verdict => ({
   reason: `the tests only ran out of time, ${MOST_TIMEOUTS} times, and no command failed for another reason, so there is nothing to fix.\n\n${reason}`,
 });
 
+/** The time limit of one test run. A person may have approved more for this one job. */
+function secondsFor({ approved }: Job, usual: number): number {
+  return approved?.solution.kind === "time" ? Math.max(usual, Math.min(approved.solution.seconds, LONGEST_TEST_SECONDS)) : usual;
+}
+
 /** Runs the target's tests, always inside the container and never on this machine. */
 export function createTestRunner(options: JobTestOptions): TestRunner {
   const { container, git, targetRepo, changes, projectFolder, temporaryFolder, records, log, withContainer = withoutWaiting } = options;
@@ -156,7 +162,7 @@ export function createTestRunner(options: JobTestOptions): TestRunner {
     archive: (file) => archiveFiles(git, targetRepo, commit, file),
     // Other packages are installed in the job's own folder, never in the shared one.
     linkPackagesFrom: install ? null : projectFolder,
-  }, (folder) => runTestCommands(options, folder, install, afterInstall));
+  }, (folder) => runTestCommands({ ...options, timeLimitSeconds: secondsFor(job, options.timeLimitSeconds) }, folder, install, afterInstall));
 
   /** The base branch asks for other packages than the shared ones. If they cannot be installed, that is not the fix's fault. */
   const runWithBasePackages = async (change: Change): Promise<CommandRuns | Verdict> => {

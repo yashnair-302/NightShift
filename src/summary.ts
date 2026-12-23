@@ -105,11 +105,12 @@ function describeReplaced({ number, url, because }: ReplacedPull): string {
     : `${start} was outdated, because there is a newer version now. The work was done again from the latest base commit.`;
 }
 
-function describeJob({ id, title, file, rule, issues = [], package: change, replaces }: Job): string[] {
+function describeJob({ id, title, file, rule, issues = [], package: change, replaces, approved }: Job): string[] {
   const left = issues.length - MOST_ISSUES;
   return [
     `Job: ${plainLine(title)} (${id})`,
     ...(replaces === undefined ? [] : [describeReplaced(replaces)]),
+    ...(approved === undefined ? [] : ["A person approved a solution for this work, which had failed before. This pull request was made from it."]),
     ...describePackage(change),
     ...(file === undefined ? [] : [`File: ${plainLine(file)}`]),
     ...(rule === undefined ? [] : [`Rule: ${plainLine(rule)}`]),

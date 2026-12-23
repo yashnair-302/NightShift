@@ -288,6 +288,9 @@ export async function loadJob(file: string): Promise<Job> {
   if (values["earlierTry"] !== undefined) {
     throw new SetupError(`Job file ${file} must not have "earlierTry": only a shift knows what an earlier job tried.`);
   }
+  if (values["approved"] !== undefined) {
+    throw new SetupError(`Job file ${file} must not have "approved": only the approve command can approve a solution.`);
+  }
   for (const name of ["file", "rule", "sonarType"]) {
     if (values[name] !== undefined && typeof values[name] !== "string") {
       throw new SetupError(`Job file ${file} needs a text for "${name}".`);

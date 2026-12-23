@@ -26,6 +26,7 @@ a { color: var(--accent); }
 a:focus-visible, summary:focus-visible, .scroll:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
 .answer { font-size: 1.5rem; line-height: 1.35; font-weight: 600; margin: 0.5rem 0 1rem; }
 .quiet { color: var(--quiet); }
+.note { border: 2px solid var(--unsure); border-radius: 0.5rem; padding: 0.6rem 0.9rem; font-weight: 600; }
 .steps { font-size: 1.1rem; }
 .cards, .plain-list { list-style: none; padding: 0; }
 .card { border: 1px solid var(--line); border-radius: 0.5rem; padding: 1rem; margin: 1rem 0; }

@@ -335,6 +335,9 @@ const STARTS: [start: string, words: Words][] = [
   ["the agent", TOO_RISKY],
   ["left out by the debt scout", TOO_RISKY],
   ["held back by the foreman", HELD],
+  ["its approved solution waits: solved", "The problem is solved already, so the approved solution was not needed."],
+  ["its approved solution waits", "You approved a solution for this, but it could not be started yet. NightShift looks at it again later."],
+  ["the newest state of the reports", "NightShift could not check everything again that older reports name."],
   ["held back, because the saved state", DAMAGED],
   ["its saved state cannot be read", DAMAGED],
   ["released too recently", TOO_NEW],
@@ -417,7 +420,7 @@ const FIXED_WRAPPERS = [
   "a person must look at this: ", "the shift stopped: ", "the shift stopped, because this needs you: ",
   "the debt scout: ", "the dependency scout: ", "fetching the base branch: ", "looking for work: ", "planning the rebuilds, so the queue stays as it is: ",
   "the foreman, so the plain order is used: ", "closing the replaced pull requests: ", "the pull request recheck: ", "a flaky test check: ",
-  "a check gave no result: ", "the report: ", "scout: ", "dependency-scout: ", "foreman: ", "rebuild: ", "flaky-tests: ", "the debt scout skipped it: ",
+  "a check gave no result: ", "the report: ", "scout: ", "dependency-scout: ", "foreman: ", "rebuild: ", "flaky-tests: ", "approvals: ", "the debt scout skipped it: ",
   "the new job did not pass everything: ",
 ];
 const NAMED_WRAPPERS = [

@@ -90,7 +90,11 @@ export function headline(facts: ReportFacts): string {
   return `${statusSentence(facts)}${joinAnd([...(parts.length === 0 ? ["No pull request waits for you"] : parts), ...decisions, ...mergedPart(facts)])}.`;
 }
 
+/** A shift of the approve command goes on with that command, and any other one with a new shift. */
 function statusStep(facts: ReportFacts): string[] {
+  if (facts.record.only !== undefined && statusOf(facts) !== "finished" && statusOf(facts) !== "running") {
+    return ["Run the approve command again when it suits you. It goes on with the unfinished work first."];
+  }
   const steps: Record<Status, string[]> = {
     finished: [],
     stopped: ["Solve the problem that stopped the shift, then start a shift again. It goes on with the unfinished job first."],
@@ -187,8 +191,13 @@ function decisionStep({ parked }: ReportFacts): string[] {
   return [`Decide about ${which}: make each change by hand, or leave it. Their reasons are in report.md.`];
 }
 
-/** What the reader should do, in the order in which it works. */
-export function stepsToTake(facts: ReportFacts): string[] {
+function solutionStep(solutions: number): string[] {
+  const which = solutions === 1 ? "the suggested solution" : `the ${solutions} suggested solutions`;
+  return solutions === 0 ? [] : [`Decide about ${which} under "Not solved, and what could help".`];
+}
+
+/** What the reader should do, in the order in which it works. `solutions` is how many of them wait for an answer. */
+export function stepsToTake(facts: ReportFacts, solutions = 0): string[] {
   const ready = pullsIn(facts, "ready");
   const resultOf = (pull: OpenPull): string | undefined => facts.mergeOrder[facts.open.indexOf(pull)]?.result;
   const later = ready.filter((pull) => resultOf(pull) === "conflicts with the ones before it");
@@ -200,6 +209,7 @@ export function stepsToTake(facts: ReportFacts): string[] {
     ...conflictSteps(later, now),
     ...lookSteps(pullsIn(facts, "look"), pullsIn(facts, "not yet")),
     ...closeStep(pullsIn(facts, "close")),
+    ...solutionStep(solutions),
     ...decisionStep(facts),
     ...(facts.damaged.length === 0 ? [] : [`Look at ${count(facts.damaged.length, "saved job")} that cannot be read, named further down.`]),
   ];

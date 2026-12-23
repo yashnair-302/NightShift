@@ -1,3 +1,5 @@
+import { isApproved, type Approved } from "./solution.ts";
+
 /** The first try plus one retry. */
 export const MAX_ATTEMPTS = 2;
 
@@ -98,6 +100,8 @@ export type Job = {
   repeats?: RepeatedJob;
   /** Only code sets it, for a job that does earlier work again. */
   earlierTry?: EarlierTry;
+  /** The solution that a person approved for this work. Only code sets it, and such a job is never merged without a person. */
+  approved?: Approved;
 };
 
 /** What became of each check of the latest commit, in words. A check that did not run yet is absent. */
@@ -221,7 +225,11 @@ export function updatesOf({ package: change }: Pick<Job, "package">): PackageUpd
   return change.kind === "group" ? change.packages : [change];
 }
 
-export const isGroup = ({ package: change }: Pick<Job, "package">): boolean => change?.kind === "group";
+/** Small updates that share a job. The two packages of an approved solution belong together, so they are never split up. */
+export const isGroup = ({ package: change, approved }: Pick<Job, "package" | "approved">): boolean => change?.kind === "group" && approved === undefined;
+
+/** An approved job that updates two packages which need each other. */
+export const isPair = ({ package: change, approved }: Pick<Job, "package" | "approved">): boolean => change?.kind === "group" && approved !== undefined;
 
 export function isReplacedPull(value: unknown): value is ReplacedPull {
   const { jobId, number, url, baseCommit, because } = (value ?? {}) as Record<string, unknown>;
@@ -238,10 +246,14 @@ export function isRepeatedJob(value: unknown): value is RepeatedJob {
   return isText(jobId) && isText(baseCommit);
 }
 
+/** Whether the approval in a job is one that this code could have written. Such a job never merges by itself. */
+export const hasFineApproval = ({ approved, mayMergeAlone }: { approved?: unknown; mayMergeAlone?: unknown }): boolean =>
+  approved === undefined || (isApproved(approved) && mayMergeAlone !== true);
+
 /** Only the known fields that have a value. */
 export function cleanJob({ id, title, instructions, ...rest }: Job): Job {
-  const { mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats, earlierTry } = rest;
-  const optional = Object.entries({ mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats, earlierTry })
+  const { mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats, earlierTry, approved } = rest;
+  const optional = Object.entries({ mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats, earlierTry, approved })
     .filter(([, value]) => value !== undefined);
   return { id, title, instructions, ...Object.fromEntries(optional) };
 }

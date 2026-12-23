@@ -5,7 +5,8 @@ import type { Clock } from "./clock.ts";
 import { levelOf, type DependencyScoutResult } from "./dependency-scout.ts";
 import { GitHubRefusal, type GitHub, type PullRequest } from "./github.ts";
 import { formGroups, groupJob, isDecided, isRejectedTwice, isSmallUpdate, versionsOf } from "./groups.ts";
-import { assertJobId, isGroup, updatesOf, type EarlierTry, type Job, type JobState, type ReplacedPull } from "./job.ts";
+import type { ApprovedPlan, Approvals } from "./approvals.ts";
+import { assertJobId, isGroup, isPair, updatesOf, type EarlierTry, type Job, type JobState, type ReplacedPull } from "./job.ts";
 import { readMergeable, readOwn, type ExpectedPlace } from "./pull-requests.ts";
 import type { ScoutResult } from "./scout.ts";
 import { SetupError } from "./setup-error.ts";
@@ -101,14 +102,19 @@ export interface RebuildOptions {
   shift?: string;
   /** The jobs of the queue, which still names the packages of a group whose own saved state cannot be read. */
   queuedJobs?: () => Promise<Job[]>;
+  /** The solutions that a person approved for work that failed. */
+  approvals?: Pick<Approvals, "plan" | "remake">;
 }
 
 /** What GitHub said about a pull request when this base commit was new. */
 type Standing = { is: "open"; hasConflict: boolean | null; headCommit: string; url: string } | { is: "closed" } | { is: "merged"; commit: string | null };
 
-type Published = JobState & { prNumber: number };
+export type Published = JobState & { prNumber: number };
 /** A job and its rebuilds, the oldest first. */
-type Chain = JobRecord[];
+export type Chain = JobRecord[];
+
+/** The work that a row of jobs is about. A pair of packages stands for the update that needed the other one. */
+export const problemOf = (chain: Chain): Job => (chain.findLast(({ job }) => !isPair(job)) ?? chain[0]!).job;
 
 /** What `file` holds. */
 interface Notes {
@@ -147,7 +153,7 @@ const numberIn = (id: string): number => Number(id.slice(id.lastIndexOf("-r") + 
 const rebuildNumber = (job: Job): number => (earlierId(job) === undefined ? 1 : numberIn(job.id));
 
 /** Whether a job of this chain is one of those whose saved state cannot be read, so that nobody knows how far it came. */
-function isBroken(chain: Chain, damaged: readonly DamagedJob[]): boolean {
+export function isBroken(chain: Chain, damaged: readonly DamagedJob[]): boolean {
   const first = chain[0]!.job;
   return damaged.some(({ jobId }) => {
     const number = numberIn(jobId);
@@ -176,7 +182,7 @@ const membersIn = (group: Job, jobs: readonly Job[]): Job[] =>
   jobs.filter((job) => job.package?.kind === "update" && job.package.level !== "major" && isSameWork(group, job, false));
 
 /** Whether a job updates a package of the other one to a newer version. */
-const isNewer = (job: Job, old: Job): boolean =>
+export const isNewer = (job: Job, old: Job): boolean =>
   updatesOf(job).some(({ name, to }) => updatesOf(old).some((update) => update.name === name && levelOf(update.to, to) !== undefined));
 
 /** The scouts' new job for the same work, that it is done already, why there is none, or that nobody knows yet. */
@@ -205,7 +211,7 @@ function findAgain(job: Job, { debt, deps }: Found): Job | "fixed" | "unknown" |
   return [...debt.jobs, ...debt.risky].find(same) ?? (skipped === undefined ? "fixed" : { why: `the debt scout skipped it: ${skipped.reason}` });
 }
 
-function chainsOf(records: readonly JobRecord[]): Chain[] {
+export function chainsOf(records: readonly JobRecord[]): Chain[] {
   const byId = new Map(records.map((record) => [record.job.id, record]));
   const firstOf = ({ job }: JobRecord): string => {
     let first = job;
@@ -229,7 +235,7 @@ function chainsOf(records: readonly JobRecord[]): Chain[] {
 }
 
 const isPublished = (state: JobState | undefined): state is Published => typeof state?.prNumber === "number";
-const publishedIn = (chain: Chain): Published[] => chain.map(({ checkpoint }) => finalStateOf(checkpoint)).filter(isPublished);
+export const publishedIn = (chain: Chain): Published[] => chain.map(({ checkpoint }) => finalStateOf(checkpoint)).filter(isPublished);
 const firstLine = (text: string | null): string => text?.split("\n")[0] ?? "no reason was saved";
 
 /** How many jobs of a chain ended without a pull request since its latest one. */
@@ -240,7 +246,7 @@ const shortHint = (text: string): string => (text.length <= HINT_START + HINT_EN
   : `${text.slice(0, HINT_START)}\n[${text.length - HINT_START - HINT_END} characters left out]\n${text.slice(-HINT_END)}`);
 
 /** What the latest job of a chain with a second try learned from it, for the next one. */
-function hintFrom(chain: Chain): { earlierTry?: EarlierTry } {
+export function hintFrom(chain: Chain): { earlierTry?: EarlierTry } {
   for (const { job, checkpoint } of chain.toReversed()) {
     const failure = finalStateOf(checkpoint)?.firstFailure;
     if (failure?.secondTry) {
@@ -250,11 +256,21 @@ function hintFrom(chain: Chain): { earlierTry?: EarlierTry } {
   return {};
 }
 
+/** The id of the next job of a chain. It stays the same until that job is saved, so a crash before that never leads to two. */
+export function nextId(chain: Chain, records: readonly JobRecord[]): string {
+  const taken = new Set(records.map(({ job }) => job.id));
+  let number = rebuildNumber(chain.at(-1)!.job) + 1;
+  while (taken.has(rebuildId(chain[0]!.job.id, number))) {
+    number += 1;
+  }
+  return rebuildId(chain[0]!.job.id, number);
+}
+
 /** Whether the other GitHub checks of a finished job were fine, also if there were none. */
 export const othersPassed = (others: string | undefined): boolean => others === "there are none" || others?.endsWith(" passed") === true;
 
 /** Why a rebuild did not pass everything. One that only waits for a person to merge it did. */
-function whyNotGood({ commit, resetTo, prNumber, checks, parkReason }: JobState): string | undefined {
+export function whyNotGood({ commit, resetTo, prNumber, checks, parkReason }: JobState): string | undefined {
   const isGood = prNumber !== null && commit === resetTo && [checks.tests, checks.skeptic, checks.gate].every((check) => check === "passed")
     && othersPassed(checks.others);
   return isGood ? undefined : `the new job did not pass everything: ${firstLine(parkReason)}`;
@@ -297,7 +313,7 @@ const saveNotes = (file: string, { settled, split, ended }: Notes): Promise<void
  * groups of small updates and splits them up, because a package must never be in two of all these jobs.
  */
 export function createRebuilds(options: RebuildOptions): Rebuilds {
-  const { checkpoints, github, place, patiently, clock, log, file, contains, groupSmallUpdates = false, shift = "", queuedJobs = async () => [] } = options;
+  const { checkpoints, github, place, patiently, clock, log, file, contains, groupSmallUpdates = false, shift = "", queuedJobs = async () => [], approvals } = options;
   interface Look {
     base: string;
     jobs: Job[];
@@ -367,15 +383,6 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
     return [...others.map(({ job }) => job), ...planned].find((job) => isSameWork(job, source, true));
   };
 
-  const nextId = (chain: Chain, records: readonly JobRecord[]): string => {
-    const taken = new Set(records.map(({ job }) => job.id));
-    let number = rebuildNumber(chain.at(-1)!.job) + 1;
-    while (taken.has(rebuildId(chain[0]!.job.id, number))) {
-      number += 1;
-    }
-    return rebuildId(chain[0]!.job.id, number);
-  };
-
   /** Only for the latest pull request of a chain, which is known to conflict. */
   const rebuild = async (state: Published, pr: PullRequest, chain: Chain, records: readonly JobRecord[], look: Look, found: Found): Promise<void> => {
     const about = { number: state.prNumber, jobId: state.job.id };
@@ -388,7 +395,7 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
       const why = `job ${tried.job.id} already tried that on the same base commit: ${firstLine(finalStateOf(tried.checkpoint)?.parkReason ?? null)}`;
       return tell({ ...about, outcome: "left", why });
     }
-    const source = findAgain(state.job, found);
+    const source = approvals !== undefined && state.job.approved !== undefined ? await approvals.remake(state.job, look.base) : findAgain(state.job, found);
     // It was made from this very commit, so GitHub must know a newer one, which the next scan will see.
     if (source === "unknown" || state.baseCommit === look.base) {
       look.undecided.push(state.job);
@@ -471,6 +478,10 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
   /** The scouts' job for a newer version than that of an open pull request. A group is made again as a whole. */
   const findNewer = (old: Job, { deps }: Found): Job | { why: string } | undefined => {
     const jobs = deps?.jobs ?? [];
+    // A newer version of one package alone is not what a person approved, and the other one would be lost.
+    if (isPair(old)) {
+      return undefined;
+    }
     if (!isGroup(old)) {
       return jobs.find((job) => job.package?.kind === "update" && isNewer(job, old));
     }
@@ -629,13 +640,29 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
    * Finished work that the scouts find again. It is decided anew for each plan, from the saved jobs alone apart from
    * GitHub's word: a job that is planned but not started gets the same id again, and a started one continues.
    */
-  const planRepeats = async (look: Look, found: Found, records: readonly JobRecord[], chains: readonly Chain[]): Promise<Repeats> => {
+  const planRepeats = async (look: Look, found: Found, records: readonly JobRecord[], chains: readonly Chain[], approved: ApprovedPlan): Promise<Repeats> => {
     const { debt, deps } = found;
     const scouted = [...(debt?.jobs ?? []), ...(debt?.risky ?? []), ...(deps?.jobs ?? [])];
     const repeats: Repeats = { jobs: [], neverAgain: [], undecided: [], holding: [], over: [] };
+    /** While a pair is at work or its pull request is open, neither of its packages gets another job. */
+    const holdPair = (chain: Chain, last: JobState | undefined): void => {
+      const newest = publishedIn(chain).at(-1);
+      const isOpen = newest !== undefined && newest.outcome !== "merged" && (look.pulls.get(newest.prNumber)?.is ?? "open") === "open";
+      if (last === undefined || isOpen) {
+        repeats.holding.push(chain.at(-1)!.job);
+      }
+    };
     const planOne = async (chain: Chain): Promise<void> => {
-      const { job, checkpoint } = chain.at(-1)!;
+      const { job: latestJob, checkpoint } = chain.at(-1)!;
       const last = finalStateOf(checkpoint);
+      if (isPair(latestJob)) {
+        holdPair(chain, last);
+        // Without the other package, the same update is known not to fit.
+        if (last?.prNumber === null) {
+          return;
+        }
+      }
+      const job = last === undefined ? latestJob : problemOf(chain);
       if (last === undefined) {
         repeats.jobs.push(...(job.repeats === undefined ? [] : [job]));
         return;
@@ -648,10 +675,15 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
       if (answer !== true) {
         repeats.neverAgain.push({ id: source.id, title: source.title, why: answer.never });
       } else if (findTwin(source, chain, records, [...look.jobs, ...repeats.jobs]) === undefined) {
-        repeats.jobs.push({ ...source, id: nextId(chain, records), repeats: { jobId: job.id, baseCommit: look.base }, ...hintFrom(chain) });
+        repeats.jobs.push({ ...source, id: nextId(chain, records), repeats: { jobId: latestJob.id, baseCommit: look.base }, ...hintFrom(chain) });
       }
     };
+    const isTaken = (chain: Chain): boolean => chain.some(({ job }) =>
+      approved.jobs.some(({ repeats: again }) => again?.jobId === job.id) || approved.holding.some(({ id }) => id === job.id));
     const planChain = async (chain: Chain): Promise<void> => {
+      if (isTaken(chain)) {
+        return;
+      }
       const newer = look.jobs.some((job) => chain.some((record) => record.job.id === job.replaces?.jobId || record.job.id === job.id))
         ? undefined
         : await planNewer(chain, records, look, found, [...look.jobs, ...repeats.jobs]);
@@ -673,6 +705,21 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
       }
     }
     return repeats;
+  };
+
+  /** The jobs that a person approved. One whose work another job already does waits. */
+  const planApproved = async (look: Look, records: readonly JobRecord[], chains: readonly Chain[]): Promise<ApprovedPlan> => {
+    const plan: ApprovedPlan = { jobs: [], holding: [], waiting: [] };
+    await orLog("the approved solutions", async () => {
+      const found = await approvals?.plan(look.base);
+      const hasTwin = (job: Job): boolean => {
+        const chain = chains.find((one) => one.some((record) => record.job.id === job.repeats?.jobId));
+        return chain === undefined || findTwin(job, chain, records, look.jobs) !== undefined;
+      };
+      plan.jobs.push(...(found?.jobs ?? []).filter((job) => !hasTwin(job)));
+      plan.holding.push(...(found?.holding ?? []));
+    });
+    return plan;
   };
 
   /** The scouts' small updates that no job ever did in this version, and whose package is in no job or open pull request now. */
@@ -860,13 +907,15 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
       if (latest?.base !== base || latest.undecided.length > 0) {
         latest = await lookAtAll(base, found, records, whole);
       }
-      const repeats = await planRepeats(latest, found, records, whole);
+      const approved = await planApproved(latest, records, whole);
+      const repeats = await planRepeats(latest, found, records, whole, approved);
       // The queue holds a job back whose saved state cannot be read, and so keeps naming its packages.
       const unreadable = (await queuedJobs()).filter((job) => isGroup(job) && damaged.some(({ jobId }) => jobId === job.id));
-      const jobs = [...new Map([...latest.jobs, ...repeats.jobs, ...unreadable].map((job) => [job.id, job])).values()];
-      const earlier = records.map(({ job }) => job).filter((job) => earlierId(job) !== undefined && !isGroup(job));
+      const jobs = [...new Map([...approved.jobs, ...latest.jobs, ...repeats.jobs, ...unreadable].map((job) => [job.id, job])).values()];
+      const earlier = records.map(({ job }) => job).filter((job) => earlierId(job) !== undefined && !isGroup(job) && !isPair(job));
       const again = [...earlier, ...jobs, ...repeats.over];
-      const unsure = [...latest.undecided, ...repeats.undecided, ...repeats.holding, ...unreadable, ...broken.flatMap((chain) => chain.map(({ job }) => job))];
+      const pairs = approved.jobs.filter(isPair);
+      const unsure = [...latest.undecided, ...repeats.undecided, ...repeats.holding, ...approved.holding, ...pairs, ...unreadable, ...broken.flatMap((chain) => chain.map(({ job }) => job))];
       const isCovered = (job: Job): boolean => again.some((one) => one.id !== job.id && isSameWork(one, job, true))
         || unsure.some((one) => isSameWork(one, job, false));
       const scouted = [...(found.debt?.jobs ?? []), ...(found.debt?.risky ?? []), ...(found.deps?.jobs ?? [])];

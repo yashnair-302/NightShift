@@ -40,6 +40,8 @@ export interface FakeGitHub {
   moveHeadOnMerge?: boolean;
   /** The texts of the comments, by the number of the pull request. */
   comments?: Record<string, string[]>;
+  /** The changed files, by the number of the pull request. */
+  files?: Record<string, { filename: string; patch?: string }[]>;
   /** The repo's issues, apart from pull requests. */
   issues?: { number: number; state: string; user: { login: string }; title: string; body: string }[];
   /** Works out with real git whether an open pull request conflicts, instead of using its `mergeable`. */
@@ -154,8 +156,11 @@ async function answer(method: string, address: string, stdin: string): Promise<u
     if (method === "POST") {
       return open(JSON.parse(stdin) as Parameters<typeof open>[0]);
     }
-    const branch = new URLSearchParams(query).get("head")!.split(":")[1];
-    return state.pulls.filter(({ head }) => head.ref === branch).map(withHead);
+    const branch = new URLSearchParams(query).get("head")?.split(":")[1];
+    return state.pulls.filter((pull) => (branch === undefined ? pull.state === "open" : pull.head.ref === branch)).map(withHead);
+  }
+  if (route.startsWith(`${inRepo}/pulls/`) && route.endsWith("/files")) {
+    return state.files?.[route.split("/").at(-2)!] ?? [];
   }
   if (route.startsWith(`${inRepo}/pulls/`)) {
     const pull = state.pulls.find(({ number }) => number === Number(route.split("/").at(-1))) ?? fail("gh: Not Found (HTTP 404)");

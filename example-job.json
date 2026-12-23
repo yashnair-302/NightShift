@@ -1,0 +1,7 @@
+{
+  "id": "example-parse-int",
+  "title": "Use Number.parseInt in get.block.with.transactions.ts",
+  "instructions": "In the file cli/utils/get.block.with.transactions.ts, use Number.parseInt instead of the global parseInt. Make the smallest change that does this, and keep the behaviour the same. Do not change any other file.",
+  "file": "cli/utils/get.block.with.transactions.ts",
+  "rule": "typescript:S7773"
+}

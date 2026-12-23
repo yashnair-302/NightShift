@@ -142,7 +142,7 @@ function readNpmJson(command: readonly string[], run: ProgramRun): Json {
 }
 
 /** A name that npm could read as an option, or that has a space, is not passed to it. */
-const isPlainName = (name: string): boolean =>
+export const isPlainName = (name: string): boolean =>
   name !== "" && name.length <= LONGEST_NAME && !name.startsWith("-") && !/\s/.test(name);
 
 const isSeverity = (value: unknown): value is Severity => SEVERITIES.includes(value as Severity);
@@ -158,7 +158,7 @@ interface Facts {
   releaseTimes: Map<string, Json>;
 }
 
-function directPackages(manifest: Json): Map<string, string> {
+export function directPackages(manifest: Json): Map<string, string> {
   const direct = new Map<string, string>();
   for (const list of DIRECT_LISTS) {
     for (const [name, range] of Object.entries(objectOr(manifest[list]))) {
@@ -338,6 +338,12 @@ function describeFacts(update: PackageUpdate, newRange: string): string {
 
 function updateJob({ id, update, newRange }: Candidate, mayMergeAlone: boolean): Job {
   return { id, title: `Update ${update.name} from ${update.from} to ${update.to}`, instructions: describeFacts(update, newRange), mayMergeAlone, package: update };
+}
+
+/** The job for an update that a person approved something for. Undefined if package.json asks for the package in an unusual way. */
+export function approvedUpdateJob(update: PackageUpdate): Job | undefined {
+  const newRange = newRangeOf(update.range, update.to);
+  return newRange === undefined ? undefined : updateJob({ id: updateJobId(update.name, update.to), update, newRange }, false);
 }
 
 function lockfileJob(packages: { name: string; severity: Severity; range: string }[]): Job {

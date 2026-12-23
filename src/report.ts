@@ -1,7 +1,9 @@
 import type { CommandCount } from "./flaky-check.ts";
-import { isGroup, updatesOf, type Job } from "./job.ts";
+import { updatesOf, type Job } from "./job.ts";
 import { localTime, zoneOf } from "./local-time.ts";
 import { duration, type DebtCount } from "./log-story.ts";
+import type { Marks } from "./marks.ts";
+import { APPROVE_COMMAND, APPROVE_HINT, findNotSolved, NOT_SOLVED, type NotSolved } from "./not-solved.ts";
 import { needsDecision, type FinishedJob, type OpenPull, type ReportFacts } from "./report-facts.ts";
 import { describeFailing, describeFlaky, describeRebuild, describeSplit, fixedByOpen, GROUPS, headline, listUpdates, pullsIn, stepsToTake } from "./sentences.ts";
 import { describeSpent, dollars } from "./spending.ts";
@@ -24,8 +26,8 @@ export type Paragraph = { text: string } | { why: string };
 export const sentence = (text: string): string => safeWords(text, LONGEST_SENTENCE);
 
 /** Items 1 and 2 of the page, which `report.md` and the issue start with. */
-export function writeAnswer(facts: ReportFacts): string[] {
-  return [`**${sentence(headline(facts))}**`, "", "## What to do now", "", ...stepsToTake(facts).map((step, index) => `${index + 1}. ${sentence(step)}`)];
+export function writeAnswer(facts: ReportFacts, solutions = 0): string[] {
+  return [`**${sentence(headline(facts))}**`, "", "## What to do now", "", ...stepsToTake(facts, solutions).map((step, index) => `${index + 1}. ${sentence(step)}`)];
 }
 
 const reasonText = (reason: string): string => safeWords(reason, LONGEST_REASON);
@@ -53,7 +55,7 @@ function describeJob({ id, title }: Job, link: string | null): string {
 
 /** The same, and for a group every package with its old and new version. */
 const describeWhole = (job: Job, link: string | null): string =>
-  `${describeJob(job, link)}${isGroup(job) ? `, with ${sentence(listUpdates(updatesOf(job)))}` : ""}`;
+  `${describeJob(job, link)}${job.package?.kind === "group" ? `, with ${sentence(listUpdates(updatesOf(job)))}` : ""}`;
 
 function describeEnd({ record, stoppedBecause, lastSign }: ReportFacts): string {
   if (record.finishedAt !== null) {
@@ -97,7 +99,7 @@ function describeTechnical({ review, firstFailure }: OpenPull): string {
 function describeOpen(pull: OpenPull): string {
   const { job, link, reasons, isFromEarlierNight } = pull;
   const why = reasons.length === 0 ? "" : `: ${reasons.map(reasonText).join("; ")}`;
-  return `${describeWhole(job, link)}${isFromEarlierNight ? ", from an earlier night" : ""}${why}${describeTechnical(pull)}`;
+  return `${describeWhole(job, link)}${isFromEarlierNight ? ", from an earlier night" : ""}${job.approved === undefined ? "" : ", made from a solution that you approved"}${why}${describeTechnical(pull)}`;
 }
 
 const describeParked = ({ state }: FinishedJob): string =>
@@ -221,14 +223,27 @@ function describeParagraph(paragraph: Paragraph): string[] {
     : [`*There is no paragraph by the reporter, an AI model: ${reasonText(paragraph.why)}*`];
 }
 
+function writeNotSolved(found: readonly NotSolved[]): string[] {
+  const command = found.some(({ canApprove }) => canApprove) ? [`The approve command: \`${APPROVE_COMMAND}\`. ${APPROVE_HINT}`, ""] : [];
+  return found.length === 0 ? [] : [...command, ...foldRest(found.map(({ jobId, title, problem, suggestion, risk, note }) => [
+    `- **${sentence(title)}** (\`${jobId}\`)`,
+    `  - The problem: ${sentence(problem)}`,
+    ...(suggestion === undefined ? [] : [`  - Suggested solution: ${sentence(suggestion)}`]),
+    ...(risk === undefined ? [] : [`  - What could go wrong: ${sentence(risk)}`]),
+    `  - ${sentence(note)}`,
+  ].join("\n")))];
+}
+
 /** The whole report as Markdown. */
-export function writeMarkdown(facts: ReportFacts, paragraph: Paragraph): string {
+export function writeMarkdown(facts: ReportFacts, paragraph: Paragraph, marks?: Marks): string {
+  const notSolved = findNotSolved(facts, marks);
   const { open, merged, decided, rejected, secondTry, troubles } = facts;
   const mergedLines = [
     ...merged.map(({ state, link }) => `${describeWhole(state.job, link)}: ${reasonText(state.undo ?? "how to undo it was not saved")}`),
     ...decided.map(({ job, link, how }) => `${describeWhole(job, link)}: ${how} by a person`),
   ];
   const sections: [string, string[]][] = [
+    [NOT_SOLVED, writeNotSolved(notSolved)],
     ["At a glance", glance(facts)],
     ["Needs you", needsYou(facts)],
     ["Merge in this order", open.length === 0 ? [] : mergeOrder(facts)],
@@ -249,7 +264,7 @@ export function writeMarkdown(facts: ReportFacts, paragraph: Paragraph): string 
   return [
     `# NightShift report, ${localTime(facts.record.start)}`,
     "",
-    ...writeAnswer(facts),
+    ...writeAnswer(facts, notSolved.filter(({ canApprove }) => canApprove).length),
     "",
     ...describeParagraph(paragraph),
     ...sections.filter(([, lines]) => lines.length > 0).flatMap(([name, lines]) => ["", `## ${name}`, "", ...lines]),

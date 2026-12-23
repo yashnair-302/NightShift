@@ -10,7 +10,7 @@ import type { Step } from "./steps.ts";
 export interface StepLogEntry {
   /** The scouts, the foreman and the shift run outside a job, so they use their own name as job id and step. */
   jobId: string;
-  step: StepName | "scout" | "dependency-scout" | "foreman" | "queue" | "shift" | "reporter" | "rebuild" | "worktrees" | "flaky-tests";
+  step: StepName | "scout" | "dependency-scout" | "foreman" | "queue" | "shift" | "reporter" | "rebuild" | "worktrees" | "flaky-tests" | "approvals";
   attempt: number;
   /**
    * `asked` comes before every run of a model. `tirion` and `changed` report a fixer run, `agent` an agent's answer,
@@ -18,10 +18,11 @@ export interface StepLogEntry {
    * the shift stopped, which is not a failure. `rebuild` says what became of a conflicting or
    * outdated pull request, `split` of a group of updates that did not pass, and `flaky`
    * how a flaky test check went or why there was none. `timeout` means that a job's tests only ran out of time.
+   * `approved` says what a person decided about a solution, and `used` which job an approval became.
    */
   event: "started" | "finished" | "failed" | "unfinished" | "asked" | "tirion" | "changed" | "npm" | "agent" | "reviewed"
     | "paused" | "resumed" | "waiting" | "changed-order" | "restarted" | "heartbeat" | "numbers" | "cap"
-    | "rebuild" | "split" | "flaky" | "timeout";
+    | "rebuild" | "split" | "flaky" | "timeout" | "approved" | "used";
   detail?: string;
   data?: Record<string, unknown>;
 }

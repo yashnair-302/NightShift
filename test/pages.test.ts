@@ -110,7 +110,7 @@ describe("a normal night", () => {
     }
     const headings = [...page.matchAll(/<h2(?: id="[a-z]+")?>([^<]*)<\/h2>/g)].map(([, name]) => name);
     expect(headings).toEqual([
-      "What to do now", "The open pull requests", "What went wrong", "The night as a timeline", "Before and after", "Left out and why", "Tests that were run again",
+      "What to do now", "Not solved, and what could help", "The open pull requests", "What went wrong", "The night as a timeline", "Before and after", "Left out and why", "Tests that were run again",
       "Rebuilt pull requests",
     ]);
     for (const name of ["Ready to merge (2)", "Look first (2)", "Do not merge yet (1)", "Can be closed (1)"]) {

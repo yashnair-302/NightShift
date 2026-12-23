@@ -61,6 +61,9 @@ export const numberBox = (section: SectionId, value: string, label: string): Htm
 /** The folder is a name that `shift-folders.ts` accepted: digits, dashes and a T. */
 export const linkToShift = (folder: string, label: string): Html => html`<a class="plain" href="${folder}/${REPORT_PAGE}">${label}</a>`;
 
+/** The same from the page of another shift. */
+export const linkToOtherShift = (folder: string, label: string): Html => html`<a class="plain" href="../${folder}/${REPORT_PAGE}">${label}</a>`;
+
 /** Folded away. It opens without a script. */
 export const details = (summary: string, body: Html): Html => html`<details><summary>${summary}</summary>${body}</details>`;
 

@@ -126,7 +126,7 @@ function describeIssue({ line, message }: SonarIssue): string {
   return `- ${place}: ${JSON.stringify(message)}`;
 }
 
-function jobFrom({ id, file, rule, type, issues }: Candidate): Job {
+export function jobFrom({ id, file, rule, type, issues }: Candidate): Job {
   return {
     id,
     title: `Fix ${rule} in ${file}`,

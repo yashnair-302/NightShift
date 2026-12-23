@@ -13,6 +13,7 @@ import type { FakeAnswer } from "./fixtures/fake-claude.ts";
 import type { FakeDocker } from "./fixtures/fake-docker.ts";
 import type { FakeGitHub } from "./fixtures/fake-gh.ts";
 import type { FakeRun } from "./fixtures/fake-tirion.ts";
+import { person } from "./solution-setup.ts";
 import { createTarget, gitIn, planRuns, settingsFor } from "./target-repo.ts";
 
 export const LIMIT = 180_000;
@@ -79,8 +80,11 @@ export async function setUpNight({ answers, tirion, files, hasIssue = false, fai
   };
   const shift = (start: number, minutes: number, seams: TestSeams = {}) =>
     runCli(["shift", file, "--until", minutesAfter(start, minutes)], target.root, { ...seamsFor(services, planFolder), clock: fastClock(start), ...seams });
+  /** The approve command at that time, with a person who gives these answers. */
+  const approve = (start: number, answers: string[], seams: TestSeams = {}) =>
+    runCli(["approve", file], target.root, { ...seamsFor(services, planFolder), clock: fastClock(start), terminal: person(...answers), ...seams });
   return {
-    ...target, services, recorded, shift, headOf, commitAndPush,
+    ...target, services, recorded, shift, approve, print, headOf, commitAndPush,
     changeGitHub: (changes: Partial<FakeGitHub>) => change<FakeGitHub>("github.json", changes),
     changeDocker: (changes: Partial<FakeDocker>) => change<FakeDocker>("docker.json", changes),
     github: () => readGitHub(services),

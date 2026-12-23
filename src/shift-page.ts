@@ -1,4 +1,9 @@
-import { details, html, link, linkToIndex, NOTHING, numberBox, writePage, type Html, type SectionId } from "./html.ts";
+import type { Marks } from "./marks.ts";
+import {
+  ALREADY_SOLVED, APPROVE_COMMAND, APPROVE_HINT, countSolved, findNotSolved, isSolvedNow, NOT_SOLVED, stillToDo, tellPull, type NotSolved,
+} from "./not-solved.ts";
+import { details, html, link, linkToIndex, linkToOtherShift, NOTHING, numberBox, writePage, type Html, type SectionId } from "./html.ts";
+import type { Job } from "./job.ts";
 import { localClock, localDate, localTime, zoneOf } from "./local-time.ts";
 import { duration, type DebtCount, type Span } from "./log-story.ts";
 import type { Check, PullGroup } from "./pull-facts.ts";
@@ -17,6 +22,14 @@ import { wentWrong, type Trouble } from "./went-wrong.ts";
 const MOST_SHOWN = 10;
 const MOST_CARDS = 5;
 const MOST_NAMES = 20;
+
+/** What a page knows beside the facts of its own shift. */
+export interface PageView {
+  /** The newest answers about what the page names, or undefined before the first check. */
+  marks?: Marks | undefined;
+  /** The folder of the newest shift, only on the page of an older one. */
+  newest?: string | undefined;
+}
 
 const SIGNS: Record<Check["result"], string> = { good: "✓", bad: "✗", unsure: "!", unknown: "?" };
 
@@ -65,21 +78,34 @@ function describePlace({ group }: OpenPull, place: number): string {
   return group === "not yet" ? `Number ${place} in the merge order, but only once it is put right` : `Number ${place} in the merge order`;
 }
 
-function writeCard(pull: OpenPull, place: number): Html {
+/** The address of another pull request of the same project. */
+const otherPull = (address: string, number: number): string => `${address.slice(0, address.lastIndexOf("/") + 1)}${number}`;
+
+function writeNow(pull: OpenPull, { marks, newest }: PageView): Html {
+  const told = tellPull(marks, pull.number);
+  const small = html`<p>${link(pull.link, `Pull request ${pull.number}`)}</p>`;
+  if (told?.isDone === true) {
+    return html`<p><strong>${told.text}</strong>${told.by === undefined ? NOTHING : html` ${link(otherPull(pull.link, told.by), `Open pull request ${told.by}`)}`}</p>${small}`;
+  }
+  return html`<p>${newest === undefined ? "" : "Advice at that time: "}<strong>${recommendation(pull)}</strong></p>${
+    told === undefined ? NOTHING : html`<p class="quiet">${told.text}</p>`}
+<p>${link(pull.link, `Open pull request ${pull.number}`, "button")}</p>`;
+}
+
+function writeCard(pull: OpenPull, place: number, view: PageView): Html {
   const { what, why } = describeChange(pull.job);
   return html`<li class="card" id="pull-${pull.number}">
 <p class="place">${describePlace(pull, place)}${pull.isFromEarlierNight ? ", from an earlier night" : ""}</p>
 <h4>${what}</h4>
 <p>${why}</p>
-<p><strong>${recommendation(pull)}</strong></p>
+${pull.job.approved === undefined ? NOTHING : html`<p>It was made from a solution that you approved.</p>`}${writeNow(pull, view)}
 <ul class="checks">${pull.checks.map(writeCheck)}</ul>
 <p class="place">${describeInShort(pull)}</p>
-<p>${link(pull.link, `Open pull request ${pull.number}`, "button")}</p>
 ${writeDetails(pull)}
 </li>`;
 }
 
-function writeCards(facts: ReportFacts): Html {
+function writeCards(facts: ReportFacts, view: PageView): Html {
   const { open, recheckedAt } = facts;
   if (open.length === 0) {
     return html`<p>There is no open pull request from NightShift, as far as it knows.</p>`;
@@ -88,16 +114,17 @@ function writeCards(facts: ReportFacts): Html {
   const orderNote = open.length > 1 ? " The cards are in the order in which to merge them, which NightShift tried out." : "";
   return html`<p>${checked}${orderNote}</p><p>${UNDO}</p>${GROUPS.map(({ group, name, meaning }) => {
     const pulls = pullsIn(facts, group);
-    const cards = pulls.map((pull) => writeCard(pull, open.indexOf(pull) + 1));
+    const cards = pulls.map((pull) => writeCard(pull, open.indexOf(pull) + 1, view));
     return pulls.length === 0 ? NOTHING : html`<h3 id="${SECTIONS[group]}">${name} (${pulls.length})</h3><p class="quiet">${meaning}</p>${
       folded(cards, (some) => html`<ol class="cards">${some}</ol>`, MOST_CARDS)}`;
   })}`;
 }
 
-const writeTrouble = ({ time, what, means, needsYou, act }: Trouble): Html =>
-  html`${time === null ? "" : `${localTime(time)}: `}<strong>${what}</strong><br>${means}<br>${needsYou ? "This needs you: " : ""}${act}`;
+const writeTrouble = ({ time, what, means, needsYou, act, jobId }: Trouble, { marks }: PageView): Html => (isSolvedNow(marks, jobId)
+  ? html`<strong>${what}</strong><br>${ALREADY_SOLVED}`
+  : html`${time === null ? "" : `${localTime(time)}: `}<strong>${what}</strong><br>${means}<br>${needsYou ? "This needs you: " : ""}${act}`);
 
-function writeWrong(facts: ReportFacts): Html {
+function writeWrong(facts: ReportFacts, view: PageView): Html {
   const troubles = wentWrong(facts);
   const unknown = facts.notKnown.length === 0 ? NOTHING : html`<p>Not known for this shift: ${facts.notKnown.join("; ")}.</p>`;
   if (troubles.length === 0) {
@@ -105,7 +132,19 @@ function writeWrong(facts: ReportFacts): Html {
   }
   const needs = troubles.filter(({ needsYou }) => needsYou).length;
   return html`<p>${count(troubles.length, "thing")} went wrong or took a wait. Of these, ${needs === 0 ? "none" : needs} need${needs === 1 ? "s" : ""} you.</p>${unknown}${
-    bullets(troubles.map(writeTrouble))}`;
+    bullets(troubles.map((trouble) => writeTrouble(trouble, view)))}`;
+}
+
+function writeNotSolved(found: readonly NotSolved[]): Html {
+  const command = html`<p>The approve command: <code>${APPROVE_COMMAND}</code><br>${APPROVE_HINT}</p>`;
+  const cards = found.map(({ title, problem, suggestion, risk, note }) => html`<li class="card">
+<h3>${title}</h3>
+<p>The problem: ${problem}</p>
+${suggestion === undefined ? NOTHING : html`<p>Suggested solution: ${suggestion}</p>`}${risk === undefined ? NOTHING : html`<p>What could go wrong: ${risk}</p>`}
+<p><strong>${note}</strong></p>
+</li>`);
+  return found.length === 0 ? NOTHING : html`<h2>${NOT_SOLVED}</h2>
+${found.some(({ canApprove }) => canApprove) ? command : NOTHING}${folded(cards, (some) => html`<ul class="plain-list">${some}</ul>`, MOST_CARDS)}`;
 }
 
 const LANES: { name: string; kinds: Span["kind"][]; style: string }[] = [
@@ -151,7 +190,17 @@ function writeBars({ timeline, record, lastSign, parked }: ReportFacts): Html {
 ${LEGEND}`;
 }
 
-function writeJob(span: Span, facts: ReportFacts): Html {
+/** What is known now about a job of the night that was not solved then. */
+function writeSince(job: Job | undefined, { finished }: ReportFacts, { marks }: PageView): Html {
+  const number = finished.find(({ state }) => state.job.id === job?.id && state.outcome !== "merged")?.state.prNumber ?? null;
+  const told = number === null ? undefined : tellPull(marks, number);
+  if (told?.isDone === true) {
+    return html`<p>Since then: ${told.text}</p>`;
+  }
+  return isSolvedNow(marks, job?.id) ? html`<p>Since then: ${ALREADY_SOLVED}</p>` : NOTHING;
+}
+
+function writeJob(span: Span, facts: ReportFacts, view: PageView): Html {
   const job = findJob(span, facts);
   const { what, why } = job === undefined ? { what: "What this work was is not known.", why: "Not known." } : describeChange(job);
   const { word, rest } = describeEnding(span, facts);
@@ -160,7 +209,7 @@ function writeJob(span: Span, facts: ReportFacts): Html {
   const list = steps === null
     ? html`<p>Its steps are not known.</p>`
     : html`<ol>${steps.map(({ time, text }) => html`<li>${localClock(time)} ${text}</li>`)}</ol>`;
-  return html`<h3>${what}</h3><p>Why: ${why}</p><p><strong>${word}</strong>${ending}</p>${details("Details", list)}`;
+  return html`<h3>${what}</h3><p>Why: ${why}</p><p><strong>${word}</strong>${ending}</p>${writeSince(job, facts, view)}${details("Details", list)}`;
 }
 
 function writeStill(span: Span): Html {
@@ -169,20 +218,20 @@ function writeStill(span: Span): Html {
 }
 
 /** One part of the night. Its date is only there if the part before it started on another day. */
-function writePart(span: Span, before: Span | undefined, facts: ReportFacts): Html {
+function writePart(span: Span, before: Span | undefined, facts: ReportFacts, view: PageView): Html {
   const day = localDate(span.start);
   const date = before !== undefined && localDate(before.start) === day ? "" : `${day} `;
   return html`<li><p class="quiet">${date}${localClock(span.start)} to ${localClock(span.end)}, ${describeLength(span)}</p>${
-    span.kind === "job" ? writeJob(span, facts) : writeStill(span)}</li>`;
+    span.kind === "job" ? writeJob(span, facts, view) : writeStill(span)}</li>`;
 }
 
-function writeTimeline(facts: ReportFacts): Html {
+function writeTimeline(facts: ReportFacts, view: PageView): Html {
   const { timeline } = facts;
   if (timeline.length === 0) {
     return html`<p>When NightShift worked is not known, or there was no work: it noted no work, pause or restart.</p>`;
   }
   return html`${writeBars(facts)}
-<ol class="story">${timeline.map((span, index) => writePart(span, timeline[index - 1], facts))}</ol>`;
+<ol class="story">${timeline.map((span, index) => writePart(span, timeline[index - 1], facts, view))}</ol>`;
 }
 
 const known = (value: number | null | undefined): string => (value === null || value === undefined ? "not known" : String(value));
@@ -265,27 +314,49 @@ const writeParagraph = (paragraph: Paragraph): Html => ("text" in paragraph && !
   ? html`<blockquote>${oneLine(paragraph.text, 1_000)}</blockquote>`
   : NOTHING);
 
+/** That the report is old, and how much of it is solved since then. */
+function writeNote(facts: ReportFacts, { marks, newest }: PageView): Html {
+  const solved = countSolved(facts, marks);
+  const old = newest === undefined ? NOTHING : html`This is an old report. Things may have changed since then. ${linkToOtherShift(newest, "Open the newest report")}`;
+  const between = newest === undefined || solved === undefined ? NOTHING : html`<br>`;
+  return newest === undefined && solved === undefined ? NOTHING : html`<p class="note">${old}${between}${solved ?? ""}</p>`;
+}
+
+function writeChecked({ marks }: PageView): Html {
+  if (marks === undefined) {
+    return NOTHING;
+  }
+  const { checkedAt, triedAt } = marks;
+  const last = checkedAt === null ? "It has not been checked yet what changed since then." : `Checked last at ${localTime(checkedAt)}.`;
+  const failed = checkedAt === triedAt ? "" : ` The check at ${localTime(triedAt)} did not reach everything, so some of this is only what was known last.`;
+  return html`<p class="quiet">${last}${failed}</p>`;
+}
+
 /** One shift as a whole page. */
-export function writeShiftPage(facts: ReportFacts, paragraph: Paragraph): string {
+export function writeShiftPage(facts: ReportFacts, paragraph: Paragraph, view: PageView = {}): string {
   const { rebuilds, splits, leftOut } = facts;
+  const notSolved = findNotSolved(facts, view.marks);
+  const steps = stepsToTake(stillToDo(facts, view.marks), notSolved.filter(({ canApprove }) => canApprove).length);
   return writePage(`NightShift, ${localTime(facts.record.start)}`, html`<header>
 <p>${linkToIndex("All shifts")}</p>
+${writeNote(facts, view)}
 <h1>NightShift report, ${localTime(facts.record.start)}</h1>
 <p class="answer">${headline(facts)}</p>
 <p class="quiet">${PULL_REQUEST}</p>
 ${writeBoxes(facts)}
-${writeHead(facts)}
+${writeHead(facts)}${writeChecked(view)}
 </header>
 <main>
-<h2>What to do now</h2>
-<ol class="steps">${stepsToTake(facts).map((step) => html`<li>${step}</li>`)}</ol>
+<h2>${view.newest === undefined ? "What to do now" : "What to do then"}</h2>
+<ol class="steps">${steps.map((step) => html`<li>${step}</li>`)}</ol>
 ${writeParagraph(paragraph)}
+${writeNotSolved(notSolved)}
 <h2>The open pull requests</h2>
-${writeCards(facts)}
+${writeCards(facts, view)}
 <h2 id="wrong">What went wrong</h2>
-${writeWrong(facts)}
+${writeWrong(facts, view)}
 <h2>The night as a timeline</h2>
-${writeTimeline(facts)}
+${writeTimeline(facts, view)}
 <h2 id="numbers">Before and after</h2>
 ${writeNumbers(facts)}
 <h2>Left out and why</h2>

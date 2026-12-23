@@ -20,7 +20,7 @@ export const publicFacts = (facts: ReportFacts): ReportFacts =>
 
 export const factsText = (facts: ReportFacts): string => `${JSON.stringify({ version: VERSION, facts })}\n`;
 
-async function readSaved(folder: string): Promise<ReportFacts | undefined> {
+export async function readSaved(folder: string): Promise<ReportFacts | undefined> {
   const { version, facts } = ((await readJson(path.join(folder, FACTS_FILE))) ?? {}) as { version?: unknown; facts?: Partial<ReportFacts> };
   const lists = [facts?.open, facts?.finished, facts?.troubles, facts?.timeline, facts?.mergeOrder, facts?.notKnown];
   return version === VERSION && typeof facts?.record?.start === "string" && lists.every(Array.isArray) ? (facts as ReportFacts) : undefined;
