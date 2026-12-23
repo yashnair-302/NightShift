@@ -133,6 +133,8 @@ export type Review = {
   commit: string;
   verdict: ReviewVerdict;
   reason: string;
+  /** One sentence for someone who does not program. Only the pages show it. Absent if there is none that may be shown. */
+  simple?: string;
   /** What to change after a rejection, else "". */
   advice: string;
   /** After any of these, only a person may merge, whatever the verdict. */

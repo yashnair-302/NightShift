@@ -6,6 +6,7 @@ import { finishShift, readShift } from "../src/shift-record.ts";
 import { lockState } from "../src/state-lock.ts";
 import { readGitHub, seamsFor, writeFakes } from "./fake-services.ts";
 import { at, job, openReport, ready, setUp, type Night } from "./night.ts";
+import { expectSimple } from "./page-words.ts";
 import { gitIn, settingsFor } from "./target-repo.ts";
 
 /** A night on disk, and a real repo with two commits that touch the same line. Nothing is pushed, so git needs no shell. */
@@ -56,6 +57,7 @@ test("report and dashboard write the pages with sizes and conflicts from real gi
   expect(await run("report")).toBe(0);
   expect(print).toHaveBeenLastCalledWith(path.join(folder, "report.md"));
   const text = await page();
+  expectSimple(text);
   expect(text).toContain("<li>Merge pull request 1.</li>");
   expect(text).toContain("<li>Leave pull request 2 for now: after the others are merged, it conflicts, and the next shift tries to make it again.</li>");
   expect(text).toContain("2 files, 2 lines added and 1 removed. It changed code or other files and 1 test file.");

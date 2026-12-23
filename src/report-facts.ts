@@ -7,7 +7,7 @@ import { plainOrder } from "./foreman.ts";
 import type { Git } from "./git.ts";
 import { isGroup, PERSON_DECIDES, updatesOf, type FirstFailure, type Job, type JobState, type Review } from "./job.ts";
 import {
-  baseIn, debtIn, goneTime, jobTime, rebuildsIn, rejectionsIn, spentIn, splitsIn, stopReason, timelineIn, troublesIn, useByRole,
+  baseIn, debtIn, goneTime, jobOf, jobTime, rebuildsIn, rejectionsIn, spentIn, splitsIn, stopReason, timelineIn, troublesIn, useByRole,
   type DebtCount, type Event, type Rejection, type RoleUse, type Span,
 } from "./log-story.ts";
 import { tryMerges, type MergeTry } from "./merge-order.ts";
@@ -20,6 +20,7 @@ import { describeReview, reviewOf } from "./review.ts";
 import type { Settings } from "./settings.ts";
 import { SetupError } from "./setup-error.ts";
 import { readShift, type ShiftRecord } from "./shift-record.ts";
+import { nameJob } from "./simple-words.ts";
 import { ASSUMED_PART, type Spent } from "./spending.ts";
 import { readLog, type LoggedEntry } from "./step-log.ts";
 import { finalStateOf } from "./workflow.ts";
@@ -75,6 +76,8 @@ export const needsDecision = ({ state }: FinishedJob): boolean => !isGroup(state
 export interface LeftOut {
   reason: string;
   names: string[];
+  /** What each of them is in words for the pages, in the same order. Absent in older saved facts. */
+  titles?: string[];
 }
 
 export interface ReportFacts {
@@ -86,6 +89,8 @@ export interface ReportFacts {
   /** What this shift's files do not tell, in words. */
   notKnown: string[];
   timeline: Span[];
+  /** The jobs of the timeline that did not end in this shift. Absent in older saved facts. */
+  unfinished?: Job[];
   /** The shift's own end, or null if none was recorded. */
   stoppedBecause: string | undefined;
   lastSign: string;
@@ -211,8 +216,11 @@ function nameOfSkip({ name, file, rule }: ScoutSkip): string {
   return typeof name === "string" ? name : `${String(rule)} in ${typeof file === "string" ? file : "the project"}`;
 }
 
+const titleOfSkip = ({ name, file }: ScoutSkip): string =>
+  (typeof name === "string" ? `The package ${name}` : `What SonarQube found in ${typeof file === "string" ? file : "the project as a whole"}`);
+
 async function findLeftOut(stateFolder: string, entries: readonly LoggedEntry[], queue: readonly QueueEntry[], start: string): Promise<LeftOut[]> {
-  const found: { name: string; reason: string }[] = [];
+  const found: { name: string; title: string; reason: string }[] = [];
   // A job of the queue is told about there, such as a risky fix that a person must merge.
   const known = new Set(queue.map(({ job }) => job.id));
   for (const [folder, step] of [["debt", "scout"], ["dependencies", "dependency-scout"]] as const) {
@@ -222,25 +230,27 @@ async function findLeftOut(stateFolder: string, entries: readonly LoggedEntry[],
     }
     const list = (await readJson(path.join(stateFolder, "scouts", folder, "skipped.json"))) as { skipped?: unknown } | undefined;
     const skips = Array.isArray(list?.skipped) ? (list.skipped as ScoutSkip[]) : [];
-    found.push(...skips.filter(({ id }) => !known.has(String(id))).map((skip) => ({ name: nameOfSkip(skip), reason: String(skip.reason) })));
+    found.push(...skips.filter(({ id }) => !known.has(String(id))).map((skip) => ({ name: nameOfSkip(skip), title: titleOfSkip(skip), reason: String(skip.reason) })));
   }
   for (const { job, status, reason, updatedAt } of queue) {
     if (updatedAt >= start && (status === "skipped" || status === "queued")) {
-      found.push({ name: job.id, reason: status === "queued" ? "still in the queue when the shift ended" : reason ?? "no reason given" });
+      found.push({ name: job.id, title: nameJob(job), reason: status === "queued" ? "still in the queue when the shift ended" : reason ?? "no reason given" });
     }
   }
   // Work of finished jobs, as the latest plan decided. It is in no queue, so only the log knows.
   const latestPlan = entries.findLast(({ step, event, data }) => step === "queue" && event === "finished" && data !== undefined);
   const neverAgain = latestPlan?.data?.["neverAgain"];
   for (const { title, why } of Array.isArray(neverAgain) ? (neverAgain as Record<string, unknown>[]) : []) {
-    found.push({ name: String(title), reason: String(why) });
+    found.push({ name: String(title), title: String(title), reason: String(why) });
   }
-  const groups = new Map<string, string[]>();
-  for (const { name, reason } of found) {
-    const group = groupOfReason(reason);
-    groups.set(group, [...(groups.get(group) ?? []), name]);
+  const groups = new Map<string, { names: string[]; titles: string[] }>();
+  for (const { name, title, reason } of found) {
+    const group = groups.get(groupOfReason(reason)) ?? { names: [], titles: [] };
+    group.names.push(name);
+    group.titles.push(title);
+    groups.set(groupOfReason(reason), group);
   }
-  return [...groups].map(([reason, names]) => ({ reason, names })).toSorted((one, other) => other.names.length - one.names.length);
+  return [...groups].map(([reason, group]) => ({ reason, ...group })).toSorted((one, other) => other.names.length - one.names.length);
 }
 
 const passedAll = ({ attempt, commit, resetTo, checks }: JobState): boolean =>
@@ -367,13 +377,16 @@ export async function collectFacts(place: ReportPlace, earlier?: ShiftRecord): P
   });
   const lastSign = entries.findLast(({ jobId }) => jobId !== "reporter")?.time ?? record.start;
   const end = Date.parse(record.finishedAt ?? lastSign);
+  const timeline = timelineIn(entries);
+  const inTimeline = new Set(timeline.filter(({ kind }) => kind === "job").map((span) => jobOf(span).id));
 
   return {
     record,
     seenAt: now().toISOString(),
     sonarLink: `https://sonarcloud.io/project/overview?id=${encodeURIComponent(settings.sonarProjectKey)}`,
     notKnown: findUnknown(earlier !== undefined, entries, endedNow.size - finished.length),
-    timeline: timelineIn(entries),
+    timeline,
+    unfinished: records.map(({ job }) => job).filter(({ id }) => inTimeline.has(id) && !endedNow.has(id)),
     stoppedBecause: record.finished ? undefined : stopReason(entries),
     lastSign,
     ranMs: Math.max(0, end - Date.parse(record.start) - goneTime(entries)),

@@ -75,11 +75,11 @@ test("only the shift itself updates its own open issue, and never someone else's
   const { issues, options, calls } = fakeHub();
   await ensureIssue(facts, { ...options, mayUpdate: false });
   const { body } = issues[0]!;
-  const changed = { ...facts, troubles: [{ time: facts.lastSign, kind: "gap" as const, text: "nothing was logged" }] };
+  const changed = { ...facts, troubles: [{ time: facts.lastSign, kind: "gap" as const, text: "nothing was logged for 1 h 5 min" }] };
   expect(await ensureIssue(changed, { ...options, mayUpdate: false })).toBe("issue 1 is already there");
   expect(issues[0]!.body).toBe(body);
   expect(await ensureIssue(changed, { ...options, mayUpdate: true })).toBe("updated issue 1");
-  expect(issues[0]!.body).toContain("nothing was logged");
+  expect(issues[0]!.body).toContain("NightShift gave no sign of life for 1 h 5 min.");
 
   issues[0]!.state = "closed";
   expect(await ensureIssue(facts, { ...options, mayUpdate: true })).toBe("issue 1 is already there");

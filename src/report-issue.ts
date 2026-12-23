@@ -1,9 +1,12 @@
 import type { GitHub, Issue } from "./github.ts";
 import { localTime } from "./local-time.ts";
 import type { OpenPull, ReportFacts } from "./report-facts.ts";
-import { sentence, writeAnswer, writeRebuilds, writeSplits } from "./report.ts";
-import { describeChange, describeRisks, describeSize, GROUPS, pullsIn, recommendation } from "./sentences.ts";
+import { sentence, writeAnswer } from "./report.ts";
+import {
+  describeChange, describeCheck, describeRisks, describeSize, GROUPS, PULL_REQUEST, pullsIn, recommendation, tellRebuild, tellSplit,
+} from "./sentences.ts";
 import type { ShiftRecord } from "./shift-record.ts";
+import { nameWork } from "./simple-words.ts";
 import type { Patiently } from "./temporary-problem.ts";
 import { wentWrong } from "./went-wrong.ts";
 
@@ -17,7 +20,7 @@ export const issueTitle = ({ record }: ReportFacts): string => `NightShift repor
 
 function writePull(pull: OpenPull): string {
   const { what, why } = describeChange(pull.job);
-  const checks = pull.checks.map(({ name, words }) => `${name}: ${words}`).join("; ");
+  const checks = pull.checks.map(describeCheck).map(({ name, words }) => `${name}: ${words}`).join("; ");
   return [
     `- [pull request ${pull.number}](${pull.link}): ${sentence(what)} ${sentence(why)}`,
     `  **${sentence(recommendation(pull))}**`,
@@ -27,14 +30,27 @@ function writePull(pull: OpenPull): string {
 
 const section = (name: string, lines: readonly string[]): string[] => (lines.length === 0 ? [] : [`## ${name}`, ...lines]);
 
+const writeRebuilds = ({ rebuilds }: ReportFacts): string[] => rebuilds.map((rebuild) => {
+  const { word, before, pull, after } = tellRebuild(rebuild);
+  const newer = pull === undefined ? "" : `[pull request ${pull.number}](${pull.link})`;
+  return `- [pull request ${rebuild.number}](${rebuild.link}) ${sentence(nameWork(rebuild.title) ?? "")}: **${word}**${before}${newer}${after.startsWith(" ") ? " " : ""}${sentence(after)}`;
+});
+
+const writeSplits = ({ splits }: ReportFacts): string[] => splits.map((split) => {
+  const { word, after } = tellSplit(split);
+  const place = split.link === null ? "" : `[pull request ${split.number}](${split.link}) `;
+  return `- ${place}${sentence(nameWork(split.title) ?? "A group of updates")}: **${word}**${sentence(after)}`;
+});
+
 /** Items 1 to 4 of the shift's page as Markdown, and what became of replaced pull requests and of groups. */
 export function writeIssue(facts: ReportFacts): string {
   const troubles = wentWrong(facts);
   const blocks = [
     markerOf(facts.record),
     writeAnswer(facts).join("\n"),
+    PULL_REQUEST,
     "## The open pull requests",
-    ...(facts.open.length === 0 ? ["There is none from the crew."] : []),
+    ...(facts.open.length === 0 ? ["There is none from NightShift."] : []),
     ...GROUPS.flatMap(({ group, name }) => {
       const pulls = pullsIn(facts, group);
       return pulls.length === 0 ? [] : [`### ${name} (${pulls.length})`, ...pulls.map(writePull)];
@@ -42,9 +58,10 @@ export function writeIssue(facts: ReportFacts): string {
     ...section("Rebuilt pull requests", writeRebuilds(facts)),
     ...section("Groups that were split up", writeSplits(facts)),
     "## What went wrong",
-    ...(troubles.length === 0 ? ["The log names nothing that went wrong."] : []),
+    ...(troubles.length === 0 ? ["NightShift noted nothing that went wrong."] : []),
     ...troubles.map(({ time, what, means, needsYou, act }) =>
       `- ${time === null ? "" : `${localTime(time)}: `}**${sentence(what)}** ${means} ${needsYou ? "This needs you: " : ""}${act}`),
+    "The technical details are in report.md in the shift's folder.",
   ];
   const shown: string[] = [];
   let length = 0;

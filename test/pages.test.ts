@@ -13,11 +13,19 @@ import { readLog } from "../src/step-log.ts";
 import { wentWrong } from "../src/went-wrong.ts";
 import { temporaryDirectory } from "./helpers.ts";
 import { at, fakeGit, job, openReport, ready, reportSettings, setUp, update, type Line, type Night } from "./night.ts";
+import { expectSimple } from "./page-words.ts";
 
 const NOT_REAL = "not-a-real-value";
 const BASE_LINE: Line = [0, { event: "numbers", data: { at: "start", base: "base", openIssues: 12, vulnerablePackages: 3 } }];
 const numbersFrom = (first: number, length: number): number[] => Array.from({ length }, (_, index) => first + index);
 const hex = (number: number): string => number.toString(16).padStart(40, "0");
+
+/** Every page of these tests must hold simple words only. */
+async function readSimplePage(file: string): Promise<string> {
+  const page = await readFile(file, "utf8");
+  expectSimple(page);
+  return page;
+}
 
 /** Builds the pages of one night, and gives their text with what `report.md` and the issue say. */
 async function build(night: Night, git: Git = fakeGit(), now = at(60)) {
@@ -26,8 +34,8 @@ async function build(night: Night, git: Git = fakeGit(), now = at(60)) {
   const read = (file: string) => readFile(file, "utf8");
   return {
     place, folder, ...written,
-    page: await read(path.join(folder, "report.html")),
-    index: await read(path.join(place.runsFolder, "index.html")),
+    page: await readSimplePage(path.join(folder, "report.html")),
+    index: await readSimplePage(path.join(place.runsFolder, "index.html")),
     markdown: await read(written.file),
     issue: writeIssue(written.facts),
   };
@@ -63,14 +71,14 @@ describe("a normal night", () => {
   const broken = withCommits(ready(job("debt-broken"), 4), 4);
   const unread = withCommits(ready(job("debt-unread"), 5, { reviews: [] }), 5);
   const done = withCommits(ready(job("debt-done"), 6), 6);
-  const parked: JobState = { ...initialState(job("debt-parked")), outcome: "parked", parkReason: "both tries failed" };
+  const parked: JobState = { ...initialState(job("debt-parked", { title: "Drop the old login" })), outcome: "parked", parkReason: "both tries failed" };
   const night: Night = {
     states: [vulnerable, smell, major, broken, unread, done, parked],
     recheck: [openReport(vulnerable), openReport(smell), openReport(major), openReport(broken, { hasConflict: true, gate: "failed" }), openReport(unread), openReport(done, { hasConflict: true })],
     lines: [
       BASE_LINE,
       [5, { detail: "job debt-smell" }],
-      [10, { jobId: "debt-smell", step: "fix", event: "paused", detail: "usage limit" }],
+      [10, { jobId: "debt-smell", step: "fix", event: "paused", detail: "Tirion exited with code 75: Claude usage limit reached." }],
       [15, { jobId: "debt-smell", step: "fix", event: "resumed" }],
       [20, { event: "finished", detail: "job debt-smell: parked" }],
       [21, { jobId: "rebuild", step: "rebuild", event: "rebuild", data: { outcome: "fixed", number: 6, jobId: "debt-done" } }],
@@ -89,7 +97,7 @@ describe("a normal night", () => {
     expect(stepsToTake(facts)).toEqual([
       "Merge pull request 1, then 2.",
       "Look at pull requests 5 and 3 before you decide. Each card says why.",
-      "Do not merge pull request 4 yet: it has a conflict with the base branch.",
+      "Do not merge pull request 4 yet. The project has changed in the same place since, so this cannot be merged as it is.",
       "Close pull request 6: nobody needs it any more.",
     ]);
     for (const text of [page, index, markdown, issue]) {
@@ -102,8 +110,8 @@ describe("a normal night", () => {
     }
     const headings = [...page.matchAll(/<h2(?: id="[a-z]+")?>([^<]*)<\/h2>/g)].map(([, name]) => name);
     expect(headings).toEqual([
-      "What to do now", "The open pull requests", "What went wrong", "The night as a timeline", "Before and after", "Left out and why", "Flaky tests",
-      "Rebuilt pull requests", "What the words mean",
+      "What to do now", "The open pull requests", "What went wrong", "The night as a timeline", "Before and after", "Left out and why", "Tests that were run again",
+      "Rebuilt pull requests",
     ]);
     for (const name of ["Ready to merge (2)", "Look first (2)", "Do not merge yet (1)", "Can be closed (1)"]) {
       expect(page).toContain(`>${name}</h3>`);
@@ -113,50 +121,57 @@ describe("a normal night", () => {
   });
 
   test("each card says what changes, why, what was checked and what could go wrong", async () => {
-    const { page } = await build(night, git);
+    const { page, markdown } = await build(night, git);
     const [first, second, third, fourth, fifth, sixth] = numbersFrom(1, 6).map((number) => card(page, number)) as [string, string, string, string, string, string];
     expect(first).toContain("Number 1 in the merge order");
     expect(first).toContain("Updates the package bad from 1.0.0 to 1.1.0.");
-    expect(first).toContain("Fixes a known security hole that npm rates &quot;critical&quot;.");
-    expect(first).toContain("Merge it: the tests and the quality gate passed");
+    expect(first).toContain("Fixes a known security hole, rated &quot;critical&quot;.");
+    expect(first).toContain("Merge it: the tests and SonarQube&#39;s quality check passed");
     expect(first).toContain("2 files, 80 lines added and 4 removed. Only package files changed.");
-    expect(first).toContain("2 files, 84 lines, only package files (npm writes most of package-lock.json). Risks that code checks for: none.");
-    expect(first).toContain("npm writes most of package-lock.json, so their number says little.");
+    expect(first).toContain("2 files, 84 lines, only package files (most lines are written automatically). Risks that NightShift checks for: none.");
+    expect(first).toContain("most of them are written automatically, so their number says little.");
     expect(first).not.toContain("large change");
     expect(first).toContain('href="https://github.com/owner/target/pull/1"');
     expect(page.split("press Revert")).toHaveLength(2);
     expect(page.indexOf("press Revert")).toBeLessThan(page.indexOf('id="pull-1"'));
     expect(first).toContain('<li class="good"><span class="sign" aria-hidden="true">✓</span>Tests: passed</li>');
-    for (const words of ["Tests: passed", "Skeptic: approved", "Quality gate: passed", "Conflict: none"]) {
+    for (const words of ["Tests: passed", "AI reviewer: approved", "SonarQube&#39;s quality check: passed", "Conflict: none"]) {
       expect(first).toContain(words);
     }
     expect(second).toContain("Fixes 1 SonarQube issue in src/a.ts.");
-    expect(second).toContain("Use &lt;b&gt;");
+    expect(second).toContain("Makes the code easier to read and maintain. It is not a bug.");
+    expect(second).not.toContain("Use &lt;b&gt;");
     expect(second).toContain("2 files, 84 lines, different kinds of files. What could go wrong: it changes tests; a large change.");
     expect(second).toContain("It is a large change, so more can hide in it.");
     expect(second).toContain("It changes tests, so passed tests say less about it.");
     expect(second).toContain("It changed code or other files and 1 test file.");
-    expect(second).toContain("What failed first: a.test.ts failed");
-    expect(second).toContain("The words of the Skeptic, an AI model");
-    expect(second).toContain("src/a.ts\n");
+    expect(second).toContain("The first try did not work. Something went wrong during this work. The technical details are in report.md. A second try was made after that.");
+    expect(second).toContain("The AI reviewer approved the change.");
+    expect(second).not.toContain("a.test.ts");
+    // What the page leaves out is in report.md.
+    const line = markdown.split("\n").find((text) => text.includes("`debt-smell`"));
+    for (const words of ["approved it: Nothing is wrong.", "first a.test.ts failed", "the second try changed: src/a.ts line 1", "saw as cause: a wrong import"]) {
+      expect(line).toContain(words);
+    }
     expect(third).toContain("It is a major update, which may change how the package works.");
     expect(fourth).toContain("Number 5 in the merge order, but only once it is put right");
-    expect(fourth).toContain("Conflict: yes, with the base branch");
-    expect(fourth).toContain('<li class="bad"><span class="sign" aria-hidden="true">✗</span>Quality gate: failed</li>');
-    expect(fifth).toContain('<li class="unsure"><span class="sign" aria-hidden="true">?</span>Skeptic: nobody');
+    expect(fourth).toContain("Conflict: yes, the project has changed in the same place");
+    expect(fourth).toContain('<li class="bad"><span class="sign" aria-hidden="true">✗</span>SonarQube&#39;s quality check: failed</li>');
+    expect(fifth).toContain('<li class="unsure"><span class="sign" aria-hidden="true">?</span>AI reviewer: nobody');
     expect(fourth).toContain("The size of the change and the kinds of files in it are not known.");
-    expect(fifth).toContain("Skeptic: nobody reviewed this commit");
-    expect(fifth).toContain("Nobody reviewed the commit that it holds now");
+    expect(fifth).toContain("AI reviewer: nobody reviewed its newest version");
+    expect(fifth).toContain("Nobody reviewed its newest version, not even the AI reviewer.");
     expect(sixth).toContain("Not in the merge order");
-    expect(sixth).toContain("You can close it: it conflicts with the base branch, and the scouts no longer find its work there.");
+    expect(sixth).toContain("You can close it. NightShift no longer finds the problem that it solves, so nobody needs it any more.");
   });
 
-  test("what went wrong is told with its meaning, and the timeline has the same parts as its table", async () => {
+  test("what went wrong is told with its meaning, and the timeline has the same parts as its list", async () => {
     const { page, issue } = await build(night, git);
     const wrong = part(page, "What went wrong");
     for (const words of [
-      "Given up without a pull request: Fix debt-parked. Reason: both tries failed", "crash or stop: the shift was started again",
-      "NightShift was not running for a while.", "pause of 5 min",
+      "Given up without a pull request: Drop the old login. Something went wrong during this work. The technical details are in report.md.",
+      "NightShift stopped unexpectedly and was started again.", "NightShift was not running for a while.", "NightShift waited for 5 min. The AI",
+      "usage limit was reached.",
     ]) {
       expect(wrong).toContain(words);
       expect(issue).toContain(words);
@@ -165,9 +180,11 @@ describe("a normal night", () => {
     // Two jobs and the legend.
     expect(night1.split('<rect class="job"')).toHaveLength(4);
     expect(night1.split('<rect class="still"')).toHaveLength(3);
-    expect(night1.split("<tr><td>")).toHaveLength(5);
+    expect(night1.split("<h3>")).toHaveLength(5);
+    expect(night1).not.toContain("<table");
     expect(night1).toContain('x="8.33%" y="20" width="25.00%"');
-    expect(night1).toContain("job debt-broken (cut off)");
+    expect(night1).toContain("<strong>Cut off</strong>, because NightShift stopped here.");
+    expect(page).not.toContain("debt-broken");
   });
 
   test("the boxes at the top hold the numbers of their sections and lead there", async () => {
@@ -233,31 +250,35 @@ test("with many pull requests the steps stay short, and single numbers are named
 
 describe("a parked job whose reason says that a person must decide", () => {
   const cause = `The update drops Node 18. ${"Its callers rely on it. ".repeat(11)}Choose.`;
-  const open = (id: string): JobState => ({ ...initialState(job(id)), outcome: "parked", parkReason: `${PERSON_DECIDES}${cause}` });
+  const open = (id: string, title = "Drop Node 18"): JobState => ({ ...initialState(job(id, { title })), outcome: "parked", parkReason: `${PERSON_DECIDES}${cause}` });
   const givenUp: JobState = { ...initialState(job("debt-tired")), outcome: "parked", parkReason: "both tries failed" };
 
-  test("counts as needing the reader, with its whole reason and the choice, in all three places", async () => {
+  test("counts as needing the reader, with the choice, in all three places, and its whole reason is in report.md", async () => {
     const { page, index, markdown, issue, facts } = await build({ states: [open("debt-open"), givenUp] });
     const answer = "No pull request waits for you, 1 job without a pull request needs your decision and nothing was merged.";
-    const step = 'Decide about the job "Fix debt-open", which has no pull request: make the change by hand, or leave it. Its reason is further down.';
+    const step = 'Decide about the job "Drop Node 18", which has no pull request: make the change by hand, or leave it. Its reason is in report.md.';
     expect([headline(facts), stepsToTake(facts)]).toEqual([answer, [step]]);
     expect(index).toContain(answer);
-    expect(index).toContain("2 jobs done, 1 given up without a pull request");
+    expect(index).toContain("2 pieces of work done, 1 given up without a pull request");
     expect(page).toContain("Of these, 1 needs you.");
     for (const text of [page, markdown, issue]) {
       expect(text).toContain(answer);
       expect(text.replaceAll("&quot;", '"')).toContain(step);
-      expect(text).toContain(cause);
       expect(text).toContain("Make the change by hand, or leave the code as it is: that is your choice.");
+    }
+    expect(markdown).toContain(cause);
+    for (const text of [page, issue]) {
+      expect(text).toContain("An AI helper says that this needs a decision from you");
+      expect(text).not.toContain("Its callers rely on it");
     }
     expect(markdown).toContain("2 parked (1 of them needs your decision)");
     expect(markdown).toContain("**Parked without a pull request**\n\n- Fix debt-tired");
   });
 
   test("is named with a few others, and only counted with many", async () => {
-    const stepOf = async (length: number) => stepsToTake((await build({ states: numbersFrom(1, length).map((number) => open(`debt-${number}`)) })).facts);
-    expect(await stepOf(2)).toEqual(['Decide about the jobs "Fix debt-1" and "Fix debt-2", which have no pull request: make each change by hand, or leave it. Their reasons are further down.']);
-    expect(await stepOf(4)).toEqual(["Decide about the 4 jobs without a pull request that need you: make each change by hand, or leave it. Their reasons are further down."]);
+    const stepOf = async (length: number) => stepsToTake((await build({ states: numbersFrom(1, length).map((number) => open(`debt-${number}`, `Change ${number}`)) })).facts);
+    expect(await stepOf(2)).toEqual(['Decide about the jobs "Change 1" and "Change 2", which have no pull request: make each change by hand, or leave it. Their reasons are in report.md.']);
+    expect(await stepOf(4)).toEqual(["Decide about the 4 jobs without a pull request that need you: make each change by hand, or leave it. Their reasons are in report.md."]);
   });
 
   test("has a lower bar in the timeline, with a gap to the next job", async () => {
@@ -271,9 +292,19 @@ describe("a parked job whose reason says that a person must decide", () => {
     const timeline = part(page, "The night as a timeline");
     expect(timeline).toContain('<rect class="parked" x="0.00%" y="28" width="49.40%" height="8"/>');
     expect(timeline).toContain('<rect class="job" x="50.00%" y="20" width="25.00%" height="16"/>');
-    expect(timeline).toContain("job debt-tired (finished), parked without a pull request</td>");
-    expect(timeline).toContain("</svg>Job parked without a pull request");
+    expect(timeline).toContain("<strong>Given up without a pull request</strong>. The problem is still there. Something went wrong during this work.");
+    expect(timeline).toContain("</svg>Work given up without a pull request");
   });
+});
+
+test("the summary is on the page without a line about its writer, which report.md keeps", async () => {
+  const { place, folder } = await setUp({ lines: [BASE_LINE] });
+  await writeFile(path.join(folder, "reporter.json"), JSON.stringify({ text: "A quiet night." }));
+  const { file } = await writeReport(place);
+  const page = await readFile(path.join(folder, "report.html"), "utf8");
+  expect(page).toContain("<blockquote>A quiet night.</blockquote>");
+  expect(page).not.toContain("Written by the reporter");
+  expect(await readFile(file, "utf8")).toContain("Written by the reporter, an AI model. Code wrote everything else.");
 });
 
 test("an empty night says that nothing waits, and calls missing numbers not known", async () => {
@@ -282,7 +313,7 @@ test("an empty night says that nothing waits, and calls missing numbers not know
     expect(text).toContain("No pull request waits for you and nothing was merged.");
   }
   expect(page).toContain("<li>Nothing. No pull request and no saved job needs you.</li>");
-  expect(part(page, "What went wrong")).toContain("The log names nothing that went wrong.");
+  expect(part(page, "What went wrong")).toContain("NightShift noted nothing that went wrong.");
   expect(part(page, "Before and after")).toContain("<td>not known</td><td>not known</td>");
 });
 
@@ -293,7 +324,7 @@ describe("a shift that did not end by itself says so first", () => {
     const { page, facts } = await build({ isFinished: false, running: job("debt-a"), lines }, fakeGit(), at(9));
     expect(headline(facts)).toMatch(/^The shift was still running when this was written/);
     expect(stepsToTake(facts)[0]).toContain("Wait for the end of the shift");
-    expect(page).toContain("job debt-a (no end in the log)");
+    expect(page).toContain("<strong>Still running</strong> when this was written. The problem is not solved yet.");
   });
 
   test("after a crash", async () => {
@@ -304,8 +335,8 @@ describe("a shift that did not end by itself says so first", () => {
   });
 
   test("after a problem that stopped it", async () => {
-    const { facts } = await build({ isFinished: false, lines: [[0, {}], [3, { event: "failed", detail: "the shift stopped: Tirion is not signed in" }]] });
-    expect(headline(facts)).toMatch(/^The shift stopped early at .*: Tirion is not signed in\. No pull request/);
+    const { facts } = await build({ isFinished: false, lines: [[0, {}], [3, { event: "failed", detail: "the shift stopped: Tirion exited with code 2: Claude Code is not signed in" }]] });
+    expect(headline(facts)).toMatch(/^The shift stopped early at .*, because of a problem\. The AI could not be used, because its sign-in or its setup needs you\. No pull request/);
     expect(stepsToTake(facts)[0]).toContain("Solve the problem");
   });
 });
@@ -322,6 +353,7 @@ describe("text from outside is only text", () => {
   test("in a title, a reason, a file name, the Skeptic's words and test output", async () => {
     const states = [
       ready(job("debt-title", { title: HOSTILE }), 1),
+      ready(job("debt-mild", { title: `Say "yes" & 'no' to @owner #12` }), 3),
       ready(job("debt-file", { file: HOSTILE, rule: "r", issues: [{ line: 1, message: HOSTILE }] }), 2, {
         reviews: [{ attempt: 1, commit: "commit-2", verdict: "person", reason: HOSTILE, advice: "", facts: [HOSTILE] }],
         firstFailure: { reason: HOSTILE, commit: "old", brief: { cause: HOSTILE, advice: "", needsPerson: false }, secondTry: HOSTILE },
@@ -337,8 +369,9 @@ describe("text from outside is only text", () => {
     const { facts } = await writeReport(place);
     const page = await readFile(path.join(folder, "report.html"), "utf8");
 
-    expect(page).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
-    expect(page).toContain("&quot;quoted&quot;");
+    // What looks like code is left out, and any other text is escaped.
+    expect(page).not.toContain("alert(1)");
+    expect(page).toContain("Say &quot;yes&quot; &amp; &#39;no&#39; to @owner #12");
     for (const bad of ["<script", "<img", "onerror='"]) {
       expect(page).not.toContain(bad);
     }
@@ -384,7 +417,8 @@ describe("text from outside is only text", () => {
         expect(text).not.toContain(homedir());
         expect(text).not.toContain(NOT_REAL);
       }
-      expect(page).toContain("[removed]");
+      expect(saved).toContain("[removed]");
+      expect(markdown).toContain(String.raw`\[removed\]`);
     } finally {
       delete process.env["GH_TOKEN"];
     }

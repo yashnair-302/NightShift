@@ -19,6 +19,7 @@ import { createFileStepLog } from "../src/step-log.ts";
 import { fastClock } from "./fake-sonar.ts";
 import { temporaryDirectory } from "./helpers.ts";
 import { reportSettings } from "./night.ts";
+import { expectSimple } from "./page-words.ts";
 import { recordingPorts } from "./recording-ports.ts";
 
 const DONE = "deps-left-pad-1-3-0-0123456789abcdef";
@@ -62,9 +63,10 @@ test("the queue, the checkpoints, the pull requests and the shift of an earlier 
   expect(problems).toEqual([]);
   const text = await readFile(file, "utf8");
   const page = await readFile(path.join(path.dirname(file), "report.html"), "utf8");
-  for (const words of ["1 change should not be merged yet, and", "nobody reviewed this commit", "The size of the change and the kinds of files in it are not known.", "When the jobs ran is not known"]) {
+  for (const words of ["1 change should not be merged yet, and", "nobody reviewed its newest version", "The size of the change and the kinds of files in it are not known.", "When NightShift worked is not known"]) {
     expect(page).toContain(words.replace(", and", " and"));
   }
+  expectSimple(page);
   expect(text).toContain("it has a conflict with the base branch");
   expect(text).toContain("No flaky test check ran to its end: the log of this shift says nothing about such checks");
   expect(text).not.toContain("## Rebuilt pull requests");

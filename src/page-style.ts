@@ -14,7 +14,7 @@ main { padding-top: 0; }
 main > h2:first-child { margin-top: 1.5rem; }
 h3 { font-size: 1.1rem; margin: 2rem 0 0.25rem; }
 h4 { font-size: 1.05rem; line-height: 1.4; margin: 0 0 0.5rem; }
-p, ul, ol, dl { margin: 0.5rem 0; }
+p, ul, ol { margin: 0.5rem 0; }
 ul, ol { padding-left: 1.5rem; }
 li { margin: 0.35rem 0; }
 a { color: var(--accent); }
@@ -45,8 +45,11 @@ a.button { display: inline-block; background: var(--accent); color: var(--on-acc
 summary { cursor: pointer; padding: 0.4rem 0; }
 pre { white-space: pre-wrap; background: var(--soft); padding: 0.75rem; border-radius: 0.4rem; font-size: 0.875rem; }
 blockquote { margin: 0.75rem 0; padding-left: 1rem; border-left: 3px solid var(--line); }
-dt { font-weight: 600; margin-top: 0.6rem; }
-dd { margin: 0; }
+.story { list-style: none; padding: 0; margin: 1.5rem 0 0; }
+.story > li { border-top: 1px solid var(--line); padding: 0.75rem 0; margin: 0; }
+.story h3 { font-size: 1rem; margin: 0.15rem 0; }
+.story p { margin: 0.25rem 0; }
+.story ol { list-style: none; padding: 0; font-size: 0.95rem; }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; overflow-wrap: normal; }
 th, td { text-align: left; vertical-align: top; padding: 0.4rem 0.75rem 0.4rem 0; border-bottom: 1px solid var(--line); }
@@ -63,7 +66,7 @@ svg.key:not(:first-child) { margin-left: 1rem; }
 @media print {
   :root { --page: #ffffff; --soft: #ffffff; --text: #000000; --quiet: #333333; --line: #888888; --accent: #000000; --on-accent: #ffffff; --good: #000000; --bad: #000000; --unsure: #000000; }
   body { font-size: 10.5pt; }
-  .card, tr, svg { break-inside: avoid; }
+  .card, tr, svg, .story li { break-inside: avoid; }
   a.button { background: none; color: #000000; border: 1px solid #000000; }
   a.button::after { content: " (" attr(href) ")"; font-weight: 400; }
   details::details-content { content-visibility: visible; block-size: auto; }

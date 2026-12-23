@@ -14,6 +14,7 @@ import type { FakeAnswer, RecordedAnswer } from "./fixtures/fake-claude.ts";
 import type { FakeDocker, RecordedDocker } from "./fixtures/fake-docker.ts";
 import type { FakeRun } from "./fixtures/fake-tirion.ts";
 import { readLines } from "./helpers.ts";
+import { expectSimple } from "./page-words.ts";
 import { createTarget, gitIn, planRuns, settingsFor } from "./target-repo.ts";
 
 const LIMIT = 120_000;
@@ -252,6 +253,7 @@ test("a shift writes its pages and opens one issue, and a report or a dashboard 
   const answer = "1 change is ready to merge and nothing was merged.";
   const page = path.join(runs, folderName(new Date(NOW)), "report.html");
   expect(await readFile(page, "utf8")).toContain(answer);
+  expectSimple(await readFile(page, "utf8"));
   expect((await readGitHub(services)).issues).toMatchObject([{ title: expect.stringContaining("NightShift report, "), body: expect.stringContaining(answer) }]);
 
   expect(await run(["report", file])).toBe(0);

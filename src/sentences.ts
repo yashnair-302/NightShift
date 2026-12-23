@@ -1,15 +1,18 @@
 /*
  * The plain sentences of the report, each written once for the pages, `report.md` and the GitHub issue. They may hold
- * someone else's words and are not escaped here: whoever writes them out must do that.
+ * someone else's words and are not escaped here: whoever writes them out must do that. Causes are in simple words, except
+ * in `describeSplit`, `describeRebuild`, `describeFlaky` and `describeFailing`, which only `report.md` uses.
  */
 import type { CommandCount } from "./flaky-check.ts";
 import type { FlakyFacts } from "./flaky-story.ts";
-import { SEVERITIES, updatesOf, type Job, type PackageChange, type PackageUpdate } from "./job.ts";
+import { isGroup, SEVERITIES, updatesOf, type Job, type PackageChange, type PackageUpdate } from "./job.ts";
 import { localTime } from "./local-time.ts";
-import { LONGEST_GAP_MS } from "./log-story.ts";
-import type { ChangeFacts, PullGroup } from "./pull-facts.ts";
-import { isReady, needsDecision, type OpenPull, type ReportFacts } from "./report-facts.ts";
+import { describeGone, duration, jobOf, LONGEST_GAP_MS, type Span, type StoryKind, type StoryStep } from "./log-story.ts";
+import type { ChangeFacts, Check, PullGroup } from "./pull-facts.ts";
+import { isReady, needsDecision, type FinishedJob, type OpenPull, type ReportFacts } from "./report-facts.ts";
+import { describeOpinion, nameJob, namesIn, shownName, simplify, simplifyAll, type Place } from "./simple-words.ts";
 import { count, oneLine, plainLine } from "./text.ts";
+import { GROUP_GIVEN_UP, simpleMeaningOf, whyParked } from "./went-wrong.ts";
 
 const MOST_STEPS = 5;
 /** With more pull requests than this, a step tells how many there are instead of naming each. */
@@ -19,9 +22,9 @@ const LONGEST_NAME = 120;
 const MOST_OUTPUT_LINES = 15;
 
 export const GROUPS: { group: PullGroup; name: string; meaning: string }[] = [
-  { group: "ready", name: "Ready to merge", meaning: "Every check passed on exactly the commit that the pull request holds." },
+  { group: "ready", name: "Ready to merge", meaning: "Every check passed on exactly the version of the change that the pull request holds." },
   { group: "look", name: "Look first", meaning: "Nothing is known to be broken, but a person should decide." },
-  { group: "not yet", name: "Do not merge yet", meaning: "A check failed, the Skeptic rejected it, or it has a conflict." },
+  { group: "not yet", name: "Do not merge yet", meaning: "A check failed, the AI reviewer refused it, or the project has changed in the same place since." },
   { group: "close", name: "Can be closed", meaning: "Its work is done, or another pull request does it." },
 ];
 
@@ -56,7 +59,7 @@ function statusSentence(facts: ReportFacts): string {
   const time = localTime(facts.lastSign);
   const texts: Record<Status, string> = {
     finished: "",
-    stopped: `The shift stopped early at ${time}, because of a problem: ${said(facts.stoppedBecause ?? "")}. `,
+    stopped: `The shift stopped early at ${time}, because of a problem. ${simplify(facts.stoppedBecause, "shift")} `,
     running: `The shift was still running when this was written; its latest sign of life is from ${time}. `,
     "cut off": `The shift was probably cut off, because its last sign of life is from ${time}. `,
   };
@@ -107,29 +110,55 @@ function mergeStep(clean: readonly OpenPull[], hasOthers: boolean): string[] {
   return [`Merge the ${clean.length} that are ready${hasOthers ? " and do not conflict" : ""}, in the order of the cards.`];
 }
 
+const CONFLICT_HERE = "yes, when NightShift tried it";
+
+/** The checks of a card by the name that `pull-facts.ts` gives them, also in older saved facts. */
+const CHECK_NAMES: Record<Check["name"], string> = {
+  Tests: "Tests", Skeptic: "AI reviewer", "Quality gate": "SonarQube's quality check", Conflict: "Conflict",
+};
+const CHECK_WORDS = new Map([
+  ["passed", "passed"], ["failed", "failed"], ["ran out of time", "took too long"], ["approved", "approved"], ["rejected", "refused the change"], ["none", "none"],
+  ["not run, because the packages could not be installed", "not run, because the packages could not be installed"],
+  ["nobody reviewed this commit", "nobody reviewed its newest version"],
+  ["approved, but code found something for you", "approved, but NightShift found something for you"],
+  ["asks you to look", "asks you to look"],
+  ["no result", "no answer"], ["no result in time", "no answer in time"],
+  ["not waited for, because it was already merged", "not waited for, because it was already merged"],
+  ["yes, with the base branch", "yes, the project has changed in the same place"],
+  ["will conflict after the ones before it", "will conflict after the ones before it"],
+  ["yes, when git tried it here", CONFLICT_HERE],
+]);
+
+/** One check in simple words. */
+export function describeCheck({ name, words }: Check): { name: string; words: string } {
+  const added = /^passed, with (\d{1,9}) new issues?$/.exec(words)?.[1];
+  const known = added === undefined ? CHECK_WORDS.get(words) : `passed, but it found new things to improve: ${added}`;
+  return { name: CHECK_NAMES[name] ?? "Another check", words: known ?? "not known" };
+}
+
 function conflictSteps(later: readonly OpenPull[], now: readonly OpenPull[]): string[] {
   const again = (pulls: readonly OpenPull[]): string => `the next shift tries to make ${pulls.length === 1 ? "it" : "them"} again`;
   const which = (pulls: readonly OpenPull[], mark: string): string =>
     (isFew(pulls) ? named(pulls) : `the ${pulls.length} ready ones whose card says "${mark}"`);
   return [
     ...(later.length === 0 ? [] : [`Leave ${which(later, "will conflict")} for now: after the others are merged, ${later.length === 1 ? "it conflicts" : "they conflict"}, and ${again(later)}.`]),
-    ...(now.length === 0 ? [] : [`Leave ${which(now, "yes, when git tried it here")} for now: git already found a conflict with the base branch when it tried, and ${again(now)}.`]),
+    ...(now.length === 0 ? [] : [`Leave ${which(now, CONFLICT_HERE)} for now: NightShift already found a conflict with the project when it tried, and ${again(now)}.`]),
   ];
 }
 
-const firstReason = ({ reasons }: OpenPull): string => said(reasons[0] ?? "no reason was saved");
+const firstReason = ({ reasons, job }: OpenPull): string => simplify(reasons[0], "pull request", namesIn(job));
 
 function lookSteps(look: readonly OpenPull[], notYet: readonly OpenPull[]): string[] {
   const steps: string[] = [];
   if (look.length === 1) {
-    steps.push(`Look at ${named(look)} before you decide: ${firstReason(look[0]!)}.`);
+    steps.push(`Look at ${named(look)} before you decide. ${firstReason(look[0]!)}`);
   } else if (look.length > 1) {
     steps.push(isFew(look)
       ? `Look at ${named(look)} before you decide. Each card says why.`
       : `Look at the ${look.length} under "Look first", in the order of the cards. Each card says why.`);
   }
   if (notYet.length === 1) {
-    steps.push(`Do not merge ${named(notYet)} yet: ${firstReason(notYet[0]!)}.`);
+    steps.push(`Do not merge ${named(notYet)} yet. ${firstReason(notYet[0]!)}`);
   } else if (notYet.length > 1) {
     steps.push(isFew(notYet)
       ? `Do not merge ${named(notYet)} yet. Each card says what is wrong.`
@@ -147,15 +176,15 @@ function closeStep(close: readonly OpenPull[]): string[] {
 }
 
 function decisionStep({ parked }: ReportFacts): string[] {
-  const titles = parked.filter(needsDecision).map(({ state }) => `"${said(state.job.title, LONGEST_NAME)}"`);
+  const titles = parked.filter(needsDecision).map(({ state }) => `"${nameJob(state.job)}"`);
   if (titles.length === 0) {
     return [];
   }
   if (titles.length === 1) {
-    return [`Decide about the job ${titles[0]!}, which has no pull request: make the change by hand, or leave it. Its reason is further down.`];
+    return [`Decide about the job ${titles[0]!}, which has no pull request: make the change by hand, or leave it. Its reason is in report.md.`];
   }
   const which = titles.length <= MOST_NAMED ? `the jobs ${joinAnd(titles)}, which have no pull request` : `the ${titles.length} jobs without a pull request that need you`;
-  return [`Decide about ${which}: make each change by hand, or leave it. Their reasons are further down.`];
+  return [`Decide about ${which}: make each change by hand, or leave it. Their reasons are in report.md.`];
 }
 
 /** What the reader should do, in the order in which it works. */
@@ -181,61 +210,62 @@ export function stepsToTake(facts: ReportFacts): string[] {
 }
 
 /** Every package with its old and its new version. */
-export const listUpdates = (updates: readonly Pick<PackageUpdate, "name" | "from" | "to">[]): string =>
-  joinAnd(updates.map(({ name, from, to }) => `${said(name, LONGEST_NAME)} from ${said(from, LONGEST_NAME)} to ${said(to, LONGEST_NAME)}`));
+const listWith = (updates: readonly Pick<PackageUpdate, "name" | "from" | "to">[], show: (text: string) => string): string =>
+  joinAnd(updates.map(({ name, from, to }) => `${show(name)} from ${show(from)} to ${show(to)}`));
+/** For `report.md`, with every name as it is. */
+export const listUpdates = (updates: readonly Pick<PackageUpdate, "name" | "from" | "to">[]): string => listWith(updates, (text) => said(text, LONGEST_NAME));
+const showUpdates = (updates: readonly Pick<PackageUpdate, "name" | "from" | "to">[]): string => listWith(updates, (text) => shownName(text));
 
 function describePackage(change: PackageChange): { what: string; why: string } {
   if (change.kind === "lockfile") {
     const worst = SEVERITIES.find((severity) => change.packages.some((one) => one.severity === severity));
-    const names = change.packages.slice(0, MOST_NAMED).map(({ name }) => said(name, LONGEST_NAME));
+    const names = change.packages.slice(0, MOST_NAMED).map(({ name }) => shownName(name));
     const left = change.packages.length - names.length;
     return {
       what: `Updates ${count(change.packages.length, "vulnerable package")} that other packages bring in: ${names.join(", ")}${left > 0 ? ` and ${left} more` : ""}.`,
-      why: `It is made to fix known security holes, the worst of them rated "${worst ?? "not known"}" by npm.`,
+      why: `It is made to fix known security holes, the worst of them rated "${worst ?? "not known"}".`,
     };
   }
   if (change.kind === "group") {
     const fixes = change.packages.filter(({ vulnerability }) => vulnerability !== null).length;
     return {
-      what: `Updates ${count(change.packages.length, "package")} together: ${listUpdates(change.packages)}.`,
+      what: `Updates ${count(change.packages.length, "package")} together: ${showUpdates(change.packages)}.`,
       why: `Keeps the packages up to date with small updates in one pull request. ${
-        fixes === 0 ? "npm named no known security hole that they fix." : `${fixes} of them ${fixes === 1 ? "fixes" : "fix"} a known security hole.`}`,
+        fixes === 0 ? "No security hole is known that they fix." : `${fixes} of them ${fixes === 1 ? "fixes" : "fix"} a known security hole.`}`,
     };
   }
   const { level, vulnerability } = change;
   return {
-    what: `Updates the package ${listUpdates([change])}.`,
+    what: `Updates the package ${showUpdates([change])}.`,
     why: vulnerability === null
-      ? `Keeps the package up to date (a ${level} update). npm named no known security hole that it fixes.`
-      : `Fixes a known security hole that npm rates "${vulnerability.severity}".`,
+      ? `Keeps the package up to date (a ${level} update). No security hole is known that it fixes.`
+      : `Fixes a known security hole, rated "${vulnerability.severity}".`,
   };
 }
 
 const TYPE_WORDS = new Map([
   ["BUG", "SonarQube calls this a bug, so the code may do something wrong."],
   ["VULNERABILITY", "SonarQube calls this a security weakness."],
-  ["CODE_SMELL", "Makes the code easier to maintain. SonarQube does not call it a bug."],
+  ["CODE_SMELL", "Makes the code easier to read and maintain. It is not a bug."],
 ]);
 
-/** What a job changes and why that is worth it, as the job itself says. */
-export function describeChange({ title, file, rule, issues = [], sonarType, package: change }: Job): { what: string; why: string } {
+/** What a job changes and why that is worth it. SonarQube's own message and rule are for `report.md` and the log. */
+export function describeChange(job: Job): { what: string; why: string } {
+  const { file, rule, issues = [], sonarType, package: change } = job;
   if (change !== undefined) {
     return describePackage(change);
   }
   if (file === undefined || rule === undefined) {
-    return { what: said(title, LONGEST_NAME), why: "Why it is worth it is not known: the job names no package and no SonarQube issue." };
+    return { what: nameJob(job), why: "Why it is worth it is not known." };
   }
   const found = issues.length === 0 ? "what SonarQube found" : count(issues.length, "SonarQube issue");
-  const message = issues[0] === undefined ? "" : ` SonarQube says: "${said(issues[0].message)}"`;
-  return {
-    what: `Fixes ${found} in ${said(file, LONGEST_NAME)}.`,
-    why: `${TYPE_WORDS.get(sonarType ?? "") ?? "What kind of issue it is, is not known."}${message}`,
-  };
+  return { what: `Fixes ${found} in ${shownName(file, "a file")}.`, why: TYPE_WORDS.get(sonarType ?? "") ?? "What kind of issue it is, is not known." };
 }
 
 function whyInShort({ reasons }: OpenPull): string {
-  const left = reasons.length - MOST_NAMED;
-  return `${reasons.slice(0, MOST_NAMED).map((reason) => said(reason)).join("; ")}${left > 0 ? `; and ${count(left, "more reason")}` : ""}`;
+  const sentences = simplifyAll(reasons, "pull request");
+  const left = sentences.length - MOST_NAMED;
+  return `${sentences.slice(0, MOST_NAMED).join(" ")}${left > 0 ? ` There ${left === 1 ? "is" : "are"} ${count(left, "more reason")} under "Details".` : ""}`;
 }
 
 /** What to do with one pull request, and why. */
@@ -243,11 +273,11 @@ export function recommendation(pull: OpenPull): string {
   const conflict = pull.checks.find(({ name }) => name === "Conflict");
   if (isReady(pull)) {
     return conflict?.result === "good" || conflict === undefined
-      ? "Merge it: the tests and the quality gate passed, the Skeptic, an AI model, approved exactly this commit, and GitHub shows no conflict."
-      : `Wait with it: every check passed, but there is a conflict to expect (${conflict.words}).`;
+      ? "Merge it: the tests and SonarQube's quality check passed, the AI reviewer approved exactly this version of the change, and GitHub shows no conflict."
+      : `Wait with it: every check passed, but there is a conflict to expect (${describeCheck(conflict).words}).`;
   }
   const starts: Record<PullGroup, string> = { ready: "", look: "Look at it first", "not yet": "Do not merge it yet", close: "You can close it" };
-  return `${starts[pull.group]}: ${pull.group === "close" ? pull.closeBecause : whyInShort(pull)}.`;
+  return `${starts[pull.group]}. ${pull.group === "close" ? simplify(pull.closeBecause, "pull request") : whyInShort(pull)}`;
 }
 
 function describeFiles(change: ChangeFacts): string {
@@ -281,10 +311,10 @@ const hasOnlyPackageFiles = ({ files, packageFiles }: ChangeFacts): boolean => p
 function risksOf({ job, change, review }: OpenPull): { short: string; long: string }[] {
   const found: [boolean, string, string][] = [
     [updatesOf(job).some(({ level }) => level === "major"), "a major update", "It is a major update, which may change how the package works."],
-    [job.risky === true, "the debt scout, an AI model, thought it risky", "The debt scout, an AI model, thought this fix risky."],
+    [job.risky === true, "an AI helper thought it risky", "An AI helper thought this fix risky."],
     [change !== null && change.testFiles > 0, "it changes tests", "It changes tests, so passed tests say less about it."],
     [change?.isLarge === true && !hasOnlyPackageFiles(change), "a large change", "It is a large change, so more can hide in it."],
-    [review === null, "nobody reviewed it", "Nobody reviewed the commit that it holds now, not even an AI model."],
+    [review === null, "nobody reviewed it", "Nobody reviewed its newest version, not even the AI reviewer."],
     [change === null, "its files are not known", "Whether it is large or changes tests is not known."],
   ];
   return found.filter(([isThere]) => isThere).map(([, short, long]) => ({ short, long }));
@@ -298,8 +328,8 @@ export function describeRisks(pull: OpenPull): string[] {
   const isLong = isLongLockfile(pull.change);
   const risks = risksOf(pull).map(({ long }) => long);
   return [
-    ...(risks.length > 0 ? risks : [`Code found none of these: a major update, a changed test, ${isLong ? "" : "a large change, "}a missing review.`]),
-    ...(isLong ? ["It has many changed lines, but npm writes most of package-lock.json, so their number says little."] : []),
+    ...(risks.length > 0 ? risks : [`NightShift found none of these: a major update, a changed test, ${isLong ? "" : "a large change, "}a missing review.`]),
+    ...(isLong ? ["It has many changed lines, but most of them are written automatically, so their number says little."] : []),
   ];
 }
 
@@ -321,9 +351,12 @@ export function describeInShort(pull: OpenPull): string {
   const size = change === null
     ? "Size not known"
     : `${count(change.files, "file")}, ${count(change.added + change.removed, "line")}, ${kindOfFiles(change)}${
-      isLongLockfile(change) ? " (npm writes most of package-lock.json)" : ""}`;
-  return `${size}. ${risks.length === 0 ? "Risks that code checks for: none" : `What could go wrong: ${risks.join("; ")}`}.`;
+      isLongLockfile(change) ? " (most lines are written automatically)" : ""}`;
+  return `${size}. ${risks.length === 0 ? "Risks that NightShift checks for: none" : `What could go wrong: ${risks.join("; ")}`}.`;
 }
+
+/** Said once, where a page first speaks of one. */
+export const PULL_REQUEST = "A pull request is a proposed change to the project on GitHub. The project only changes when someone accepts it, which is called merging.";
 
 export const UNDO = "To undo a merge, press Revert at the bottom of that pull request's page on GitHub and merge the pull request that this makes.";
 
@@ -405,6 +438,57 @@ export function describeRebuild(rebuild: Rebuild): Described {
   }
 }
 
+/** `describeSplit` for the pages and the issue. */
+export function tellSplit({ outcome, why, packages, number }: Split): { word: string; after: string } {
+  const reason = simplify(why, "again", packages.map(({ name }) => name));
+  const held = packages.length === 0 ? "" : ` It held ${showUpdates(packages)}.`;
+  if (outcome === "kept") {
+    return { word: "not split up", after: `, so its pull request stays open. ${reason}${held}` };
+  }
+  const closed = number === undefined ? "It had no pull request." : "Its pull request was closed first.";
+  return { word: "split up", after: `, so each package is updated on its own. ${reason} ${closed}${held}` };
+}
+
+/** `describeRebuild` for the pages and the issue. It names no job. */
+export function tellRebuild(rebuild: Rebuild): Described {
+  const { outcome, why, because } = rebuild;
+  const isOutdated = because !== undefined;
+  const reason = simplify(why, "again");
+  switch (outcome) {
+    case "planned":
+      return isOutdated
+        ? { word: "outdated", before: "", after: ", because there is a newer version. The update to that one has not finished, so this one stays open." }
+        : { word: "being made again", before: "", after: ", because the project has changed in the same place. That has not finished, so this one stays open." };
+    case "replaced": {
+      const told = describeRebuild(rebuild);
+      return { ...told, after: `${told.after}.` };
+    }
+    case "kept":
+      return { word: "still open", before: "", after: `, although ${isOutdated ? "there is a newer version" : "its work was done again"}. ${reason}` };
+    case "fixed":
+      return { word: "no longer needed", before: "", after: ": NightShift no longer finds the problem that it solves, so you can close it." };
+    default:
+      return { word: isOutdated ? "outdated" : "not made again", before: "", after: `${isOutdated ? ", because there is a newer version, but it was not replaced" : ""}. ${reason}` };
+  }
+}
+
+/** `describeFlaky` for the pages. */
+export function tellFlaky({ checks, commits, failing, whyNone, lost }: FlakyFacts): string {
+  if (whyNone !== null) {
+    return `No repeated test run gave a result. ${simplifyAll(whyNone.split("; also, "), "repeated tests").join(" ")}`;
+  }
+  const noResult = lost === 0 ? "" : ` ${count(lost, "more try")} gave no result.`.replace("trys", "tries");
+  const allPassed = failing.length === 0 ? " Every test run passed each time." : "";
+  return `The same tests ran again ${count(checks, "time")} on ${count(commits, "unchanged version")} of the project, while there was nothing else to do.${noResult}${allPassed}`;
+}
+
+/** One group of tests that failed although nothing had changed. */
+export function tellFailing({ passed, failed }: Pick<CommandCount, "passed" | "failed">): { word: string; after: string } {
+  return passed > 0
+    ? { word: "unreliable", after: `: on the same version of the project it passed ${count(passed, "time")} and failed ${count(failed, "time")}, so its result cannot be trusted.` }
+    : { word: "broken", after: `: it failed ${count(failed, "time")} and never passed, although nothing had been changed.` };
+}
+
 export function describeFlaky({ checks, commits, failing, whyNone, lost }: FlakyFacts): string {
   if (whyNone !== null) {
     return `No flaky test check ran to its end: ${said(whyNone, 600)}.`;
@@ -426,13 +510,180 @@ export function describeFailing({ command, commit, passed, failed, failures }: C
   };
 }
 
-export const GLOSSARY: [string, string][] = [
-  ["Pull request", "A proposed change on GitHub that does nothing until a person merges it."],
-  ["Base branch", "The main version of the code, into which pull requests are merged."],
-  ["Conflict", "Two changes touch the same lines, so git cannot put them together by itself."],
-  ["Quality gate", "SonarQube's pass or fail for the new code, for example for new bugs and missing tests."],
-  ["Skeptic", "An AI model that reads each change and looks for reasons to reject it; it can be wrong."],
-  ["Lockfile", "The file package-lock.json, in which npm writes down the exact version of every package."],
-  ["Rebase", "Doing a change again on top of the newest code; NightShift makes a new pull request instead."],
-  ["Flaky test", "A test that sometimes passes and sometimes fails although the code is the same."],
-];
+/** How long a part of the night took. A restart after an unknown time has no length. */
+export function describeLength({ kind, start, end }: Span): string {
+  const ms = Date.parse(end) - Date.parse(start);
+  if (Number.isNaN(ms) || (kind === "restart" && ms === 0)) {
+    return "length not known";
+  }
+  return ms < 120_000 ? describeGone(ms) : duration(ms);
+}
+
+/** A pause, a restart or a gap: what it was, and what it means. */
+export function describeStill({ kind, label }: Span): { what: string; means: string } {
+  if (kind === "pause") {
+    const start = "pause: ";
+    return { what: "Pause", means: `${simplify(label.startsWith(start) ? label.slice(start.length) : label, "pause")} ${simpleMeaningOf("pause").means}` };
+  }
+  if (kind === "restart") {
+    return { what: "Restart", means: simpleMeaningOf("crash").means };
+  }
+  const { means, act } = simpleMeaningOf("gap");
+  return { what: "No sign of life", means: `NightShift noted nothing in this time. ${means} ${act}` };
+}
+
+/** The job of a part of the night, or undefined if no file tells what it was. */
+export function findJob(span: Span, { finished, unfinished = [] }: Pick<ReportFacts, "finished" | "unfinished">): Job | undefined {
+  const { id } = jobOf(span);
+  return finished.find(({ state }) => state.job.id === id)?.state.job ?? unfinished.find((job) => job.id === id);
+}
+
+export interface NamedPull {
+  number: number;
+  link: string | null;
+}
+
+/** How a job ended: the main words, then the rest around the pull requests that it names. */
+export interface Ending {
+  word: string;
+  rest: (string | NamedPull)[];
+}
+
+const STILL_THERE = "The problem is still there.";
+
+function endWithoutPull(one: FinishedJob): Ending {
+  const { state } = one;
+  const word = needsDecision(one) ? "No pull request, it needs your decision" : "Given up without a pull request";
+  return { word, rest: [`. ${STILL_THERE} ${isGroup(state.job) ? `${GROUP_GIVEN_UP.means} ` : ""}${whyParked(state)}`] };
+}
+
+function endOfOpen(open: OpenPull): Ending {
+  const solves = open.group === "close" ? "" : "It solves the problem once it is merged. ";
+  return { word: "Pull request opened", rest: [": ", open, `. ${solves}${recommendation(open)}`] };
+}
+
+function endOfPull(one: FinishedJob, pull: NamedPull, facts: ReportFacts): Ending {
+  const { id } = one.state.job;
+  const open = facts.open.find(({ job }) => job.id === id);
+  if (open !== undefined) {
+    return endOfOpen(open);
+  }
+  const how = facts.decided.find(({ job }) => job.id === id)?.how;
+  if (how !== undefined) {
+    return how === "merged"
+      ? { word: "Solved", rest: [": a person merged ", pull, "."] }
+      : { word: "Closed without a merge", rest: [": a person closed ", pull, `. ${STILL_THERE}`] };
+  }
+  const rebuild = facts.rebuilds.find(({ number, outcome }) => number === pull.number && outcome === "replaced");
+  if (rebuild !== undefined) {
+    const { word, before, pull: newer, after } = describeRebuild(rebuild);
+    return { word: "Replaced", rest: [": ", pull, ` was ${word}${before}`, newer ?? "another one", `${after}. The problem is solved once the newer one is merged.`] };
+  }
+  const split = facts.splits.find(({ number, outcome }) => number === pull.number && outcome === "split");
+  return split === undefined
+    ? { word: "Pull request opened", rest: [": ", pull, ". What became of it is not known."] }
+    : { word: "Given up", rest: [": ", pull, ` was closed. ${STILL_THERE} ${GROUP_GIVEN_UP.means} ${simplify(split.why, "again")}`] };
+}
+
+const hasStep = ({ steps = [] }: Span, ...kinds: StoryKind[]): boolean => steps.some(({ kind }) => kinds.includes(kind));
+
+/** A job that ended, but whose saved state is gone. Only the log tells about it. */
+function endFromLog(span: Span): Ending {
+  if (hasStep(span, "merged")) {
+    return { word: "Solved", rest: [": the crew merged its pull request, whose number is not known."] };
+  }
+  if (hasStep(span, "opened", "updated")) {
+    return { word: "Pull request opened", rest: [". Its number and what became of it are not known."] };
+  }
+  return { word: "How it ended is not known", rest: [`, because its saved notes are gone.${span.reason === undefined ? "" : ` ${simplify(span.reason, "job")}`}`] };
+}
+
+function endWithoutLine(facts: ReportFacts): Ending {
+  const endings: Record<Status, Ending> = {
+    finished: { word: "How it ended is not known", rest: [", because nothing was noted about it."] },
+    running: { word: "Still running", rest: [" when this was written. The problem is not solved yet."] },
+    stopped: { word: "Not finished", rest: [`, because the shift stopped. ${STILL_THERE} ${simplify(facts.stoppedBecause, "shift")}`] },
+    "cut off": { word: "Not finished", rest: [`, because the shift was probably cut off. ${STILL_THERE} ${simpleMeaningOf("unfinished").act}`] },
+  };
+  return endings[statusOf(facts)];
+}
+
+/** How a job ended in this part of the night. Only a merged change counts as solved. */
+export function describeEnding(span: Span, facts: ReportFacts): Ending {
+  const { id, how } = jobOf(span);
+  switch (how) {
+    case "finished":
+      break;
+    case "failed":
+      return { word: "Stopped by a problem", rest: [`. ${STILL_THERE} ${simplify(span.reason, "job")}`] };
+    case "unfinished":
+      return { word: "Not finished", rest: [`. ${STILL_THERE} ${simpleMeaningOf("cut short").means}`] };
+    case "cut off":
+      return { word: "Cut off", rest: [", because NightShift stopped here. That says nothing about the change, and the job goes on from its last saved step."] };
+    default:
+      return endWithoutLine(facts);
+  }
+  const one = facts.finished.find(({ state }) => state.job.id === id);
+  if (one === undefined) {
+    return endFromLog(span);
+  }
+  const { state: { prNumber: number, outcome }, link } = one;
+  if (number === null) {
+    return endWithoutPull(one);
+  }
+  const pull = { number, link };
+  return outcome === "merged" ? { word: "Solved", rest: [": the crew merged ", pull, "."] } : endOfPull(one, pull, facts);
+}
+
+const STEP_WORDS: Record<Exclude<StoryKind, "parked">, string> = {
+  started: "Work started",
+  "went on": "Work went on from its last saved step",
+  "second try": "The second try started",
+  changed: "The change was made",
+  "not changed": "No usable change was made",
+  "npm failed": "The new package versions could not be used",
+  late: "The tests gave no result",
+  "tests passed": "The tests passed",
+  "tests failed": "The tests did not pass",
+  approved: "The AI reviewer approved the change",
+  "asks a person": "The AI reviewer asks you to look",
+  rejected: "The AI reviewer refused the change",
+  forbidden: "A fixed rule of NightShift refused the change",
+  "no review": "The AI reviewer gave no usable answer",
+  opened: "Pull request opened",
+  updated: "The second version was pushed to the pull request",
+  "not pushed": "The change was not pushed, because a person must look",
+  "checks passed": "The checks of the pull request passed",
+  "checks failed": "The checks of the pull request did not pass",
+  merged: "The crew merged the pull request",
+  stopped: "A problem stopped the work",
+};
+
+const OPINIONS: Partial<Record<StoryKind, string>> = { approved: "approve", "asks a person": "person", rejected: "reject" };
+const STEP_PLACES: Partial<Record<StoryKind, Place>> = {
+  "not changed": "change", "npm failed": "change", late: "tests", "tests failed": "tests", forbidden: "change", "no review": "review", "not pushed": "push",
+  "checks failed": "checks",
+};
+
+function describeStep({ kind, reason, simple }: StoryStep, hasPull: boolean | undefined, changed: readonly string[]): string {
+  const verdict = OPINIONS[kind];
+  if (verdict !== undefined) {
+    return describeOpinion(verdict, simple, reason);
+  }
+  if (kind !== "parked") {
+    return `${STEP_WORDS[kind]}.${reason === undefined || kind === "no review" ? "" : ` ${simplify(reason, STEP_PLACES[kind] ?? "job", changed)}`}`;
+  }
+  if (hasPull === undefined) {
+    return "The job ended without a merge.";
+  }
+  return hasPull ? "The job ended, and its pull request was left to a person." : "Given up without a pull request.";
+}
+
+/** The important steps of a job, one sentence for each. Null if they are not known. */
+export function describeSteps(span: Span, { finished }: Pick<ReportFacts, "finished">): { time: string; text: string }[] | null {
+  const { id } = jobOf(span);
+  const state = finished.find((one) => one.state.job.id === id)?.state;
+  const inState = state === undefined ? undefined : state.prNumber !== null;
+  const hasPull = hasStep(span, "opened", "updated") || inState;
+  return span.steps === undefined || span.steps.length === 0 ? null : span.steps.map((step) => ({ time: step.time, text: describeStep(step, hasPull, namesIn(state?.job)) }));
+}

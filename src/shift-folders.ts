@@ -1,6 +1,7 @@
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { unlessMissing } from "./paths.ts";
+import { timelineIn } from "./log-story.ts";
 import { createPublicText } from "./public-text.ts";
 import { collectFacts, readJson, type ReportFacts, type ReportPlace } from "./report-facts.ts";
 import { isShiftFolder, type ShiftRecord } from "./shift-record.ts";
@@ -23,6 +24,12 @@ async function readSaved(folder: string): Promise<ReportFacts | undefined> {
   const { version, facts } = ((await readJson(path.join(folder, FACTS_FILE))) ?? {}) as { version?: unknown; facts?: Partial<ReportFacts> };
   const lists = [facts?.open, facts?.finished, facts?.troubles, facts?.timeline, facts?.mergeOrder, facts?.notKnown];
   return version === VERSION && typeof facts?.record?.start === "string" && lists.every(Array.isArray) ? (facts as ReportFacts) : undefined;
+}
+
+/** The saved timeline. If it is from before the steps of the jobs were in it, the log tells them, if it is still there. */
+function timelineOf({ timeline }: ReportFacts, entries: readonly LoggedEntry[]): ReportFacts["timeline"] {
+  const isOld = timeline.some(({ kind, steps }) => kind === "job" && steps === undefined);
+  return isOld && entries.length > 0 ? timelineIn(entries) : timeline;
 }
 
 /** The start that a folder's name tells, such as "2026-12-22T22-00" or "2026-12-22T22-00-2", in local time. */
@@ -59,7 +66,10 @@ export async function readEarlier(place: ReportPlace, name: string): Promise<Rep
   const lastSign = entries.findLast(({ jobId }) => jobId !== "reporter")?.time;
   if (saved !== undefined) {
     // It may have been saved while the shift still ran, or before groups could be split up.
-    return { ...saved, splits: saved.splits ?? [], seenAt: (place.now?.() ?? new Date()).toISOString(), lastSign: lastSign ?? saved.lastSign };
+    return {
+      ...saved, timeline: timelineOf(saved, entries), splits: saved.splits ?? [], seenAt: (place.now?.() ?? new Date()).toISOString(),
+      lastSign: lastSign ?? saved.lastSign,
+    };
   }
   return publicFacts(await collectFacts(place, recordFrom(name, entries[0]?.time ?? startIn(name)!, entries)));
 }

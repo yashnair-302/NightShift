@@ -12,6 +12,7 @@ const MOST_LINES = 15;
 const MOST_NAMES = 5;
 const LONGEST_TITLE = 120;
 const LONGEST_REASON = 220;
+const LONGEST_CHANGE = 1_000;
 /** Our own sentences hold short pieces of someone else's words, which are cut already. */
 const LONGEST_SENTENCE = 4_000;
 const MOST_FAILING = 5;
@@ -81,9 +82,22 @@ function glance(facts: ReportFacts): string[] {
   ]);
 }
 
-function describeOpen({ job, link, reasons, isFromEarlierNight }: OpenPull): string {
+const describeSecond = (secondTry: string | null): string => (secondTry === null ? "" : `; the second try changed: ${safeWords(secondTry, LONGEST_CHANGE)}`);
+
+/** What the pages leave out: why the Skeptic approved it, and what failed before the second try. The reasons to look name the rest. */
+function describeTechnical({ review, firstFailure }: OpenPull): string {
+  const cause = firstFailure?.brief?.cause ?? "";
+  return [
+    review?.verdict === "approve" ? `; the Skeptic, an AI model, approved it: ${reasonText(review.reason)}` : "",
+    firstFailure === null ? "" : `; first ${reasonText(firstFailure.reason)}${describeSecond(firstFailure.secondTry)}`,
+    cause === "" ? "" : `; the babysitter, an AI model, saw as cause: ${reasonText(cause)}`,
+  ].join("");
+}
+
+function describeOpen(pull: OpenPull): string {
+  const { job, link, reasons, isFromEarlierNight } = pull;
   const why = reasons.length === 0 ? "" : `: ${reasons.map(reasonText).join("; ")}`;
-  return `${describeWhole(job, link)}${isFromEarlierNight ? ", from an earlier night" : ""}${why}`;
+  return `${describeWhole(job, link)}${isFromEarlierNight ? ", from an earlier night" : ""}${why}${describeTechnical(pull)}`;
 }
 
 const describeParked = ({ state }: FinishedJob): string =>
@@ -120,10 +134,10 @@ function mergeOrder({ open, mergeOrder: tries }: ReportFacts): string[] {
 }
 
 function describeSecondTry({ state, link }: FinishedJob): string {
-  const { reason, brief } = state.firstFailure!;
+  const { reason, brief, secondTry } = state.firstFailure!;
   const cause = brief === null ? "" : `; the babysitter, an AI model, saw as cause: ${reasonText(brief.cause)}`;
   return `${describeJob(state.job, link)}: first ${reasonText(reason)}${cause}; result: every check passed, ${
-    state.outcome === "merged" ? "merged" : "the pull request waits for a person"}`;
+    state.outcome === "merged" ? "merged" : "the pull request waits for a person"}${describeSecond(secondTry)}`;
 }
 
 const known = (value: number | null | undefined): string => (value === null || value === undefined ? "not known" : String(value));

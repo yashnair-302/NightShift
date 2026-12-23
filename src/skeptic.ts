@@ -5,6 +5,7 @@ import { findFacts } from "./facts.ts";
 import type { Review, ReviewVerdict } from "./job.ts";
 import type { Change, Skeptic } from "./ports.ts";
 import { endsWork } from "./shift-over.ts";
+import { readSimple } from "./simple-words.ts";
 import type { StepLog, StepLogEntry } from "./step-log.ts";
 import { oneLine, shorten } from "./text.ts";
 import { askUntilUsable, fieldsOf } from "./usable-answer.ts";
@@ -36,10 +37,12 @@ Choose one verdict:
 - "person": the change may be right, but a person should look at something that you cannot decide.
 - "reject": the change is wrong, and you can say what to change.
 
-Answer with JSON only, without any other text:
-{"verdict":"approve", "person" or "reject","reason":"<one or two short sentences>","change":"<for a rejection: what to change, else empty>"}`;
+In "simple", say in one sentence of at most 200 characters what is right or wrong with the change, for someone who has never programmed: no code, no file names and no names of tools.
 
-type Opinion = Pick<Review, "verdict" | "reason" | "advice">;
+Answer with JSON only, without any other text:
+{"verdict":"approve", "person" or "reject","reason":"<one or two short sentences>","change":"<for a rejection: what to change, else empty>","simple":"<one simple sentence>"}`;
+
+type Opinion = Pick<Review, "verdict" | "reason" | "advice" | "simple">;
 
 /** Reads the agent's answer, or returns what is wrong with it. Fields that were not asked for count for nothing. */
 export function readOpinion(answer: string): Opinion | string {
@@ -57,7 +60,11 @@ export function readOpinion(answer: string): Opinion | string {
   if (typeof change !== "string" || (verdict === "reject" && change.trim() === "")) {
     return 'it needs a text as "change"';
   }
-  return { verdict: verdict as ReviewVerdict, reason: oneLine(reason, LONGEST_REASON), advice: oneLine(change, LONGEST_ADVICE) };
+  // It is only for the pages, so a missing or unusable one is left out and never makes the answer unusable.
+  const simple = readSimple(fields["simple"]);
+  return {
+    verdict: verdict as ReviewVerdict, reason: oneLine(reason, LONGEST_REASON), advice: oneLine(change, LONGEST_ADVICE), ...(simple === undefined ? {} : { simple }),
+  };
 }
 
 /** Quoted as JSON, so that no text in it can look like a part of the fixer's task. */

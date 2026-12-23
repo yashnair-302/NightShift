@@ -1,12 +1,17 @@
 import type { RebuildNews, SplitNews } from "./rebuild.ts";
 import { amountOr, createTally, type Spent } from "./spending.ts";
 import type { LoggedEntry } from "./step-log.ts";
-import { count } from "./text.ts";
+import { count, oneLine } from "./text.ts";
 
 const MINUTE_MS = 60_000;
 /** The heartbeat writes every 10 minutes, so a longer silence means that something was wrong. */
 export const LONGEST_GAP_MS = 15 * MINUTE_MS;
 const REJECTED = "rejected: ";
+const NEEDS_PERSON = "needs a person: ";
+const NO_REVIEW = "no review: ";
+const NO_BRIEF = "no brief";
+/** Long enough to recognise the cause in it. No page shows it as it is. */
+const LONGEST_STEP_REASON = 1_500;
 const STOPPED = "the shift stopped: ";
 
 /** What sort of trouble it was, from which the report tells what it means for a person. */
@@ -26,7 +31,26 @@ export interface Span {
   kind: "job" | "pause" | "restart" | "gap";
   start: string;
   end: string;
+  /** For a job, `jobOf` reads its id and its end from this. */
   label: string;
+  /** What the shift noted about the end of a job. Absent in older saved facts. */
+  reason?: string;
+  /** The important steps of a job in this part of the night. Absent in older saved facts. */
+  steps?: StoryStep[];
+}
+
+export type StoryKind =
+  | "started" | "went on" | "second try" | "changed" | "not changed" | "npm failed" | "late" | "tests passed" | "tests failed"
+  | "approved" | "asks a person" | "rejected" | "forbidden" | "no review" | "opened" | "updated" | "not pushed"
+  | "checks passed" | "checks failed" | "merged" | "parked" | "stopped";
+
+export interface StoryStep {
+  time: string;
+  kind: StoryKind;
+  /** Already on one line and cut. It may hold someone else's words. */
+  reason?: string;
+  /** The AI reviewer's sentence for someone who does not program. */
+  simple?: string;
 }
 
 export interface Rejection {
@@ -34,6 +58,8 @@ export interface Rejection {
   attempt: number;
   by: "a rule in code" | "the Skeptic, an AI model";
   reason: string;
+  /** The AI reviewer's sentence for someone who does not program. */
+  simple?: string;
 }
 
 export interface RoleUse {
@@ -139,7 +165,7 @@ function describeFailure(entry: LoggedEntry): Omit<Event, "time"> | undefined {
     return { kind: kindOfFailure(entry), text: jobId === "shift" || jobId === "worktrees" ? detail : `${jobId}: ${detail}` };
   }
   // The shift itself reports a job that stopped. These two agents fail without stopping one.
-  const silent = ([["no review: ", "no review"], ["no brief", "no brief"]] as const).find(([start]) => detail.startsWith(start));
+  const silent = ([[NO_REVIEW, "no review"], [NO_BRIEF, "no brief"]] as const).find(([start]) => detail.startsWith(start));
   return silent && { kind: silent[1], text: `${jobId}, ${step}: ${detail}` };
 }
 
@@ -166,27 +192,157 @@ export function troublesIn(all: readonly LoggedEntry[]): Event[] {
 
 const isJobLine = ({ jobId, step, detail }: LoggedEntry): boolean => jobId === "shift" && step === "shift" && detail?.startsWith("job ") === true;
 
+/** What earlier lines of a job say about a later one. */
+interface Seen {
+  hasStart: boolean;
+  hasPull: boolean;
+  npm?: string | undefined;
+  opinion?: string | undefined;
+}
+
+type Told = Omit<StoryStep, "time">;
+
+const simpleIn = ({ data }: Pick<LoggedEntry, "data">): { simple?: string } => {
+  const simple = data?.["simple"];
+  return typeof simple === "string" ? { simple } : {};
+};
+
+const REVIEWS = new Map<string, StoryKind>([["approve", "approved"], ["person", "asks a person"], ["reject", "rejected"]]);
+
+function pushStep({ attempt, detail }: LoggedEntry, { hasStart, hasPull }: Seen): Told {
+  if (detail !== undefined) {
+    return { kind: "not pushed", reason: detail.startsWith(NEEDS_PERSON) ? detail.slice(NEEDS_PERSON.length) : detail };
+  }
+  // Without the start of the job in this log, nobody knows whether the first try was pushed too.
+  return { kind: hasPull || (attempt > 1 && !hasStart) ? "updated" : "opened" };
+}
+
+function finishedStep(entry: LoggedEntry, seen: Seen): Told | undefined {
+  const { step, detail } = entry;
+  const reason = detail?.startsWith(REJECTED) === true ? detail.slice(REJECTED.length) : undefined;
+  const either = (good: StoryKind, bad: StoryKind): Told => (reason === undefined ? { kind: good } : { kind: bad, reason });
+  switch (step) {
+    case "fix":
+      return either("changed", seen.npm === reason ? "npm failed" : "not changed");
+    case "tests":
+      return either("tests passed", "tests failed");
+    case "skeptic":
+      // The review itself has a line of its own.
+      return reason === undefined || seen.opinion === "reject" ? undefined : { kind: "forbidden", reason };
+    case "push":
+      return pushStep(entry, seen);
+    case "babysit":
+      return either("checks passed", "checks failed");
+    case "merge":
+      return detail === undefined ? { kind: "merged" } : undefined;
+    case "park":
+      return { kind: "parked" };
+    default:
+      return undefined;
+  }
+}
+
+function startedStep({ step, attempt }: LoggedEntry): Told | undefined {
+  if (step === "claim") {
+    return { kind: "started" };
+  }
+  return step === "fix" && attempt > 1 ? { kind: "second try" } : undefined;
+}
+
+function failedStep(detail: string): Told | undefined {
+  if (detail.startsWith(NO_BRIEF)) {
+    return undefined;
+  }
+  return detail.startsWith(NO_REVIEW) ? { kind: "no review", reason: detail.slice(NO_REVIEW.length) } : { kind: "stopped", reason: detail };
+}
+
+/** The important step that a line of a job tells about, or undefined. */
+function stepIn(entry: LoggedEntry, seen: Seen): Told | undefined {
+  const { event, detail = "", data } = entry;
+  switch (event) {
+    case "started":
+      return startedStep(entry);
+    case "finished":
+      return finishedStep(entry, seen);
+    case "failed":
+      return failedStep(detail);
+    case "timeout":
+      return { kind: "late", reason: detail };
+    case "reviewed": {
+      const kind = REVIEWS.get(detail);
+      return kind && { kind, reason: String(data?.["reason"] ?? "no reason given"), ...simpleIn(entry) };
+    }
+    default:
+      return undefined;
+  }
+}
+
+function remember(seen: Seen, { step, event, detail }: LoggedEntry, kind: StoryKind | undefined): void {
+  if (event === "started" && (step === "fix" || step === "skeptic")) {
+    [seen.npm, seen.opinion] = [undefined, undefined];
+  } else if (event === "npm") {
+    seen.npm = detail;
+  } else if (event === "reviewed") {
+    seen.opinion = detail;
+  }
+  seen.hasStart ||= kind === "started";
+  seen.hasPull ||= kind === "opened" || kind === "updated";
+}
+
+/** The important steps of a job between two lines of the log. The lines before them only help to understand these. */
+function stepsIn(entries: readonly LoggedEntry[], from: number, to: number, jobId: string): StoryStep[] {
+  const seen: Seen = { hasStart: false, hasPull: false };
+  const steps: StoryStep[] = [];
+  entries.slice(0, to + 1).forEach((entry, index) => {
+    if (entry.jobId !== jobId) {
+      return;
+    }
+    const told = stepIn(entry, seen);
+    remember(seen, entry, told?.kind);
+    if (index < from) {
+      return;
+    }
+    if (steps.length === 0 && told?.kind !== "started") {
+      steps.push({ time: entry.time, kind: "went on" });
+    }
+    if (told !== undefined) {
+      steps.push({ time: entry.time, ...told, ...(told.reason === undefined ? {} : { reason: oneLine(told.reason, LONGEST_STEP_REASON) }) });
+    }
+  });
+  return steps;
+}
+
+const JOB = "job ";
+
+/** The job of a part of the night and how that part ended, also from older saved facts. */
+export function jobOf({ label }: Span): { id: string; how: string } {
+  const end = label.lastIndexOf(" (");
+  return { id: label.slice(JOB.length, end), how: label.slice(end + 2, -1) };
+}
+
 function jobSpans(entries: readonly LoggedEntry[]): Span[] {
   const spans: Span[] = [];
-  let open: LoggedEntry | undefined;
-  const close = (end: LoggedEntry, how: string): void => {
+  let open: number | undefined;
+  const close = (to: number, how: string): void => {
     if (open !== undefined) {
-      spans.push({ kind: "job", start: open.time, end: end.time, label: `${open.detail!} (${how})` });
+      const [name, end] = [entries[open]!.detail!, entries[to]!];
+      const reason = end.detail?.startsWith(`${name}: `) === true ? { reason: end.detail.slice(name.length + 2) } : {};
+      spans.push({
+        kind: "job", start: entries[open]!.time, end: end.time, label: `${name} (${how})`, ...reason, steps: stepsIn(entries, open, to, name.slice(JOB.length)),
+      });
     }
     open = undefined;
   };
   entries.forEach((entry, index) => {
     if (entry.event === "restarted") {
-      close(entries[index - 1] ?? entry, "cut off");
+      close(Math.max(0, index - 1), "cut off");
     } else if (isJobLine(entry) && entry.event === "started") {
-      open = entry;
+      open = index;
     } else if (isJobLine(entry)) {
-      close(entry, entry.event);
+      close(index, entry.event);
     }
   });
-  if (open !== undefined) {
-    close(entries.at(-1)!, "no end in the log");
-  }
+  close(entries.length - 1, "no end in the log");
   return spans;
 }
 
@@ -220,7 +376,7 @@ export function rejectionsIn(entries: readonly LoggedEntry[]): Rejection[] {
   /** The latest line of each kind for the try that is going on; jobs run one at a time. */
   let tirion: string | undefined;
   let npm: string | undefined;
-  let opinion: string | undefined;
+  let opinion: { reason: string; simple?: string } | undefined;
   for (const { jobId, attempt, step, event, detail = "", data } of entries) {
     if (event === "started" && (step === "fix" || step === "skeptic")) {
       [tirion, npm, opinion] = [undefined, undefined, undefined];
@@ -229,11 +385,11 @@ export function rejectionsIn(entries: readonly LoggedEntry[]): Rejection[] {
     } else if (event === "npm") {
       npm = detail;
     } else if (event === "reviewed") {
-      opinion = detail === "reject" ? String(data?.["reason"] ?? "no reason given") : undefined;
+      opinion = detail === "reject" ? { reason: String(data?.["reason"] ?? "no reason given"), ...simpleIn(data === undefined ? {} : { data }) } : undefined;
     } else if (event === "finished" && detail.startsWith(REJECTED)) {
       const reason = detail.slice(REJECTED.length);
       if (step === "skeptic") {
-        add({ jobId, attempt, by: opinion === undefined ? "a rule in code" : "the Skeptic, an AI model", reason: opinion ?? reason });
+        add({ jobId, attempt, by: opinion === undefined ? "a rule in code" : "the Skeptic, an AI model", ...(opinion ?? { reason }) });
       } else if (step === "fix" && (tirion ?? "success") === "success" && npm !== reason) {
         add({ jobId, attempt, by: "a rule in code", reason });
       }

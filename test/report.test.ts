@@ -369,9 +369,9 @@ describe("the reporter", () => {
   }
 
   test("writes the paragraph at the top, marked as an AI model's", async () => {
-    const { report, asked } = await askWith(async () => "Pull request 17 of debt-a\nneeds you.");
-    expect(report).toContain("> Pull request 17 of debt-a needs you.\n>\n> *Written by the reporter, an AI model.");
-    expect(report.indexOf("Pull request 17 of")).toBeLessThan(report.indexOf("## At a glance"));
+    const { report, asked } = await askWith(async () => "Pull request 17\nneeds you.");
+    expect(report).toContain("> Pull request 17 needs you.\n>\n> *Written by the reporter, an AI model.");
+    expect(report.indexOf("Pull request 17 needs")).toBeLessThan(report.indexOf("## At a glance"));
     expect(asked).toHaveBeenCalledTimes(1);
   });
 

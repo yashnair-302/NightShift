@@ -261,7 +261,7 @@ Every shift ends with `report.md` in its folder, also when a setup problem stops
 | (the first line) | The answer in one sentence: how many changes are ready, need a look, should wait or can be closed, how many jobs without a pull request need your decision, and what was merged. A shift that stopped early or still runs says that first |
 | What to do now | At most five steps, in the order in which they work |
 | At a glance | Start, end, time run, jobs and the estimated cost |
-| Needs you | Open pull requests in four groups with the reasons, then the jobs without a pull request that need your decision, the other parked jobs, and those whose saved state cannot be read |
+| Needs you | Open pull requests in four groups with the reasons, why the Skeptic approved each, what failed first and what the second try changed, then the jobs without a pull request that need your decision, the other parked jobs, and those whose saved state cannot be read |
 | Merge in this order | The open pull requests, the ones ready to merge first and vulnerable packages first in each group, and which ones conflict |
 | Merged | What was merged, and how to undo it |
 | Rebuilt pull requests | One line for each one that conflicted or was outdated: rebuilt, replaced, already fixed, or not possible and why. Left out if there was none |
@@ -276,7 +276,7 @@ Every shift ends with `report.md` in its folder, also when a setup problem stops
 - "Ready to merge" means that the tests and the gate passed, the Skeptic approved exactly this commit, code found no fact for a person, there is no conflict, and the pull request still holds the commit that the crew checked.
 - "Do not merge yet" means that something is known to be wrong: a conflict, failed tests, a failed gate or check, or a rejection by the Skeptic. "Can be closed" means that the scouts no longer find its work, or that a newer pull request that is ready does it again. Everything else is "look first", also what is only not known.
 - The merge order is tried with `git merge-tree` in the target repo. No branch and no worktree changes.
-- A parked job without a pull request needs your decision if the babysitter, an AI model, said that a person must decide. The report then gives its whole reason and the choice: make the change by hand, or leave it. Any other parked job was only given up.
+- A parked job without a pull request needs your decision if the babysitter, an AI model, said that a person must decide. `report.md` then gives its whole reason and the choice: make the change by hand, or leave it. Any other parked job was only given up.
 - What is not known is called that.
 - Code writes everything except one short paragraph at the top, by the reporter, an AI model without tools. Code drops it if it is too long or holds a number, job id or link that is not in the facts. The reporter is asked once; if there is no paragraph, the report says why.
 
@@ -284,13 +284,17 @@ Every shift ends with `report.md` in its folder, also when a setup problem stops
 
 Together with `report.md`, every shift writes `report.html` in its folder and `runs/index.html`, the list of all shifts with the newest first. Double-click one to open it. They work offline: no server, no script, and nothing from outside. Links go only to GitHub, SonarQube Cloud and the other pages.
 
-- A shift's page shows the answer, a row of numbers that lead to their sections, the steps, one card for each open pull request, what went wrong, the night as a timeline, the numbers before and after, what was left out, and a short glossary.
+- A shift's page shows the answer, a row of numbers that lead to their sections, the steps, one card for each open pull request, what went wrong, the night as a timeline, the numbers before and after, and what was left out.
+- Below the bars of the timeline, a list tells about each job, pause, restart and gap in the order of time: when it was, what the job did and why, and how it ended. The steps of a job with their times are under its "Details". "Solved" is only said of a merged change. A job that a restart cut off has one entry for each part.
 - The cards are in the merge order and carry their number in it. Each names what changes and why, what to do, the four checks, and on one line the size and what could go wrong as far as code knows; the rest is under "Details". The first 5 of each group are shown and the others are folded. How to undo a merge is said once above them. The order is the one of "Merge in this order" in `report.md`.
 - The files cannot prove that a shift still runs. If its log is silent for more than 15 minutes, the page says that it was probably cut off.
-- `report.md`, the pages and the issue are written from the same facts and the same sentences. These facts are saved as `facts.json` in the shift's folder, so that its page can be made again when the state folder has moved on.
+- The pages and the issue are for someone who has never programmed. `src/simple-words.ts` turns each reason into one or two simple sentences: what happened and what that means. It recognises the fixed starts of NightShift's own sentences, so older folders work too. A reason that it does not know gets a general sentence for its step, and never its own text.
+- No page shows raw output, commands, exit codes, setting names, job ids, commits, rules, SonarQube's messages or the technical words of a model. All of that stays in `report.md`, `facts.json` and the log. If npm says that packages do not fit together, the sentence names the package and both versions only if they can be read safely.
+- The pages call the Skeptic "AI reviewer" and show only its answer's optional field `simple`, marked as its words. The reporter's paragraph is left off the page if it holds technical words.
+- `report.md`, the pages and the issue are written from the same facts, and share the answer and the steps. These facts are saved as `facts.json` in the shift's folder, so that its page can be made again when the state folder has moved on.
 - `node dist/main.js dashboard settings.json` writes the pages of all shifts again and prints the path of `index.html`. It asks no model and no service. The exit code is 1 if a page could not be written.
 - A shift from before there was a `facts.json` gets its page from its log and the jobs that are still in `state/`. What these do not tell is called "not known". An earlier shift's page shows its pull requests as that shift saw them last.
-- Text from outside, such as titles, test output and the words of the models, is escaped in one place, and each page has a policy that forbids scripts and requests.
+- Text from outside, such as titles and file names, is left out if it looks like code, else escaped in one place, and each page has a policy that forbids scripts and requests.
 - A page that cannot be written is logged as failed. The shift and `report.md` go on.
 
 ### The report as a GitHub issue
@@ -375,6 +379,7 @@ After the tests passed, the agent gets the job, the whole diff since the base co
 | `person` | The job goes on to the pull request, which says why, and never merges by itself |
 | `reject` | Tirion gets the reason and its second try. A second rejection parks the job |
 
+- The answer may hold `simple`, one sentence for someone who does not program. Only the pages show it. If it is missing, longer than 200 characters or holds code, it is left out and the review counts as before. It never changes a verdict and never reaches Tirion.
 - After two unusable answers, or if Claude Code fails, nobody has reviewed the change, so it counts as `person`. A usage limit or a lost connection is waited out.
 - The verdict, the reason and the facts of both tries are in the job's final state, in the change summary and in `runs/steps.jsonl`.
 - The crew merges only with an approval of exactly the commit in the pull request, and without facts. An approval never overrules the tests, the gate, a rule in code or `mayMergeAlone`.

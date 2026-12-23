@@ -1,13 +1,14 @@
 import { details, html, link, linkToIndex, NOTHING, numberBox, writePage, type Html, type SectionId } from "./html.ts";
-import { localTime, zoneOf } from "./local-time.ts";
+import { localClock, localDate, localTime, zoneOf } from "./local-time.ts";
 import { duration, type DebtCount, type Span } from "./log-story.ts";
 import type { Check, PullGroup } from "./pull-facts.ts";
 import type { LeftOut, OpenPull, ReportFacts } from "./report-facts.ts";
 import type { Paragraph } from "./report.ts";
 import {
-  describeChange, describeFailing, describeFlaky, describeInShort, describeRebuild, describeRisks, describeSize, describeSplit, fixedByOpen, GLOSSARY, GROUPS,
-  headline, pullsIn, recommendation, statusOf, stepsToTake, UNDO, type Rebuild, type Split,
+  describeChange, describeCheck, describeEnding, describeInShort, describeLength, describeRisks, describeSize, describeSteps, describeStill, findJob, fixedByOpen,
+  GROUPS, headline, PULL_REQUEST, pullsIn, recommendation, statusOf, stepsToTake, tellFailing, tellFlaky, tellRebuild, tellSplit, UNDO, type Rebuild, type Split,
 } from "./sentences.ts";
+import { describeOpinion, isTechnical, namesIn, nameWork, simplify, simplifyAll } from "./simple-words.ts";
 import { describeSpent, dollars } from "./spending.ts";
 import { count, oneLine } from "./text.ts";
 import { wentWrong, type Trouble } from "./went-wrong.ts";
@@ -16,7 +17,6 @@ import { wentWrong, type Trouble } from "./went-wrong.ts";
 const MOST_SHOWN = 10;
 const MOST_CARDS = 5;
 const MOST_NAMES = 20;
-const LONGEST_TEXT = 600;
 
 const SIGNS: Record<Check["result"], string> = { good: "✓", bad: "✗", unsure: "!", unknown: "?" };
 
@@ -24,8 +24,6 @@ const SIGNS: Record<Check["result"], string> = { good: "✓", bad: "✗", unsure
 const COLOURS: Record<Check["result"], string> = { good: "good", bad: "bad", unsure: "unsure", unknown: "unsure" };
 
 const SECTIONS: Record<PullGroup, SectionId> = { ready: "ready", look: "look", "not yet": "not-yet", close: "close" };
-
-const said = (text: string): string => oneLine(text, LONGEST_TEXT);
 
 /** A list whose later entries are folded away. */
 function folded(items: readonly Html[], write: (items: readonly Html[]) => Html, most = MOST_SHOWN): Html {
@@ -35,24 +33,29 @@ function folded(items: readonly Html[], write: (items: readonly Html[]) => Html,
 
 const bullets = (items: readonly Html[]): Html => folded(items, (some) => html`<ul>${some.map((item) => html`<li>${item}</li>`)}</ul>`);
 
-function writeCheck({ name, result, words }: Check): Html {
-  return html`<li class="${COLOURS[result]}"><span class="sign" aria-hidden="true">${SIGNS[result]}</span>${name}: ${said(words)}</li>`;
+function writeCheck(check: Check): Html {
+  const { result } = check;
+  const { name, words } = describeCheck(check);
+  return html`<li class="${COLOURS[result]}"><span class="sign" aria-hidden="true">${SIGNS[result]}</span>${name}: ${words}</li>`;
+}
+
+/** What the first try failed on, and whether there was a second one. The change itself is in `report.md`. */
+function describeFirstTry({ firstFailure, job }: OpenPull): string {
+  if (firstFailure === null) {
+    return "No failed first try is known.";
+  }
+  const { reason, secondTry } = firstFailure;
+  const wasUseless = secondTry?.startsWith("Nothing, because it was rejected: ") === true;
+  const second = wasUseless ? "A second try gave no usable change." : "A second try was made after that.";
+  return `The first try did not work. ${simplify(reason, "job", namesIn(job))} ${secondTry === null ? "There was no second try, or it is not known." : second}`;
 }
 
 function writeDetails(pull: OpenPull): Html {
-  const { job, review, firstFailure, reasons, commit } = pull;
-  const opinion = review === null
-    ? html`<p>The Skeptic said nothing about this commit.</p>`
-    : html`<p>The words of the Skeptic, an AI model, about this commit:</p><blockquote>${said(review.reason) || "(none)"}</blockquote>`;
-  const facts = review === null || review.facts.length === 0 ? NOTHING : html`<p>What code found:</p>${bullets(review.facts.map((fact) => html`${said(fact)}`))}`;
-  const advice = firstFailure?.brief?.cause ?? "";
-  const failure = firstFailure === null
-    ? html`<p>No failed first try is saved.</p>`
-    : html`<p>What failed first: ${said(firstFailure.reason)}</p>${
-      advice === "" ? NOTHING : html`<p>The likely cause, in the words of the babysitter, an AI model: ${said(advice)}</p>`}<p>What the second try changed:</p><pre>${
-      (firstFailure.secondTry ?? "There was no second try, or it is not known.").split("\n").map((line) => `${oneLine(line, 300)}\n`)}</pre>`;
-  return details("Details", html`<p>${describeSize(pull.change)}</p><p>What could go wrong: ${describeRisks(pull).join(" ")}</p><p>Job: <code>${job.id}</code>. Commit that the crew checked: <code>${commit ?? "not known"}</code></p>${
-    reasons.length === 0 ? NOTHING : html`<p>Every reason to look:</p><ul>${reasons.map((reason) => html`<li>${said(reason)}</li>`)}</ul>`}${opinion}${facts}${failure}`);
+  const { review, reasons } = pull;
+  const opinion = review === null ? "The AI reviewer has not looked at this version of the change." : describeOpinion(review.verdict, review.simple, review.reason);
+  return details("Details", html`<p>${describeSize(pull.change)}</p><p>What could go wrong: ${describeRisks(pull).join(" ")}</p>${
+    reasons.length === 0 ? NOTHING : html`<p>Every reason to look:</p><ul>${simplifyAll(reasons, "pull request").map((reason) => html`<li>${reason}</li>`)}</ul>`}<p>${
+    opinion}</p><p>${describeFirstTry(pull)}</p>`);
 }
 
 function describePlace({ group }: OpenPull, place: number): string {
@@ -79,10 +82,10 @@ ${writeDetails(pull)}
 function writeCards(facts: ReportFacts): Html {
   const { open, recheckedAt } = facts;
   if (open.length === 0) {
-    return html`<p>There is no open pull request from the crew, as far as its files say.</p>`;
+    return html`<p>There is no open pull request from NightShift, as far as it knows.</p>`;
   }
   const checked = recheckedAt === null ? "They were not checked again at the end of the shift." : `They were last checked at ${localTime(recheckedAt)}. Later changes are not in here.`;
-  const orderNote = open.length > 1 ? " The cards are in the order in which to merge them, which NightShift tried with git." : "";
+  const orderNote = open.length > 1 ? " The cards are in the order in which to merge them, which NightShift tried out." : "";
   return html`<p>${checked}${orderNote}</p><p>${UNDO}</p>${GROUPS.map(({ group, name, meaning }) => {
     const pulls = pullsIn(facts, group);
     const cards = pulls.map((pull) => writeCard(pull, open.indexOf(pull) + 1));
@@ -98,7 +101,7 @@ function writeWrong(facts: ReportFacts): Html {
   const troubles = wentWrong(facts);
   const unknown = facts.notKnown.length === 0 ? NOTHING : html`<p>Not known for this shift: ${facts.notKnown.join("; ")}.</p>`;
   if (troubles.length === 0) {
-    return html`<p>The log names nothing that went wrong.</p>${unknown}`;
+    return html`<p>NightShift noted nothing that went wrong.</p>${unknown}`;
   }
   const needs = troubles.filter(({ needsYou }) => needsYou).length;
   return html`<p>${count(troubles.length, "thing")} went wrong or took a wait. Of these, ${needs === 0 ? "none" : needs} need${needs === 1 ? "s" : ""} you.</p>${unknown}${
@@ -106,9 +109,9 @@ function writeWrong(facts: ReportFacts): Html {
 }
 
 const LANES: { name: string; kinds: Span["kind"][]; style: string }[] = [
-  { name: "Jobs", kinds: ["job"], style: "job" },
+  { name: "Work", kinds: ["job"], style: "job" },
   { name: "Pauses", kinds: ["pause"], style: "still" },
-  { name: "Restarts and gaps in the log", kinds: ["restart", "gap"], style: "still" },
+  { name: "Restarts and times without a sign of life", kinds: ["restart", "gap"], style: "still" },
 ];
 const LANE_HEIGHT = 44;
 const BAR_HEIGHT = 16;
@@ -116,14 +119,14 @@ const BAR_HEIGHT = 16;
 const JOB_GAP = 0.6;
 const SHORTEST_BAR = 0.4;
 
-const LEGEND = html`<p class="quiet"><svg class="key" aria-hidden="true"><rect class="job" width="100%" height="16"/></svg>Job
-<svg class="key" aria-hidden="true"><rect class="parked" y="8" width="100%" height="8"/></svg>Job parked without a pull request</p>`;
+const LEGEND = html`<p class="quiet"><svg class="key" aria-hidden="true"><rect class="job" width="100%" height="16"/></svg>Work
+<svg class="key" aria-hidden="true"><rect class="parked" y="8" width="100%" height="8"/></svg>Work given up without a pull request</p>`;
 
-function writeTimeline({ timeline, record, lastSign, parked }: ReportFacts): Html {
+function writeBars({ timeline, record, lastSign, parked }: ReportFacts): Html {
   const [from, to] = [record.start, record.finishedAt ?? lastSign];
   const [start, length] = [Date.parse(from), Date.parse(to) - Date.parse(from)];
-  if (timeline.length === 0 || !(length > 0)) {
-    return html`<p>When the jobs ran is not known, or no job ran: the log of this shift names no job, pause, restart or gap.</p>`;
+  if (!(length > 0)) {
+    return NOTHING;
   }
   const percent = (time: string): number => Math.min(100, Math.max(0, ((Date.parse(time) - start) / length) * 100));
   // As `log-story.ts` names the part of the night in which a job came to its end.
@@ -143,16 +146,43 @@ function writeTimeline({ timeline, record, lastSign, parked }: ReportFacts): Htm
     return html`<text x="0" y="${y + 14}">${name}</text><rect class="track" x="0" y="${y + 20}" width="100%" height="${BAR_HEIGHT}"/>${
       spans.map((span, place) => bar(span, spans[place + 1], y + 20, style))}`;
   });
-  const rows = timeline.map((span) => {
-    const { kind, start: first, end, label } = span;
-    return html`<tr><td>${kind}</td><td>${localTime(first)}</td><td>${localTime(end)}</td><td>${duration(Date.parse(end) - Date.parse(first))}</td><td>${said(label)}${
-      isParked(span) ? ", parked without a pull request" : ""}</td></tr>`;
-  });
-  return html`<svg role="img" aria-label="The night on one line of time. The table below holds the same.">${lanes}</svg>
+  return html`<svg role="img" aria-label="The night on one line of time. The list below tells what each part of it was.">${lanes}</svg>
 <div class="ends"><span>${localTime(from)}</span><span>${localTime(to)}</span></div>
-${LEGEND}
-${details("The same as a table", html`<div class="scroll" tabindex="0" role="region" aria-label="The night as a table"><table><caption>Jobs, pauses, restarts and gaps, by their start</caption>
-<thead><tr><th scope="col">What</th><th scope="col">From</th><th scope="col">To</th><th scope="col">Length</th><th scope="col">Which</th></tr></thead><tbody>${rows}</tbody></table></div>`)}`;
+${LEGEND}`;
+}
+
+function writeJob(span: Span, facts: ReportFacts): Html {
+  const job = findJob(span, facts);
+  const { what, why } = job === undefined ? { what: "What this work was is not known.", why: "Not known." } : describeChange(job);
+  const { word, rest } = describeEnding(span, facts);
+  const ending = rest.map((part) => (typeof part === "string" ? html`${part}` : link(part.link ?? "", `pull request ${part.number}`)));
+  const steps = describeSteps(span, facts);
+  const list = steps === null
+    ? html`<p>Its steps are not known.</p>`
+    : html`<ol>${steps.map(({ time, text }) => html`<li>${localClock(time)} ${text}</li>`)}</ol>`;
+  return html`<h3>${what}</h3><p>Why: ${why}</p><p><strong>${word}</strong>${ending}</p>${details("Details", list)}`;
+}
+
+function writeStill(span: Span): Html {
+  const { what, means } = describeStill(span);
+  return html`<h3>${what}</h3><p>${means}</p>`;
+}
+
+/** One part of the night. Its date is only there if the part before it started on another day. */
+function writePart(span: Span, before: Span | undefined, facts: ReportFacts): Html {
+  const day = localDate(span.start);
+  const date = before !== undefined && localDate(before.start) === day ? "" : `${day} `;
+  return html`<li><p class="quiet">${date}${localClock(span.start)} to ${localClock(span.end)}, ${describeLength(span)}</p>${
+    span.kind === "job" ? writeJob(span, facts) : writeStill(span)}</li>`;
+}
+
+function writeTimeline(facts: ReportFacts): Html {
+  const { timeline } = facts;
+  if (timeline.length === 0) {
+    return html`<p>When NightShift worked is not known, or there was no work: it noted no work, pause or restart.</p>`;
+  }
+  return html`${writeBars(facts)}
+<ol class="story">${timeline.map((span, index) => writePart(span, timeline[index - 1], facts))}</ol>`;
 }
 
 const known = (value: number | null | undefined): string => (value === null || value === undefined ? "not known" : String(value));
@@ -181,51 +211,58 @@ function writeNumbers({ debt: { start, end }, open, spent, sonarLink }: ReportFa
   const row = (name: string, read: (debt: DebtCount | undefined) => number | null | undefined, fixes: number): Html =>
     html`<tr><th scope="row">${name}</th><td>${known(read(start))}</td><td>${known(read(end))}</td><td>${expected(read(end), fixes)}</td></tr>`;
   const unknown = spent.unknownRuns === 0 ? "No run had an unknown cost." : `The cost of ${count(spent.unknownRuns, "run")} is not known.`;
-  return html`<div class="scroll" tabindex="0" role="region" aria-label="Before and after"><table><caption>In the base branch of the project</caption>
+  return html`<div class="scroll" tabindex="0" role="region" aria-label="Before and after"><table><caption>In the project itself, without the open pull requests</caption>
 <thead><tr><th scope="col"></th><th scope="col">At the start</th><th scope="col">At the end</th><th scope="col">Once all open pull requests are merged</th></tr></thead>
 <tbody>${row("Open SonarQube issues", (debt) => debt?.openIssues, fixed.issues)}${row("Vulnerable packages", (debt) => debt?.vulnerablePackages, fixed.packages)}</tbody></table></div>
-<p>The models cost ${describeSpent(spent)}. ${unknown}</p><p>${link(sonarLink, "Open the project on SonarQube Cloud")}</p>`;
+<p>The AI cost ${describeSpent(spent)}. ${unknown}</p><p>${link(sonarLink, "Open the project on SonarQube Cloud")}</p>`;
 }
 
 function writeLeftOut(leftOut: LeftOut[] | null): Html {
   if (leftOut === null) {
     return html`<p>What was left out is not known for this shift.</p>`;
   }
-  return leftOut.length === 0 ? html`<p>Nothing was left out.</p>` : bullets(leftOut.map(({ reason, names }) => {
-    const left = names.length - MOST_NAMES;
-    return html`${names.length}: ${said(reason)}${details("Which", html`<ul>${names.slice(0, MOST_NAMES).map((name) => html`<li>${said(name)}</li>`)}${
-      left > 0 ? html`<li>and ${left} more</li>` : NOTHING}</ul>`)}`;
+  // Different technical reasons can mean the same to the reader.
+  const groups = new Map<string, (string | undefined)[]>();
+  for (const { reason, names, titles = names } of leftOut) {
+    const sentence = simplify(reason, "left out");
+    groups.set(sentence, [...(groups.get(sentence) ?? []), ...titles.map(nameWork)]);
+  }
+  return leftOut.length === 0 ? html`<p>Nothing was left out.</p>` : bullets([...groups].map(([sentence, found]) => {
+    const titles = found.filter((title) => title !== undefined);
+    const left = found.length - Math.min(titles.length, MOST_NAMES);
+    const list = html`<ul>${titles.slice(0, MOST_NAMES).map((title) => html`<li>${title}</li>`)}${left > 0 ? html`<li>and ${left} more</li>` : NOTHING}</ul>`;
+    return html`${found.length}: ${sentence}${titles.length === 0 ? NOTHING : details("Which", list)}`;
   }));
 }
 
 function writeRebuild(rebuild: Rebuild): Html {
-  const { word, before, job, pull, after } = describeRebuild(rebuild);
-  const name = job === undefined ? NOTHING : html`<code>${job}</code>`;
+  const { word, before, pull, after } = tellRebuild(rebuild);
   const newer = pull === undefined ? NOTHING : link(pull.link, `pull request ${pull.number}`);
-  return html`${link(rebuild.link, `Pull request ${rebuild.number}`)}, ${said(rebuild.title)}: <strong>${word}</strong>${before}${name}${newer}${after}`;
+  return html`${link(rebuild.link, `Pull request ${rebuild.number}`)}, ${nameWork(rebuild.title) ?? "whose work has no name here"}: <strong>${word}</strong>${before}${newer}${after}`;
 }
 
 function writeSplit(split: Split): Html {
-  const { word, after } = describeSplit(split);
+  const { word, after } = tellSplit(split);
   const place = split.link === null ? NOTHING : html`${link(split.link, `Pull request ${split.number}`)}, `;
-  return html`${place}${said(split.title)}: <strong>${word}</strong>${after}`;
+  return html`${place}${nameWork(split.title) ?? "A group of updates"}: <strong>${word}</strong>${after}`;
 }
 
 function writeFlaky({ flaky }: ReportFacts): Html {
-  return html`<p>${describeFlaky(flaky)}</p>${flaky.whyNone === null ? flaky.failing.map((one) => {
-    const { command, word, after, output } = describeFailing(one);
-    return html`<p><code>${command}</code> is <strong>${word}</strong>${after}</p><pre>${output}</pre>`;
+  return html`<p>${tellFlaky(flaky)}</p>${flaky.whyNone === null ? flaky.failing.map((one) => {
+    const { word, after } = tellFailing(one);
+    return html`<p>One part of the tests is <strong>${word}</strong>${after}</p>`;
   }) : NOTHING}`;
 }
 
 function writeHead(facts: ReportFacts): Html {
   const { record, lastSign, ranMs, finished } = facts;
   const end = statusOf(facts) === "finished" ? localTime(record.finishedAt ?? lastSign) : `not ended by itself, last sign of life ${localTime(lastSign)}`;
-  return html`<p class="quiet">Start: ${localTime(record.start)}. End: ${end}. It ran for ${duration(ranMs)} and finished ${count(finished.length, "job")}. Times are local (${zoneOf(record.start)}).</p>`;
+  return html`<p class="quiet">Start: ${localTime(record.start)}. End: ${end}. It ran for ${duration(ranMs)} and finished ${count(finished.length, "piece")} of work. Times are local (${zoneOf(record.start)}).</p>`;
 }
 
-const writeParagraph = (paragraph: Paragraph): Html => ("text" in paragraph
-  ? html`<blockquote>${oneLine(paragraph.text, 1_000)}</blockquote><p class="quiet">Written by the reporter, an AI model. Code wrote everything else, apart from words that are marked.</p>`
+/** The reporter is told to use simple words. If it did not, only `report.md` shows its paragraph. */
+const writeParagraph = (paragraph: Paragraph): Html => ("text" in paragraph && !isTechnical(paragraph.text)
+  ? html`<blockquote>${oneLine(paragraph.text, 1_000)}</blockquote>`
   : NOTHING);
 
 /** One shift as a whole page. */
@@ -235,6 +272,7 @@ export function writeShiftPage(facts: ReportFacts, paragraph: Paragraph): string
 <p>${linkToIndex("All shifts")}</p>
 <h1>NightShift report, ${localTime(facts.record.start)}</h1>
 <p class="answer">${headline(facts)}</p>
+<p class="quiet">${PULL_REQUEST}</p>
 ${writeBoxes(facts)}
 ${writeHead(facts)}
 </header>
@@ -252,12 +290,11 @@ ${writeTimeline(facts)}
 ${writeNumbers(facts)}
 <h2>Left out and why</h2>
 ${writeLeftOut(leftOut)}
-<h2>Flaky tests</h2>
+<h2>Tests that were run again</h2>
 ${writeFlaky(facts)}
 <h2>Rebuilt pull requests</h2>
-${rebuilds.length === 0 ? html`<p>The log names no pull request that conflicted or was replaced by a newer version during this shift.</p>` : bullets(rebuilds.map(writeRebuild))}
+${rebuilds.length === 0 ? html`<p>No pull request was made again or replaced by a newer version during this shift, as far as NightShift noted.</p>` : bullets(rebuilds.map(writeRebuild))}
 ${splits.length === 0 ? NOTHING : html`<h2>Groups that were split up</h2>${bullets(splits.map(writeSplit))}`}
-<h2>What the words mean</h2>
-<dl>${GLOSSARY.map(([word, meaning]) => html`<dt>${word}</dt><dd>${meaning}</dd>`)}</dl>
+<p>The technical details are in report.md in the same folder.</p>
 </main>`);
 }
