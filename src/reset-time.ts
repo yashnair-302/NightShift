@@ -108,7 +108,7 @@ function resolve({ hour, minute, month, day, zone }: NamedTime, now: Date): Rese
     const { year } = wallTime(now.getTime(), format);
     const moments = [-1, 0, 1].map((years) => momentOf({ year: year + years, month, day, hour, minute }, format));
     const distance = (at: number): number => Math.abs(at - now.getTime());
-    const nearest = moments.reduce((best, at) => (distance(at) < distance(best) ? at : best));
+    const nearest = moments.reduce((best, at) => (distance(at) < distance(best) ? at : best), Number.POSITIVE_INFINITY);
     return nearest > now.getTime() ? { at: new Date(nearest) } : { isReached: true };
   }
   // Around midnight, the time that is meant can also be yesterday's.
