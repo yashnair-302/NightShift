@@ -242,7 +242,7 @@ For package updates, it also says how to list the packages (`list`), where to as
 - **Tirion** wrote the code of this project, and writes every fix of the crew.
 - **Omega** (`@future-agi/omega-core`) runs the crew's agents and workflows.
 - **SonarQube Cloud** finds the technical debt and decides with its quality gate.
-- **Claude Code** wrote the project plan and the task descriptions for Tirion, reviewed and tested the results, made the commits and helped with the video. The crew's agents also run through it on a Claude plan.
+- **Claude Code** wrote the project plan and the task descriptions for Tirion. The crew's agents also run through it on a Claude plan.
 - **Claude models:** Opus 5.5 and 5.6 in Tirion for building, Sonnet 5.5 for the fixes and the Skeptic, Haiku 5.5 for the other agents.
 - **TypeScript and Node.js** for the program, **Vitest** for its tests.
 - **Docker** runs the project's code, and **git** and the **GitHub CLI** handle branches and pull requests.
