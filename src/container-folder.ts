@@ -53,7 +53,8 @@ export interface WorkFolder {
   repo: string;
   /** Run every command with these, so that the clean-up finds what it started. */
   variables: Record<string, string>;
-  run(command: readonly string[], timeLimitMs: number, mostBytes?: number): Promise<ProgramRun>;
+  /** `subfolder` is a folder of `repo`. Without it, the command runs in `repo` itself. */
+  run(command: readonly string[], timeLimitMs: number, mostBytes?: number, subfolder?: string): Promise<ProgramRun>;
   /** Reads one file of `repo` as text. Only this ever comes back from the container. */
   read(file: string, timeLimitMs: number): Promise<ProgramRun>;
   /** Throws if the container went away since the folder was made. That also ends a command, but says nothing about it. */
@@ -67,6 +68,8 @@ export interface UseFolder {
   archive: (file: string) => Promise<void>;
   /** The folder in the container whose installed packages are linked, or null for none. */
   linkPackagesFrom: string | null;
+  /** More variables for every command, made from the run's own folder for caches, which goes away with the folder. */
+  variables?: (cache: string) => Record<string, string>;
 }
 
 export interface ContainerFolders {
@@ -117,9 +120,9 @@ export function createContainerFolders(container: Container, temporaryFolder: st
       }
       const folder = `/tmp/nightshift-${options.name}`;
       const repo = `${folder}/repo`;
-      const variables = { [MARKER]: options.name, TMPDIR: `${folder}/tmp`, CI: "true" };
-      const exec = (command: readonly string[], timeLimitMs: number, mostBytes?: number) => {
-        const call: ContainerCommand = { command, folder: repo, variables, timeLimitMs, ...(mostBytes === undefined ? {} : { mostBytes }) };
+      const variables = { ...options.variables?.(`${folder}/tmp`), [MARKER]: options.name, TMPDIR: `${folder}/tmp`, CI: "true" };
+      const exec = (command: readonly string[], timeLimitMs: number, mostBytes?: number, subfolder = "") => {
+        const call: ContainerCommand = { command, folder: subfolder === "" ? repo : `${repo}/${subfolder}`, variables, timeLimitMs, ...(mostBytes === undefined ? {} : { mostBytes }) };
         return container.exec(call);
       };
       const clean = () => housekeeping("clean", CLEAN_SCRIPT, [`${MARKER}=${options.name}`, folder]);

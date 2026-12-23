@@ -32,6 +32,19 @@ export function rememberAnswers(ask: AskAgent, clock: Clock, keyOf: (input: stri
 /** The age of a release grows every day, which alone is no reason to ask again. */
 export const withoutAges = (input: string): string => input.replaceAll(/"ageInDays":\d+/g, "");
 
+/** Remembers each answer by what it is about for an hour. One that failed is asked for again. */
+export function rememberEach(clock: Clock): <T>(about: string, ask: () => Promise<T>) => Promise<T> {
+  const known = new Map<string, { until: number; answer: Promise<unknown> }>();
+  return <T>(about: string, ask: () => Promise<T>): Promise<T> => {
+    const now = clock.now().getTime();
+    [...known].filter(([, { until }]) => until <= now).forEach(([old]) => known.delete(old));
+    const found = known.get(about) ?? { until: now + HOUR_MS, answer: ask() };
+    known.set(about, found);
+    found.answer.catch(() => known.delete(about));
+    return found.answer as Promise<T>;
+  };
+}
+
 export type RememberFacts = <T>(commit: string, read: () => Promise<T>) => Promise<T>;
 
 /** Remembers the facts of one commit for an hour. A failed read is not remembered, so the next look tries again. */

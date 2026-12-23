@@ -315,7 +315,21 @@ test("the table shows a cost of less than half a cent as under $0.01, and only n
   expect(section(report, "At a glance")).toContain("The models cost under $0.01 (an estimate at list prices).");
 });
 
-test("a gap of more than 15 minutes between two lines is told, and a shorter one is not", async () => {
+test("with a heartbeat every minute, a silence counts from 5 minutes on", async () => {
+  const beat = { event: "heartbeat", detail: "NightShift has been starting for 1 minute." } as const;
+  const { read } = await setUp({ lines: [[0, {}], [1, beat], [6, beat], [12, beat], [13, beat]] });
+  const wrong = section(await read(), "Went wrong");
+  expect(wrong).toContain("nothing was logged for 6 min");
+  expect(wrong).not.toContain("nothing was logged for 5 min");
+});
+
+test("a log from before, with a heartbeat every 10 minutes, shows no new silences", async () => {
+  const beat = { event: "heartbeat", detail: "now: starting; 0 jobs done" } as const;
+  const { read } = await setUp({ lines: [[0, {}], [10, beat], [20, beat], [30, beat]] });
+  expect(section(await read(), "Went wrong")).toBe("Nothing went wrong.");
+});
+
+test("without such a heartbeat, a gap of more than 15 minutes between two lines is told, and a shorter one is not", async () => {
   const { read } = await setUp({ lines: [[0, {}], [15, {}], [31, {}]] });
   const wrong = section(await read(), "Went wrong");
   expect(wrong).toContain("nothing was logged for 16 min");

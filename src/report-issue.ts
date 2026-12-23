@@ -3,7 +3,8 @@ import { localTime } from "./local-time.ts";
 import type { OpenPull, ReportFacts } from "./report-facts.ts";
 import { sentence, writeAnswer } from "./report.ts";
 import {
-  describeChange, describeCheck, describeRisks, describeSize, GROUPS, PULL_REQUEST, pullsIn, recommendation, tellRebuild, tellSplit,
+  describeChange, describeCheck, describeRisks, describeSize, GROUPS, NO_QUESTIONS, PULL_REQUEST, pullsIn, recommendation, tellRebuild, tellSplit,
+  type Questions,
 } from "./sentences.ts";
 import type { ShiftRecord } from "./shift-record.ts";
 import { nameWork } from "./simple-words.ts";
@@ -43,11 +44,11 @@ const writeSplits = ({ splits }: ReportFacts): string[] => splits.map((split) =>
 });
 
 /** Items 1 to 4 of the shift's page as Markdown, and what became of replaced pull requests and of groups. */
-export function writeIssue(facts: ReportFacts): string {
-  const troubles = wentWrong(facts);
+export function writeIssue(facts: ReportFacts, questions = NO_QUESTIONS): string {
+  const troubles = wentWrong(facts, questions.solutions);
   const blocks = [
     markerOf(facts.record),
-    writeAnswer(facts).join("\n"),
+    writeAnswer(facts, questions).join("\n"),
     PULL_REQUEST,
     "## The open pull requests",
     ...(facts.open.length === 0 ? ["There is none from NightShift."] : []),
@@ -81,15 +82,17 @@ export interface IssueOptions {
   patiently: Patiently;
   /** Whether the shift's own issue gets the newest text if it is there and still open. */
   mayUpdate: boolean;
+  /** What waits for an answer, as the shift's own page tells it. */
+  questions?: Questions;
 }
 
 /**
  * Makes sure that the shift has exactly one issue, and says what it did. It looks before every try, because the answer
  * to an earlier one may have been lost. Only an issue of the signed-in user that starts with the shift's marker counts.
  */
-export function ensureIssue(facts: ReportFacts, { github, patiently, mayUpdate }: IssueOptions): Promise<string> {
+export function ensureIssue(facts: ReportFacts, { github, patiently, mayUpdate, questions = NO_QUESTIONS }: IssueOptions): Promise<string> {
   const marker = markerOf(facts.record);
-  const body = writeIssue(facts);
+  const body = writeIssue(facts, questions);
   const isOwn = (login: string, issue: Issue): boolean => issue.author?.toLowerCase() === login.toLowerCase() && issue.body.startsWith(marker);
   return patiently(async () => {
     const login = await github.login();

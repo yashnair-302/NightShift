@@ -3,9 +3,11 @@ import { updatesOf, type Job } from "./job.ts";
 import { localTime, zoneOf } from "./local-time.ts";
 import { duration, type DebtCount } from "./log-story.ts";
 import type { Marks } from "./marks.ts";
-import { APPROVE_COMMAND, APPROVE_HINT, findNotSolved, NOT_SOLVED, type NotSolved } from "./not-solved.ts";
+import { MERGED, mergesFrom, tellMerge } from "./merged.ts";
+import { APPROVE_COMMAND, APPROVE_HINT, findNotSolved, NOT_SOLVED, questionsIn, tellUndone, UNDONE, type NotSolved } from "./not-solved.ts";
 import { needsDecision, type FinishedJob, type OpenPull, type ReportFacts } from "./report-facts.ts";
-import { describeFailing, describeFlaky, describeRebuild, describeSplit, fixedByOpen, GROUPS, headline, listUpdates, pullsIn, stepsToTake } from "./sentences.ts";
+import { tellRestart } from "./restart.ts";
+import { describeFailing, describeFlaky, describeRebuild, describeSplit, fixedByOpen, GROUPS, headline, listUpdates, NO_QUESTIONS, pullsIn, stepsToTake } from "./sentences.ts";
 import { describeSpent, dollars } from "./spending.ts";
 import { codeBlock, count, safeWords } from "./text.ts";
 import { DECISION, LONGEST_PARK_REASON, meaningOf } from "./went-wrong.ts";
@@ -26,8 +28,8 @@ export type Paragraph = { text: string } | { why: string };
 export const sentence = (text: string): string => safeWords(text, LONGEST_SENTENCE);
 
 /** Items 1 and 2 of the page, which `report.md` and the issue start with. */
-export function writeAnswer(facts: ReportFacts, solutions = 0): string[] {
-  return [`**${sentence(headline(facts))}**`, "", "## What to do now", "", ...stepsToTake(facts, solutions).map((step, index) => `${index + 1}. ${sentence(step)}`)];
+export function writeAnswer(facts: ReportFacts, questions = NO_QUESTIONS): string[] {
+  return [`**${sentence(headline(facts, questions))}**`, "", "## What to do now", "", ...stepsToTake(facts, questions).map((step, index) => `${index + 1}. ${sentence(step)}`)];
 }
 
 const reasonText = (reason: string): string => safeWords(reason, LONGEST_REASON);
@@ -57,12 +59,12 @@ function describeJob({ id, title }: Job, link: string | null): string {
 const describeWhole = (job: Job, link: string | null): string =>
   `${describeJob(job, link)}${job.package?.kind === "group" ? `, with ${sentence(listUpdates(updatesOf(job)))}` : ""}`;
 
-function describeEnd({ record, stoppedBecause, lastSign }: ReportFacts): string {
+function describeEnd({ record, stoppedBecause, guard, lastSign }: ReportFacts): string {
   if (record.finishedAt !== null) {
     return localTime(record.finishedAt);
   }
   return stoppedBecause === undefined
-    ? `not recorded, because the shift still runs or was cut off; the last line in its log is from ${localTime(lastSign)}`
+    ? `${guard?.is === "stopped" ? "a person stopped the shift" : "not recorded, because the shift still runs or was cut off"}; the last line in its log is from ${localTime(lastSign)}`
     : `stopped early at ${localTime(lastSign)}: ${reasonText(stoppedBecause)}`;
 }
 
@@ -74,6 +76,7 @@ function glance(facts: ReportFacts): string[] {
   return bullets([
     `Start: ${localTime(record.start)}. End: ${describeEnd(facts)}. Planned end: ${localTime(record.end)}. Times are local (${zoneOf(record.start)}).`,
     `It ran for ${duration(ranMs)}.`,
+    ...(facts.project === undefined ? [] : [sentence(facts.project.text)]),
     `${count(finished.length, "job")} done: ${waiting} waiting for you, ${parked.length} parked${
       decisions === 0 ? "" : ` (${decisions} of them ${decisions === 1 ? "needs" : "need"} your decision)`}, ${merged.length} merged by the crew${
       decided.length === 0 ? "" : `, ${decided.length} already decided by a person`}.${
@@ -192,7 +195,7 @@ function writeLeftOut({ leftOut }: ReportFacts): string[] {
   }));
 }
 
-function numbers({ debt, open, roles, finished, jobMs }: ReportFacts): string[] {
+function numbers({ debt, open, roles, finished, jobMs, project }: ReportFacts): string[] {
   const { start, end } = debt;
   const fixes = fixedByOpen(open);
   return [
@@ -201,8 +204,7 @@ function numbers({ debt, open, roles, finished, jobMs }: ReportFacts): string[] 
     `| Open SonarQube issues | ${known(start?.openIssues)} | ${known(end?.openIssues)} | ${fixes.issues} |`,
     `| Vulnerable packages | ${known(start?.vulnerablePackages)} | ${known(end?.vulnerablePackages)} | ${fixes.packages} |`,
     "",
-    "npm is asked at most once an hour for the same commit, so its number at the end can be up to an hour old.",
-    "",
+    ...(project?.hasNpm === false ? [] : ["npm is asked at most once an hour for the same commit, so its number at the end can be up to an hour old.", ""]),
     ...(roles.length === 0 ? ["No model was asked."] : [
       "| Role | Runs | Input tokens | Output tokens | Estimated cost at list prices |",
       "| --- | --- | --- | --- | --- |",
@@ -234,6 +236,29 @@ function writeNotSolved(found: readonly NotSolved[]): string[] {
   ].join("\n")))];
 }
 
+/** A link of our own making. Its address comes from code, and its words are safe. */
+const linkTo = (address: string, label: string): string => `[${label}](${address})`;
+
+function writeMerges(facts: ReportFacts, marks: Marks | undefined): string[] {
+  return foldRest((facts.merges ?? mergesFrom(facts.merged)).map((merge) => {
+    const { what, why, undone, files, commit, unknown, pull, undo } = tellMerge(merge, marks);
+    return [
+      `- **${sentence(what)}**${undone === undefined ? "" : ` **${undone}**`}`,
+      `  ${sentence(why)}`,
+      ...files.map((file) => `  - ${sentence(file)}`),
+      ...(commit === undefined ? [] : [`  - ${linkTo(commit.link, "See exactly what changed")}`, `  - The commit to revert: ${linkTo(commit.link, commit.short)}`]),
+      ...(unknown === undefined ? [] : [`  - ${unknown}`]),
+      `  - ${linkTo(pull.link, `Open pull request ${pull.number}`)}`,
+      ...undo.map((line) => `  - ${sentence(line)}`),
+      ...(commit === undefined || undone !== undefined ? [] : [`  - Details: \`${commit.command}\``]),
+    ].join("\n");
+  }));
+}
+
+const writeUndone = (marks: Marks | undefined): string[] => foldRest(tellUndone(marks).map(({ title, question, what, link, note }) => [
+  `- **${sentence(title)}**`, `  - ${sentence(question)}`, `  - ${sentence(what)}`, `  - ${linkTo(link, "See the change that was undone")}`, `  - ${sentence(note)}`,
+].join("\n")));
+
 /** The whole report as Markdown. */
 export function writeMarkdown(facts: ReportFacts, paragraph: Paragraph, marks?: Marks): string {
   const notSolved = findNotSolved(facts, marks);
@@ -243,6 +268,7 @@ export function writeMarkdown(facts: ReportFacts, paragraph: Paragraph, marks?: 
     ...decided.map(({ job, link, how }) => `${describeWhole(job, link)}: ${how} by a person`),
   ];
   const sections: [string, string[]][] = [
+    [UNDONE, writeUndone(marks)],
     [NOT_SOLVED, writeNotSolved(notSolved)],
     ["At a glance", glance(facts)],
     ["Needs you", needsYou(facts)],
@@ -253,19 +279,21 @@ export function writeMarkdown(facts: ReportFacts, paragraph: Paragraph, marks?: 
     ["Rejected", rejected.length === 0 ? ["No change was refused by a rule in code or by the Skeptic."] : bullets(rejected.map(({ jobId, title, attempt, by, reason }) =>
       `${safeWords(title, LONGEST_TITLE)} (\`${jobId}\`), try ${attempt}, by ${by}: ${reasonText(reason)}`))],
     ["Fixed on the second try", secondTry.length === 0 ? ["None."] : bullets(secondTry.map(describeSecondTry))],
-    ["Went wrong", troubles.length === 0 ? ["Nothing went wrong."] : bullets(troubles.map(({ time, kind, text }) => {
+    ["Went wrong", troubles.length === 0 ? ["Nothing went wrong."] : bullets(troubles.map(({ time, kind, text, restart }) => {
       const { means, act } = meaningOf(kind);
-      return `${localTime(time)}: ${reasonText(text)}. *${means} ${act}*`;
+      return `${localTime(time)}: ${restart === undefined ? "" : `${sentence(tellRestart(restart))} `}${reasonText(text)}. *${means} ${act}*`;
     }))],
     ["Flaky tests", writeFlaky(facts)],
     ["Left out", writeLeftOut(facts)],
     ["Numbers", numbers(facts)],
   ];
+  const merges = writeMerges(facts, marks);
   return [
     `# NightShift report, ${localTime(facts.record.start)}`,
     "",
-    ...writeAnswer(facts, notSolved.filter(({ canApprove }) => canApprove).length),
+    ...writeAnswer(facts, questionsIn(facts, marks)),
     "",
+    ...(merges.length === 0 ? [] : [`## ${MERGED}`, "", ...merges, ""]),
     ...describeParagraph(paragraph),
     ...sections.filter(([, lines]) => lines.length > 0).flatMap(([name, lines]) => ["", `## ${name}`, "", ...lines]),
     "",

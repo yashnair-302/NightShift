@@ -18,11 +18,13 @@ export interface StepLogEntry {
    * the shift stopped, which is not a failure. `rebuild` says what became of a conflicting or
    * outdated pull request, `split` of a group of updates that did not pass, and `flaky`
    * how a flaky test check went or why there was none. `timeout` means that a job's tests only ran out of time.
-   * `approved` says what a person decided about a solution, and `used` which job an approval became.
+   * `approved` says what a person decided about a solution, and `used` which job an approval became. `guard` is news about
+   * whether the shift starts again by itself. `project` names the languages and package tools that the shift found. `setting` is a
+   * switch that a person used in the app.
    */
   event: "started" | "finished" | "failed" | "unfinished" | "asked" | "tirion" | "changed" | "npm" | "agent" | "reviewed"
     | "paused" | "resumed" | "waiting" | "changed-order" | "restarted" | "heartbeat" | "numbers" | "cap"
-    | "rebuild" | "split" | "flaky" | "timeout" | "approved" | "used";
+    | "rebuild" | "split" | "flaky" | "timeout" | "approved" | "used" | "guard" | "project" | "setting";
   detail?: string;
   data?: Record<string, unknown>;
 }

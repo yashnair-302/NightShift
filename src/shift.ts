@@ -6,6 +6,7 @@ import type { DependencyScoutResult } from "./dependency-scout.ts";
 import type { FlakyChecks } from "./flaky-check.ts";
 import { groupOf, plainOrder, type ForemanResult } from "./foreman.ts";
 import { isRejectedTwice } from "./groups.ts";
+import type { RestartedBy, StopCause } from "./restart.ts";
 import { isGroup, type Job, type JobState } from "./job.ts";
 import { describeGone } from "./log-story.ts";
 import type { Queue, QueueEntry } from "./queue.ts";
@@ -77,12 +78,16 @@ export interface ShiftOptions {
   countDebt?: (at: "start" | "end") => Promise<void>;
   /** How long nothing ran before a restart of the same shift, or null for a new one. */
   goneMs?: number | null;
+  /** Who started it again, and why it had stopped, as far as the files prove it. */
+  restart?: { by: RestartedBy; why: StopCause };
   /** Runs once, right after the log says that the shift started. It must not throw. */
   onStart?: () => Promise<void>;
   /** Looks at an approved job again right before it starts: the job from the newest base commit, or why it must wait. */
   confirmApproved?: (job: Job) => Promise<Job | Waiting>;
   /** For a shift that works only on what a person approved for now: the next of these jobs, or undefined after the last one. */
   onlyApproved?: (tried: ReadonlySet<string>) => Promise<Job | undefined>;
+  /** Whether a person wants the shift to end before its next job. */
+  wantsStop?: () => Promise<boolean>;
   /** Prints one line for a person. */
   say?: (line: string) => void;
 }
@@ -90,7 +95,17 @@ export interface ShiftOptions {
 export interface ShiftReport {
   ran: string[];
   merged: string[];
+  /** A person ended it between two jobs. */
+  isStopped?: true;
 }
+
+const CAUSE_WORDS: Record<StopCause, string> = {
+  person: "a person had stopped it",
+  laptop: "the laptop had been started again",
+  hung: "it had given no sign of life for too long, so it was stopped",
+  problem: "it had stopped with a problem that the log names",
+  unknown: "it was closed or it crashed",
+};
 
 type Note = Pick<StepLogEntry, "step" | "event" | "detail" | "data">;
 
@@ -114,7 +129,7 @@ function approvedFirst({ order, held }: ForemanResult): ForemanResult {
 
 /** Runs the scouts, the foreman and the jobs, one at a time, until the end time. */
 export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
-  const { until, clock, log, scouts, queue, rebuilds, flaky, say = () => {}, whyCapped = () => undefined, countDebt = async () => {}, goneMs = null } = options;
+  const { until, clock, log, scouts, queue, rebuilds, flaky, say = () => {}, whyCapped = () => undefined, countDebt = async () => {}, goneMs = null, wantsStop = async () => false } = options;
   const report: ShiftReport = { ran: [], merged: [] };
   const last: { debt?: { commit: string; result: ScoutResult } | undefined; deps?: { commit: string; result: DependencyScoutResult } | undefined } = {};
   /** Jobs that stopped with an error. They are not queued again before the next wait, so that none runs in a tight loop. */
@@ -383,16 +398,25 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
       return undefined;
     }
     await log.write({
-      jobId: "approvals", step: "approvals", attempt: 1, event: "used", detail: `the approval for job ${job.repeats?.jobId ?? job.replaces?.jobId} became job ${job.id}`,
+      jobId: "approvals", step: "approvals", attempt: 1, event: "used", detail: `the approval for job ${job.repeats?.jobId ?? job.replaces?.jobId ?? job.id} became job ${job.id}`,
       data: { key: job.approved.key, jobId: job.id },
     });
     return found;
   };
 
+  /** Ends the shift between two jobs, if a person wants that. */
+  const stopIfWanted = async (): Promise<ShiftReport | undefined> => {
+    if (!(await wantsStop())) {
+      return undefined;
+    }
+    await finish("a person wants the shift to end after this job");
+    return { ...report, isStopped: true };
+  };
+
   /** Only the approved jobs, one after another. It looks for no other work and does not wait for any. */
   const runApproved = async (nextJob: NonNullable<ShiftOptions["onlyApproved"]>): Promise<void> => {
     const tried = new Set<string>();
-    while (!isOver()) {
+    while (!isOver() && !(await wantsStop())) {
       let next = await queue.next();
       const capped = next?.status === "running" ? undefined : whyCapped();
       if (capped !== undefined) {
@@ -416,8 +440,11 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
   };
 
   if (goneMs !== null) {
+    const { by, why } = options.restart ?? {};
+    const how = by === undefined || why === undefined ? "" : `, by ${by === "guard" ? "the guard" : "a person"}; ${CAUSE_WORDS[why]}`;
     await note({
-      step: "shift", event: "restarted", detail: `the shift was started again, ${describeGone(goneMs)} after its last sign of life`, data: { goneMs },
+      step: "shift", event: "restarted", detail: `the shift was started again, ${describeGone(goneMs)} after its last sign of life${how}`,
+      data: { goneMs, ...options.restart },
     });
   }
   await note({ step: "shift", event: "started", detail: `the shift runs until ${until.toISOString()}` });
@@ -426,7 +453,11 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
   await countDebt("start");
   if (options.onlyApproved !== undefined) {
     await runApproved(options.onlyApproved);
-    await finish("every approved solution was tried");
+    const stopped = await stopIfWanted();
+    if (stopped !== undefined) {
+      return stopped;
+    }
+    await finish(isOver() ? "the end time has come" : "every approved solution was tried");
     return report;
   }
   // A crash may have come between a finished rebuild and the closing of the old pull request.
@@ -436,6 +467,11 @@ export async function runShift(options: ShiftOptions): Promise<ShiftReport> {
   let waitsForScan = false;
   while (!isOver()) {
     let next = await queue.next();
+    // A job that was at work before a restart is the current one, so it still comes to its end.
+    const stopped = next?.status === "running" ? undefined : await stopIfWanted();
+    if (stopped !== undefined) {
+      return stopped;
+    }
     let justScanned = false;
     // A job that was running when the process died continues first, also at the cap, as it would have without the crash.
     const capped = next?.status === "running" ? undefined : whyCapped();

@@ -5,16 +5,20 @@
 import { findCause, isUnsolved } from "./cause.ts";
 import type { CheckpointStore, JobRecord } from "./checkpoint-store.ts";
 import type { Choices, SavedChoice } from "./choices.ts";
-import { approvedUpdateJob, levelOf, newRangeOf, parseVersion } from "./dependency-scout.ts";
+import { approvedUpdateJob, levelOf, newRangeOf, parseVersion, updateJobId } from "./dependency-scout.ts";
 import { plainOrder } from "./foreman.ts";
 import { GitHubRefusal, type PullRequest } from "./github.ts";
 import { groupJob } from "./groups.ts";
-import { isPair, updatesOf, type Job, type JobState, type PackageUpdate } from "./job.ts";
-import { readMarks, saveMarks, type Marks, type ProblemMark, type PullMark } from "./marks.ts";
-import { chainsOf, hintFrom, isBroken, isNewer, nextId, problemOf, publishedIn, type Chain } from "./rebuild.ts";
-import { isSameSolution, solutionKey, type Approved, type Solution } from "./solution.ts";
-import type { Look, Release } from "./still-there.ts";
+import { isGroup, isPair, updatesOf, type Job, type JobState, type PackageUpdate } from "./job.ts";
+import { readMarks, saveMarks, type Marks, type ProblemMark, type PullMark, type UndoneQuestion } from "./marks.ts";
+import { askAgain, tellProblem, tellSolution } from "./not-solved.ts";
+import { chainsOf, hintFrom, isBroken, isNewer, isSameWork, nextId, problemOf, publishedIn, type Chain, type Published } from "./rebuild.ts";
+import { describeChange } from "./sentences.ts";
+import { nameJob } from "./simple-words.ts";
+import { isSameSolution, solutionKey, type Again, type Approved, type Solution } from "./solution.ts";
+import type { Look, Release, Standing } from "./still-there.ts";
 import type { StepLog } from "./step-log.ts";
+import { isCommitId, type BaseChange } from "./undone.ts";
 import { finalStateOf } from "./workflow.ts";
 
 const LOGGED = { jobId: "approvals", step: "approvals", attempt: 1 } as const;
@@ -35,6 +39,41 @@ export interface OpenSolution {
   /** An earlier answer that is not used yet. */
   chosen: "now" | "next" | undefined;
   base: string | null;
+  /** The version in the lockfile of the other package that an update needs. */
+  installed?: string;
+  /** Set for a change that worked and that a person undid. It is no failure, so it has words of its own. */
+  undone?: Omit<UndoneQuestion, "key" | "advice">;
+}
+
+/** A merged change that a person undid, for one piece of work: a package, or the issues of one rule in one file. */
+export interface UndoneWork {
+  job: Job;
+  at: string;
+}
+
+interface FoundUndone extends UndoneWork {
+  key: string;
+  /** The job that was merged. It can hold more packages than this one. */
+  state: JobState;
+  solution: Again;
+  isSure: boolean;
+  /** The commit of the merge. */
+  commit: string;
+}
+
+/** A question that waits for a person, from the saved files alone. */
+export interface KnownCard {
+  /** The key of the answer. */
+  key: string;
+  /** Every job of the row, so that a page of any shift finds it. */
+  jobIds: string[];
+  title: string;
+  problem: string;
+  suggestion: string;
+  risk: string;
+  advice: "choose" | "approved";
+  /** Set for a change that a person undid: its address on GitHub. */
+  undone?: string;
 }
 
 export interface Listing {
@@ -65,6 +104,8 @@ export interface PlanLimits {
 export interface Approvals {
   /** Every open solution, checked on the newest base commit. */
   list(): Promise<Listing>;
+  /** The open solutions as the newest marks know them. It asks no service. */
+  known(): Promise<KnownCard[]>;
   /** Saves an answer. "later" takes back an earlier one. */
   save(open: OpenSolution, choice: Choice, despite?: readonly number[]): Promise<void>;
   /** The jobs that the saved approvals become on this base commit, or on the newest one. */
@@ -73,6 +114,8 @@ export interface Approvals {
   confirm(job: Job, limits?: PlanLimits): Promise<Job | Waiting>;
   /** The work of an approved job once more, whose pull request conflicts. The approval still holds, because the solution is the same. */
   remake(job: Job, base: string): Promise<Job | "fixed" | "unknown" | { why: string }>;
+  /** Work that a person undid on this base commit, which nothing may do again by itself. */
+  undone(base: string): Promise<UndoneWork[]>;
   /** Checks everything that the reports name, and saves the marks. */
   refresh(seen?: SeenPulls): Promise<Marks>;
 }
@@ -87,6 +130,8 @@ export interface ApprovalsOptions {
   checkpoints: Pick<CheckpointStore, "list" | "damaged">;
   choices: Choices;
   stateFolder: string;
+  /** The fork, as `owner/name`, for the links. */
+  githubRepo: string;
   /** The usual time limit of the tests. */
   testTimeLimitSeconds: number;
   /** A new look at the newest base commit, or at the given one. */
@@ -132,7 +177,37 @@ function newestFitting(releases: readonly Release[], installed: string, least: s
   return fitting.reduce<Release | undefined>((best, one) => (best === undefined || levelOf(best.version, one.version) !== undefined ? one : best), undefined);
 }
 
-export function createApprovals({ checkpoints, choices, stateFolder, testTimeLimitSeconds, look: newLook, now, log }: ApprovalsOptions): Approvals {
+/** The pieces of work of a merged job. The packages of a group are asked about one by one, but a pair only fits together. */
+function worksOf(job: Job): { job: Job; name?: string }[] {
+  if (!isGroup(job)) {
+    return [{ job }];
+  }
+  return updatesOf(job).map((update) => ({
+    name: update.name,
+    job: approvedUpdateJob(update) ?? { id: updateJobId(update.name, update.to, update.place), title: `Update ${update.name} from ${update.from} to ${update.to}`, instructions: "", package: update },
+  }));
+}
+
+/** The merge commits of the crew's own jobs by the number of the pull request, and what to call a change on the base branch. */
+function readMergesOf(published: readonly Published[]): { commitOf: ReadonlyMap<number, string>; nameOf: (change: BaseChange) => string } {
+  const names = new Map(published.map(({ job, prNumber }) => [prNumber, nameJob(job)]));
+  const commitOf = new Map<number, string>();
+  const byCommit = new Map<string, number>();
+  for (const { mergeCommit, prNumber } of published) {
+    if (isCommitId(mergeCommit)) {
+      commitOf.set(prNumber, mergeCommit);
+      byCommit.set(mergeCommit, prNumber);
+    }
+  }
+  const nameOf = ({ commit, number }: BaseChange): string => {
+    const own = byCommit.get(commit) ?? number;
+    return own === undefined ? "A change without a pull request" : names.get(own) ?? `Pull request ${own}`;
+  };
+  return { commitOf, nameOf };
+}
+
+export function createApprovals(options: ApprovalsOptions): Approvals {
+  const { checkpoints, choices, stateFolder, githubRepo, testTimeLimitSeconds, look: newLook, now, log } = options;
   /** The two updates of a pair. A version that a person already approved stays, as long as it still fits. */
   const resolvePair = async (update: PackageUpdate, { name, least }: { name: string; least: string }, look: Look, approved: Solution | undefined): Promise<Resolved> => {
     const [one, other] = [await look.direct(update.name), await look.direct(name)];
@@ -220,6 +295,16 @@ export function createApprovals({ checkpoints, choices, stateFolder, testTimeLim
     return wasUsed(chain, found.solution) ? "none" : found;
   };
 
+  /** The lockfile's version of the other package that this failed update needs, if npm named one. */
+  const findInstalled = async (state: JobState, look: Look): Promise<{ installed?: string }> => {
+    const { suggestion } = findCause(state, testTimeLimitSeconds);
+    if (suggestion?.kind !== "together") {
+      return {};
+    }
+    const locked = (await look.direct(suggestion.needed.name).catch(() => undefined))?.locked;
+    return locked === undefined || levelOf(locked, suggestion.needed.least) === undefined ? {} : { installed: locked };
+  };
+
   /** What a saved answer means for the solution. A "no" holds only for the same base commit. */
   const adviceFrom = async (answer: SavedChoice | undefined, look: Look): Promise<"approved" | "refused" | "choose"> => {
     if (answer === undefined) {
@@ -250,7 +335,7 @@ export function createApprovals({ checkpoints, choices, stateFolder, testTimeLim
     if (chains.some((other) => other !== chain && isNewer(problemOf(other), problem))) {
       return { ...about, mark: { is: "newer", advice: "none" } };
     }
-    const failed = state.job.approved === undefined ? {} : { hasFailed: true as const };
+    const failed = { ...(state.job.approved === undefined ? {} : { hasFailed: true as const }), ...(await findInstalled(state, look)) };
     const found = await findSolution(chain, state, look, saved, before);
     if (typeof found === "string") {
       return { ...about, mark: { is: standing, advice: found, ...failed } };
@@ -294,6 +379,9 @@ export function createApprovals({ checkpoints, choices, stateFolder, testTimeLim
       }));
       return members.every((one) => one !== undefined) ? groupJob(members) : undefined;
     }
+    if (change?.kind === "update" && change.place !== undefined) {
+      return approvedUpdateJob(change);
+    }
     if (change?.kind === "update") {
       const found = await look.direct(change.name);
       const level = found?.installed === undefined ? undefined : levelOf(found.installed, change.to);
@@ -330,6 +418,81 @@ export function createApprovals({ checkpoints, choices, stateFolder, testTimeLim
     return { ...work, mayMergeAlone: false, id: nextId(chain, records), repeats: { jobId: state.job.id, baseCommit: await look.base() }, ...hintFrom(chain), approved };
   };
 
+  /** The commit of a merge, whoever merged it, or nothing if there is none or nobody can say. */
+  const mergeCommitOf = async ({ outcome, mergeCommit, prNumber }: Published, marks: Marks | undefined, look: Look): Promise<string | null | undefined> => {
+    if (outcome === "merged") {
+      return mergeCommit;
+    }
+    const known = marks?.pulls[prNumber]?.commit;
+    return known ?? look.pull(prNumber).then((pr) => (pr.isMerged ? pr.mergeCommit : null), () => undefined);
+  };
+
+  /** Every merge of the crew's work that a person undid, the newest first. A later merge of the same work has the last word. */
+  const findUndone = async (chains: readonly Chain[], look: Look): Promise<FoundUndone[]> => {
+    const history = await look.history();
+    const marks = await readMarks(stateFolder);
+    const found: FoundUndone[] = [];
+    const seen: Job[] = [];
+    for (const state of chains.flatMap(publishedIn).toSorted((one, other) => other.prNumber - one.prNumber)) {
+      const commit = await mergeCommitOf(state, marks, look);
+      if (!isCommitId(commit)) {
+        continue;
+      }
+      const undo = await history.undoOf(commit, state.prNumber);
+      for (const { job, name } of worksOf(state.job).filter((work) => !seen.some((one) => isSameWork(one, work.job, true)))) {
+        seen.push(job);
+        if (undo !== undefined) {
+          const solution: Again = { kind: "again", undo: undo.commit, at: undo.at, ...(name === undefined ? {} : { package: name }) };
+          found.push({ job, at: undo.at, key: solutionKey(state.job.id, solution), state, solution, isSure: undo.isSure, commit });
+        }
+      }
+    }
+    return found;
+  };
+
+  /** The undone work that could be done again now and that nobody has decided about for good. */
+  const openUndone = async (
+    chains: readonly Chain[], records: readonly JobRecord[], look: Look, saved: readonly SavedChoice[],
+  ): Promise<{ one: FoundUndone; standing: Standing; choice: SavedChoice["choice"] | undefined }[]> => {
+    const open: { one: FoundUndone; standing: Standing; choice: SavedChoice["choice"] | undefined }[] = [];
+    for (const one of await findUndone(chains, look)) {
+      const choice = saved.find(({ key }) => key === one.key)?.choice;
+      // A yes counts once, a no for good, and a newer version is work of its own.
+      const isOver = choice === "no" || records.some(({ job }) => job.approved?.key === one.key) || chains.some((chain) => isNewer(problemOf(chain), one.job));
+      const standing = isOver ? "solved" : await look.standing(one.job);
+      if (standing !== "solved") {
+        open.push({ one, standing, choice });
+      }
+    }
+    return open;
+  };
+
+  const questionOf = ({ job, at, isSure, commit }: FoundUndone): Omit<UndoneQuestion, "key" | "advice"> =>
+    ({ title: nameJob(job), what: describeChange(job).what, link: `https://github.com/${githubRepo}/commit/${commit}`, at, isSure });
+
+  /** The job that makes an undone change once more, or why there is none now. */
+  const planAgain = async (choice: SavedChoice, found: FoundUndone | undefined, chains: readonly Chain[], records: readonly JobRecord[], look: Look): Promise<Job | Waiting> => {
+    const standing = found === undefined ? undefined : await look.standing(found.job);
+    if (found === undefined || standing === "solved") {
+      await choices.remove(choice.key);
+      return found === undefined ? "changed" : "solved";
+    }
+    const why = standing === "there" ? await whyPeople(found.job, choice, look) : "not known";
+    if (why !== undefined) {
+      return why;
+    }
+    const { solution: before } = found.state.job.approved ?? {};
+    const work = await workOf(found.job, isPair(found.state.job) && before !== undefined ? before : choice.solution, look).catch(() => undefined);
+    if (work === undefined) {
+      return "not known";
+    }
+    const chain = chains.find((one) => one.some(({ job }) => !isGroup(job) && isSameWork(job, found.job, true)));
+    const place = chain === undefined
+      ? { id: work.id }
+      : { id: nextId(chain, records), repeats: { jobId: chain.at(-1)!.job.id, baseCommit: await look.base() } };
+    return { ...work, mayMergeAlone: false, ...place, approved: { key: choice.key, solution: choice.solution } };
+  };
+
   /** The job of an approval, or why there is none now. An approval that no longer fits anything ends here. */
   const planOne = async (choice: SavedChoice, assessed: Assessed, records: readonly JobRecord[], look: Look): Promise<Job | Waiting> => {
     const { mark, key } = assessed;
@@ -358,7 +521,26 @@ export function createApprovals({ checkpoints, choices, stateFolder, testTimeLim
     const { records, chains, unsolved } = await readChains();
     const look = newLook(base);
     const marks = await readMarks(stateFolder);
-    for (const choice of pending) {
+    const isAgain = ({ solution }: SavedChoice): boolean => solution.kind === "again";
+    const undone = pending.some(isAgain) ? await findUndone(chains, look).catch(() => undefined) : [];
+    for (const choice of pending.filter(isAgain)) {
+      if (records.some(({ job }) => job.approved?.key === choice.key)) {
+        await choices.remove(choice.key);
+        continue;
+      }
+      const found = undone?.find(({ key }) => key === choice.key);
+      const job = undone === undefined ? "not known" : await planAgain(choice, found, chains, records, look);
+      if (typeof job !== "string") {
+        result.jobs.push(job);
+        continue;
+      }
+      const problem = found?.job ?? records.find((record) => record.job.id === choice.jobId)?.job;
+      if (problem !== undefined) {
+        result.waiting.push({ key: choice.key, job: problem, why: job });
+        result.holding.push(...(job === "solved" || job === "changed" ? [] : [problem]));
+      }
+    }
+    for (const choice of pending.filter((one) => !isAgain(one))) {
       const chain = unsolved.find((one) => one.at(-1)!.job.id === choice.jobId);
       if (chain === undefined) {
         // Its job is saved already, or its work is in another row, so the approval is used up.
@@ -396,9 +578,25 @@ export function createApprovals({ checkpoints, choices, stateFolder, testTimeLim
     }
     try {
       const work = await workOf(problem, approved.solution, look);
-      return work === undefined ? { why: "the approved solution does not fit the project any more" } : { ...work, mayMergeAlone: false, approved };
+      return work === undefined ? { why: "the approved solution does not fit the project any more" } : { ...work, mayMergeAlone: false, approved, ...(job.undone === undefined ? {} : { undone: job.undone }) };
     } catch {
       return "unknown";
+    }
+  };
+
+  /** Whether a merge was undone since then, and which later merges changed the same files. What cannot be read now stays as it was. */
+  const markMerge = async (number: number, commit: string | null | undefined, last: PullMark | undefined, look: Look, nameOf: (change: BaseChange) => string): Promise<PullMark> => {
+    const merged = { is: "merged", ...(isCommitId(commit) ? { commit } : {}) } as const;
+    if (merged.commit === undefined) {
+      return merged;
+    }
+    try {
+      const history = await look.history();
+      const undo = await history.undoOf(merged.commit, number);
+      const later = [...new Set((await history.laterThan(merged.commit)).map(nameOf))];
+      return { ...merged, ...(undo?.isSure === true ? { undone: undo.at } : {}), ...(later.length === 0 ? {} : { later }) };
+    } catch {
+      return { ...merged, ...(last?.undone === undefined ? {} : { undone: last.undone }), ...(last?.later === undefined ? {} : { later: last.later }) };
     }
   };
 
@@ -409,16 +607,18 @@ export function createApprovals({ checkpoints, choices, stateFolder, testTimeLim
     const numbers = [...new Set([...published.map(({ prNumber }) => prNumber), ...seen.numbers, ...Object.keys(earlier?.pulls ?? {}).map(Number)])];
     const pulls: Marks["pulls"] = {};
     let isReached = true;
+    const { commitOf, nameOf } = readMergesOf(published);
     for (const number of numbers.toSorted((one, other) => one - other)) {
       const last = earlier?.pulls[number];
-      if (last?.is === "merged") {
-        // A merge is never taken back.
-        pulls[number] = { is: "merged" };
-        continue;
-      }
+      // GitHub never takes a merge back. Only a later change can undo it.
+      const isMerged = last?.is === "merged" || commitOf.has(number);
+      const merge = last?.commit ?? commitOf.get(number);
       let mark: PullMark | undefined;
       try {
-        mark = isReached ? markOf(await look.pull(number), replaced.get(number)) : undefined;
+        const pr = isReached && merge === undefined ? await look.pull(number) : undefined;
+        mark = isMerged || pr?.isMerged === true
+          ? await markMerge(number, merge ?? pr?.mergeCommit, last, look, nameOf)
+          : pr && markOf(pr, replaced.get(number));
       } catch (error) {
         isReached = error instanceof GitHubRefusal;
       }
@@ -440,7 +640,7 @@ export function createApprovals({ checkpoints, choices, stateFolder, testTimeLim
 
   return {
     async list() {
-      const { chains, unsolved } = await readChains();
+      const { records, chains, unsolved } = await readChains();
       const { choices: saved, damaged } = await choices.read();
       const marks = await readMarks(stateFolder);
       const look = newLook();
@@ -460,10 +660,46 @@ export function createApprovals({ checkpoints, choices, stateFolder, testTimeLim
           const chosen = saved.find((one) => one.key === key)?.choice;
           result.open.push({
             key, state, solution, isSure: mark.is === "there" && pulls !== undefined, pulls: pulls ?? [], chosen: chosen === "no" ? undefined : chosen, base,
+            ...(mark.installed === undefined ? {} : { installed: mark.installed }),
           });
         }
       }
+      for (const { one, standing, choice } of await openUndone(chains, records, look, saved).catch(() => [])) {
+        const pulls = await look.pullsOfPeople(namesOf(one.job, one.solution)).catch(() => undefined);
+        result.open.push({
+          key: one.key, state: one.state, solution: one.solution, isSure: standing === "there" && pulls !== undefined, pulls: pulls ?? [],
+          chosen: choice === "no" ? undefined : choice, base, undone: questionOf(one),
+        });
+      }
       return result;
+    },
+
+    async known() {
+      const marks = await readMarks(stateFolder);
+      const { chains, unsolved } = await readChains();
+      const { choices: saved } = await choices.read();
+      const problems = unsolved.flatMap((chain): KnownCard[] => {
+        const { id } = chain.at(-1)!.job;
+        const [mark, state] = [marks?.problems[id], latestState(chain)];
+        if (state === undefined || mark?.solution === undefined || (mark.advice !== "choose" && mark.advice !== "approved") || (mark.is !== "there" && mark.is !== "not known")) {
+          return [];
+        }
+        const key = solutionKey(id, mark.solution);
+        // An answer that was just given is newer than the marks.
+        const answer = saved.find((one) => one.key === key)?.choice;
+        return answer === "no" ? [] : [{
+          key, jobIds: chain.map(({ job }) => job.id), title: nameJob(state.job), problem: tellProblem(state, mark.installed), ...tellSolution(mark.solution), advice: answer === undefined ? "choose" : "approved",
+        }];
+      });
+      const undone = (marks?.undone ?? []).flatMap((one): KnownCard[] => {
+        const answer = saved.find(({ key }) => key === one.key)?.choice;
+        const { risk } = tellSolution({ kind: "again", undo: "", at: one.at });
+        const isUsed = chains.some((chain) => chain.some(({ job }) => job.approved?.key === one.key));
+        return answer === "no" || isUsed ? [] : [{
+          key: one.key, jobIds: [], title: one.title, problem: askAgain(one, one.isSure), suggestion: `What it changes: ${one.what}`, risk, advice: answer === undefined ? "choose" : "approved", undone: one.link,
+        }];
+      });
+      return [...problems, ...undone];
     },
 
     async save({ key, state, solution, base }, choice, despite = []) {
@@ -494,13 +730,15 @@ export function createApprovals({ checkpoints, choices, stateFolder, testTimeLim
 
     remake,
 
-    async refresh(seen = { numbers: [], replaced: new Map() }) {
-      const { chains, unsolved } = await readChains();
+    undone: async (base) => findUndone((await readChains()).chains, newLook(base)),
+
+    async refresh(seen) {
+      const { records, chains, unsolved } = await readChains();
       const { choices: saved } = await choices.read();
       const earlier = await readMarks(stateFolder);
       const look = newLook();
       const base = await look.base().catch(() => undefined);
-      const { pulls, isReached } = await markPulls(chains, seen, earlier, look);
+      const { pulls, isReached } = await markPulls(chains, seen ?? { numbers: [], replaced: new Map() }, earlier, look);
       const problems: Marks["problems"] = { ...earlier?.problems };
       for (const chain of unsolved) {
         const { id } = chain.at(-1)!.job;
@@ -512,10 +750,14 @@ export function createApprovals({ checkpoints, choices, stateFolder, testTimeLim
           problems[job.id] = mark;
         }
       }
+      const undone = await openUndone(chains, records, look, saved).then(
+        (open) => open.map(({ one, choice }): UndoneQuestion => ({ key: one.key, ...questionOf(one), advice: choice === undefined ? "choose" : "approved" })),
+        () => earlier?.undone ?? [],
+      );
       const triedAt = now().toISOString();
       const isChecked = base !== undefined && isReached;
       const marks: Marks = {
-        version: 1, checkedAt: isChecked ? triedAt : earlier?.checkedAt ?? null, triedAt, base: base ?? earlier?.base ?? null, pulls, problems,
+        version: 1, checkedAt: isChecked ? triedAt : earlier?.checkedAt ?? null, triedAt, base: base ?? earlier?.base ?? null, pulls, problems, ...(undone.length === 0 ? {} : { undone }),
       };
       await saveMarks(stateFolder, marks);
       return marks;

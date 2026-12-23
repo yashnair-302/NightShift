@@ -134,7 +134,7 @@ describe("waiting for the container", () => {
     } };
     const work = async () => void (await container.startedAt());
     await createContainerPatience({ container, clock: sleeper, log: watch.log, endsAt })(PLACE, work);
-    expect(said).toContain("paused since 2026-12-21T18:00:00.000Z, for 20 min, until Docker or the container answers again (job job-1, step tests, try 1)");
+    expect(said).toContain("NightShift has been waiting until Docker or the container answers again for 20 minutes.");
   });
 
   test("ends with the shift", async () => {

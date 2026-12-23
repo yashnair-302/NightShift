@@ -94,9 +94,11 @@ interface Night {
   held?: string[];
   capAfter?: number;
   isOnly?: boolean;
+  /** A person wants the shift to end once this many jobs are done. */
+  stopAfter?: number;
 }
 
-async function runNight({ approved = [], rebuilt = [], scouted = [], confirm = async (job) => job, held = [], capAfter = Infinity, isOnly = false }: Night) {
+async function runNight({ approved = [], rebuilt = [], scouted = [], confirm = async (job) => job, held = [], capAfter = Infinity, isOnly = false, stopAfter = Infinity }: Night) {
   const root = await temporaryDirectory();
   const clock = fastClock();
   const calls: string[] = [];
@@ -124,10 +126,11 @@ async function runNight({ approved = [], rebuilt = [], scouted = [], confirm = a
     tidy: call("tidy"),
     whyCapped: () => (calls.filter((name) => name.startsWith("d")).length >= capAfter ? "the models cost too much" : undefined),
     confirmApproved: confirm,
+    wantsStop: async () => calls.filter((name) => name.startsWith("de")).length >= stopAfter,
     ...(isOnly ? { onlyApproved: async (tried: ReadonlySet<string>) => approved.find(({ id }) => !tried.has(id)) } : {}),
   };
-  await runShift(options);
-  return { calls, written, clock, entries: await queue.entries(), options, queue };
+  const report = await runShift(options);
+  return { report, calls, written, clock, entries: await queue.entries(), options, queue };
 }
 
 describe("the order of a night", () => {
@@ -153,6 +156,15 @@ describe("the order of a night", () => {
     const broken = await runNight({ approved: [approved], confirm: async () => Promise.reject(new Error("no answer")) });
     expect(broken.calls).not.toContain("debt-approved-r2");
   });
+});
+
+test.each([false, true])("a person's wish ends the shift between two jobs, after the pull requests were checked again (only approved work: %s)", async (isOnly) => {
+  const jobs = ["debt-1", "debt-2"].map((id) => ({ ...debtJob(`${id}-r2`), approved: { key: id, solution: RULE } }));
+  const { report, calls, written } = await runNight({ approved: jobs, isOnly, stopAfter: 1 });
+  expect(report).toMatchObject({ ran: ["debt-1-r2"], isStopped: true });
+  expect(calls.filter((name) => name === "debt-2-r2")).toEqual([]);
+  expect(calls.at(-1)).toBe("recheck");
+  expect(written.some(({ detail }) => detail?.startsWith("a person wants the shift to end after this job"))).toBe(true);
 });
 
 describe("a shift for what was approved for now", () => {

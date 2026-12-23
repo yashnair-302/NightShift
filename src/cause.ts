@@ -106,8 +106,8 @@ function suggestFor(reason: string, state: JobState, testSeconds: number): Sugge
   if (reason.startsWith(ONLY_LATE)) {
     return testSeconds < LONGEST_TEST_SECONDS ? { kind: "time", seconds: Math.min(testSeconds * 2, LONGEST_TEST_SECONDS) } : undefined;
   }
-  // npm alone makes the change of a lockfile job, so there is nobody who could follow a rule.
-  if (change?.kind === "lockfile") {
+  // npm alone makes the change of a lockfile job, so there is nobody who could follow a rule. The fixed list has nothing for other tools.
+  if (change?.kind === "lockfile" || (change?.kind === "update" && change.place !== undefined && NPM_FAILED.some((start) => reason.startsWith(start)))) {
     return undefined;
   }
   if (reason.startsWith(REJECTED_BY_SKEPTIC)) {

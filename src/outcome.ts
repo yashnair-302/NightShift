@@ -1,4 +1,5 @@
 import { stripVTControlCharacters } from "node:util";
+import { readReset } from "./reset-time.ts";
 
 /** What one Tirion run left behind. */
 export interface TirionRun {
@@ -10,12 +11,18 @@ export interface TirionRun {
   durationMs: number;
 }
 
+/** When to go on after a temporary problem. Without `resumeAt` the usual wait counts, but never more than `mostWaitMs`. */
+export interface Resume {
+  resumeAt?: Date;
+  mostWaitMs?: number;
+}
+
 export type Outcome =
   | { kind: "success" }
   /** Uses up the attempt. */
   | { kind: "bad"; reason: string }
   /** Does not use up the attempt; `resumeAt` is set when the message names a reset time. */
-  | { kind: "temporary"; reason: string; resumeAt?: Date }
+  | ({ kind: "temporary"; reason: string } & Resume)
   /** Stops the crew. */
   | { kind: "setup"; reason: string };
 
@@ -23,15 +30,17 @@ export type TirionReport = Record<string, unknown>;
 
 const TAIL_LINES = 10;
 const TAIL_CHARACTERS = 2_000;
-const UNIT_MS: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1_000 };
 /** Reset times are rounded, so a retry waits a little longer. */
 const RESET_MARGIN_MS = 60_000;
+/** The longest wait after a reset time that was just reached but is still named. */
+const LONGEST_RETRY_MS = 5 * 60_000;
 
 const USAGE_LIMIT = [
   /quota exhausted/i,
   /out of quota/i,
   /(usage|session|weekly|5-hour|five-hour|plan's|plan’s) limit (is |was |has been )?reached/i,
-  /hit your (\w+ )?limit/i,
+  // Such as "You've hit your 5-hour limit", with at most a few short words in between.
+  /hit your (?:[\w-]{1,20} ){0,4}limit/i,
 ];
 const SERVICE_TROUBLE = [
   /service didn['’]t take the request/i,
@@ -83,58 +92,19 @@ export function parseReport(stdout: string): TirionReport {
   }
 }
 
-/** Adds up a text such as "4h 16m", in which every number is followed by its unit. */
-function durationMs(text: string): number {
-  const counts = text.match(/\d+/g) ?? [];
-  const units = [...text.matchAll(/\d\s*([dhms])/gi)].map(([, unit]) => UNIT_MS[unit!.toLowerCase()] ?? 0);
-  return units.reduce((sum, unitMs, index) => sum + Number(counts[index]) * unitMs, 0);
-}
-
-/** The first date and time that follows "resets" on the same line. */
-function findResetDate(text: string): RegExpExecArray | null {
-  for (const line of text.split("\n")) {
-    const start = line.search(/resets/i);
-    const found = start === -1 ? null : /(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d)/i.exec(line.slice(start));
-    if (found !== null) {
-      return found;
-    }
-  }
-  return null;
-}
-
-/** "resets in 4h 16m" is preferred, then a local "(2026-10-11 15:42)", then "resets at 3:30pm". */
-export function findResetTime(text: string, now: Date): Date | undefined {
-  const duration = /resets in ((?:\d+\s*(?:d|h|m|s)[a-z]*[\s,]*)+)/i.exec(text)?.[1];
-  if (duration !== undefined) {
-    return new Date(now.getTime() + durationMs(duration));
-  }
-  const local = findResetDate(text);
-  if (local !== null) {
-    const date = new Date(`${local[1]}T${local[2]}:00`);
-    return Number.isNaN(date.getTime()) || date <= now ? undefined : date;
-  }
-  const clock = /resets (?:at )?(1[0-2]|[1-9])(?::([0-5]\d))?\s*([ap])m/i.exec(text);
-  if (clock === null) {
-    return undefined;
-  }
-  const date = new Date(now);
-  date.setHours((Number(clock[1]) % 12) + (clock[3]!.toLowerCase() === "p" ? 12 : 0), Number(clock[2] ?? 0), 0, 0);
-  if (date <= now) {
-    date.setDate(date.getDate() + 1);
-  }
-  return date;
-}
-
 /**
- * Recognises a usage limit. The words come from Tirion's documentation and have not been seen in a real run,
- * so compare them with the logged `stderr` once one happens, and correct them here.
+ * Recognises a usage limit. "You've hit your 5-hour limit · resets 5:50pm (Asia/Kolkata)" is what Claude Code really says; the
+ * other words come from Tirion's documentation.
  */
-export function findUsageLimit(text: string, now: Date): { resumeAt?: Date } | undefined {
+export function findUsageLimit(text: string, now: Date): Resume | undefined {
   if (!matches(USAGE_LIMIT, text)) {
     return undefined;
   }
-  const reset = findResetTime(text, now);
-  return reset === undefined ? {} : { resumeAt: new Date(reset.getTime() + RESET_MARGIN_MS) };
+  const reset = readReset(text, now);
+  if (reset === undefined) {
+    return {};
+  }
+  return "at" in reset ? { resumeAt: new Date(reset.at.getTime() + RESET_MARGIN_MS) } : { mostWaitMs: LONGEST_RETRY_MS };
 }
 
 /** Wrong settings stop Tirion before the model does anything, so later text that only looks similar is ignored. */

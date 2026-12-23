@@ -1,6 +1,7 @@
 import { archiveFiles, createContainerFolders, HOUSEKEEPING_LIMIT_MS } from "./container-folder.ts";
-import { CLEAN_INSTALL, describeRun, hasArchiveAttributes, needsInstall, runTestCommands, type TestRunnerOptions } from "./container-tests.ts";
+import { describeRun, folderFor, hasArchiveAttributes, needsInstall, runTestCommands, type TestRunnerOptions } from "./container-tests.ts";
 import { ANSWER_LIMIT_MS } from "./docker.ts";
+import { NPM_PROJECT } from "./project.ts";
 
 /** The folder is cleaned, made and cleaned again. */
 const HOUSEKEEPING_STEPS = 3;
@@ -24,7 +25,7 @@ export interface BaseTests {
 
 /** Runs the tests in the container in the same way as for a job. */
 export function createBaseTests(options: TestRunnerOptions): BaseTests {
-  const { container, git, targetRepo, projectFolder, temporaryFolder, timeLimitSeconds, installTimeLimitSeconds } = options;
+  const { container, git, targetRepo, projectFolder, temporaryFolder, timeLimitSeconds, installTimeLimitSeconds, project = NPM_PROJECT } = options;
   const folders = createContainerFolders(container, temporaryFolder);
 
   return {
@@ -38,10 +39,10 @@ export function createBaseTests(options: TestRunnerOptions): BaseTests {
       const result = await folders.use({
         name: "flaky-tests",
         archive: (file) => archiveFiles(git, targetRepo, commit, file),
-        linkPackagesFrom: install ? null : projectFolder,
+        ...folderFor(project, projectFolder, install),
       }, (folder) => runTestCommands(options, folder, install));
       if ("failedInstall" in result) {
-        throw new Error(`The packages could not be installed. ${describeRun(CLEAN_INSTALL, result.failedInstall)}`);
+        throw new Error(`The packages could not be installed. ${describeRun(result.command, result.failedInstall)}`);
       }
       return result.runs.map(({ command, run }) => {
         const passed = run.exitCode === 0;

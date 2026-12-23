@@ -95,8 +95,8 @@ describe("each reason has its sentence", () => {
   const needsNewer = (versions: string): string => `This update needs newer versions of other packages than your project uses, so it could not be installed. ${versions}`;
 
   test.each<[string, Place, () => string | Promise<string>, string]>([
-    ["npm, with versions that can be read", "change", () => npmReason({ exitCode: 1, stderr: clash("typescript@4.9.5", 'typescript@">=5"') }), needsNewer("It needs typescript 5 or newer, and your project uses 4.9.5.")],
-    ["npm, with a caret", "change", () => npmReason({ exitCode: 1, stderr: clash("typescript@4.9.5", 'typescript@"^5.2.0"') }), needsNewer("It needs typescript 5.2.0 or a later version 5, and your project uses 4.9.5.")],
+    ["npm, with versions that can be read", "change", () => npmReason({ exitCode: 1, stderr: clash("typescript@4.9.5", 'typescript@">=5"') }), needsNewer("It needs typescript 5 or newer, and your project uses an older one.")],
+    ["npm, with a caret", "change", () => npmReason({ exitCode: 1, stderr: clash("typescript@4.9.5", 'typescript@"^5.2.0"') }), needsNewer("It needs typescript 5.2.0 or a later version 5, and your project uses an older one.")],
     ["npm, where an older version is needed", "change", () => npmReason({ exitCode: 1, stderr: clash("typescript@6.0.0", 'typescript@">=5"') }), NOT_FITTING],
     ["npm, with a range that is not simple", "change", () => npmReason({ exitCode: 1, stderr: clash("typescript@4.9.5", 'typescript@">=5 <6"') }), NOT_FITTING],
     ["npm, with a hostile name", "change", () => npmReason({ exitCode: 1, stderr: clash("<b>@4.9.5", '<b>@">=5"') }), NOT_FITTING],

@@ -30,7 +30,15 @@ test.each(["reportIssue", "groupSmallUpdates"])("a settings file from before %s 
 test("the example file has exactly the known settings", async () => {
   const example = JSON.parse(await readFile("settings.example.json", "utf8")) as object;
   expect(Object.keys(example)).toEqual(Object.keys(settingsFor({ repo: "", worktreesFolder: "" })));
-  expect(example).toMatchObject({ autoMerge: false, reportIssue: false, groupSmallUpdates: true, maxMergeFiles: 2, maxMergeLines: 60, flakyCheckSeconds: 900 });
+  expect(example).toMatchObject({ autoMerge: false, reportIssue: false, groupSmallUpdates: true, maxMergeFiles: null, maxMergeLines: null, flakyCheckSeconds: 900 });
+});
+
+test.each(["maxMergeFiles", "maxMergeLines"])("%s may be null for no limit, or a whole number", async (name) => {
+  for (const [value, isAccepted] of [[null, true], [1, true], [0, false], [1.5, false], ["2", false], [false, false]] as const) {
+    const { file } = await setUp({ [name]: value });
+    const result = await loadSettings(file).then(() => "", (reason: Error) => reason.message);
+    expect(result.includes(`"${name}" must be a whole number of at least 1, or null for no limit`)).toBe(!isAccepted);
+  }
 });
 
 test.each([[0, true], [900, true], [-1, false], [1.5, false], ["900", false]])("flakyCheckSeconds %j is accepted: %s", async (flakyCheckSeconds, isAccepted) => {

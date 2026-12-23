@@ -4,6 +4,7 @@ import path from "node:path";
 import { writeFileAtomic } from "./atomic-file.ts";
 import { resumeTime, systemClock, type Clock } from "./clock.ts";
 import { withoutWaiting, type WithContainer } from "./container-wait.ts";
+import { resumedDetail } from "./limit-pause.ts";
 import type { Brief, EarlierTry } from "./job.ts";
 import { classify, lastLines, parseReport, type Outcome, type TirionReport, type TirionRun } from "./outcome.ts";
 import { unlessMissing } from "./paths.ts";
@@ -139,8 +140,9 @@ export function createFixer(options: FixerOptions): Fixer {
     } else if (activity?.kind === "paused") {
       const { until, reason } = activity;
       await report(request, { event: "paused", detail: reason, data: { until } });
+      const from = clock.now().toISOString();
       await pauseUntil(new Date(until), clock, endsAt);
-      await report(request, { event: "resumed" });
+      await report(request, { event: "resumed", ...resumedDetail(reason, { from, to: clock.now().toISOString(), isJob: true }) });
     }
   };
 
@@ -182,9 +184,9 @@ export function createFixer(options: FixerOptions): Fixer {
     return commit(request, worktree);
   };
 
-  const pause = async (jobId: string, { reason, resumeAt }: Extract<Outcome, { kind: "temporary" }>) => {
-    const until = resumeTime(resumeAt, waitSeconds, clock);
-    await remember(jobId, { kind: "paused", until: until.toISOString(), reason });
+  const pause = async (jobId: string, outcome: Extract<Outcome, { kind: "temporary" }>) => {
+    const until = resumeTime(outcome, waitSeconds, clock);
+    await remember(jobId, { kind: "paused", until: until.toISOString(), reason: outcome.reason });
   };
 
   return {

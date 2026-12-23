@@ -4,3 +4,4 @@ coverage/
 .env
 state/
 settings.json
+projects/

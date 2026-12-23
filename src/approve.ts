@@ -1,7 +1,7 @@
 /* The approve command: it only asks a person and prints. What an answer does is decided in `approvals.ts`. */
 import { createInterface } from "node:readline/promises";
 import type { Approvals, Choice, OpenSolution } from "./approvals.ts";
-import { ALREADY_SOLVED, tellProblem, tellSolution } from "./not-solved.ts";
+import { ALREADY_SOLVED, askAgain, tellProblem, tellSolution } from "./not-solved.ts";
 import { nameJob } from "./simple-words.ts";
 import { SetupError } from "./setup-error.ts";
 import { count } from "./text.ts";
@@ -32,6 +32,8 @@ export function createTerminal(input: NodeJS.ReadStream = process.stdin, output:
 
 /** What became of one solution that was started. */
 export interface Told {
+  /** The key of the answer. */
+  key?: string;
   title: string;
   text: string;
 }
@@ -56,13 +58,14 @@ const KEPT = "Your choices are kept for the next shift.";
 const isYes = (answer: string | undefined): boolean => ["yes", "y"].includes(answer?.trim().toLowerCase() ?? "");
 
 /** One solution in simple words, as the reports tell it. */
-function describe({ state, solution, isSure, chosen }: OpenSolution, place: number, total: number): string[] {
+function describe({ state, solution, isSure, chosen, installed, undone }: OpenSolution, place: number, total: number): string[] {
   const { suggestion, risk } = tellSolution(solution);
+  const start = undone === undefined
+    ? [`Solution ${place} of ${total}: ${nameJob(state.job)}`, `The problem: ${tellProblem(state, installed)}`, `Suggested solution: ${suggestion}`]
+    : [`Question ${place} of ${total}: ${undone.title}`, askAgain(undone, undone.isSure), `What it changes: ${undone.what}`, `The change that was undone: ${undone.link}`];
   return [
     "",
-    `Solution ${place} of ${total}: ${nameJob(state.job)}`,
-    `The problem: ${tellProblem(state)}`,
-    `Suggested solution: ${suggestion}`,
+    ...start,
     `What could go wrong: ${risk}`,
     ...(isSure ? [] : ["It could not be checked whether this problem is still there. The work starts only once that is known."]),
     ...(chosen === undefined ? [] : ["You approved this before, and it has not been used yet. Your answer now takes the place of that one."]),
@@ -141,7 +144,7 @@ export async function runApprove(options: ApproveOptions): Promise<void> {
   }
   say("");
   say("Your choices:");
-  chosen.forEach(({ open: { state }, choice }) => say(`- ${nameJob(state.job)}: ${isShiftRunning && choice === "now" ? CHOICE_WORDS.next : CHOICE_WORDS[choice]}`));
+  chosen.forEach(({ open: { state, undone }, choice }) => say(`- ${undone?.title ?? nameJob(state.job)}: ${isShiftRunning && choice === "now" ? CHOICE_WORDS.next : CHOICE_WORDS[choice]}`));
   const forNow = chosen.filter(({ choice }) => choice === "now");
   if (forNow.length === 0) {
     return;

@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { TestSeams } from "../src/services.ts";
+import { fakeGuard } from "./fake-guard.ts";
 import type { FakeAnswer } from "./fixtures/fake-claude.ts";
 import type { FakeDocker } from "./fixtures/fake-docker.ts";
 import type { FakeGitHub } from "./fixtures/fake-gh.ts";
@@ -45,6 +46,7 @@ export function seamsFor(folder: string, planFolder: string): TestSeams {
     ghArguments: [scriptOf("fake-gh.ts"), folder],
     dockerArguments: [scriptOf("fake-docker.ts"), folder],
     isExpectedAddress: () => true,
+    guard: fakeGuard().seams,
   };
 }
 

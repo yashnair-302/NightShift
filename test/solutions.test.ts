@@ -27,11 +27,21 @@ describe("the cause of a failure chooses the solution", () => {
     const { approvals } = await setUpSolutions([state]);
     const { open } = await approvals.list();
     expect(open).toMatchObject([{ solution: PAIR, isSure: true, pulls: [], chosen: undefined, base: "base-1" }]);
-    expect(tellProblem(state)).toContain("It needs typescript 5.0.0 or newer, and your project uses 4.9.5.");
+    expect(tellProblem(state)).toContain("It needs typescript 5.0.0 or newer, and your project uses an older one.");
+    expect(tellProblem(state, open[0]!.installed)).toContain("and your project uses 4.9.5.");
     expect(tellSolution(PAIR)).toEqual({
       suggestion: "Update both packages in one change: jest-extended from 4.0.2 to 7.0.0 and typescript from 4.9.5 to 5.9.3.",
       risk: "Both are major updates, which may change how the packages work. Other parts of your project may need changes too. You merge it yourself, so nothing reaches your project without you.",
     });
+  });
+
+  test("the problem and the solution name the version of the lockfile, although npm tried a newer one", async () => {
+    const state = failed(JEST, conflict());
+    const { approvals } = await setUpSolutions([state], { versions: { "jest-extended": "4.0.2", typescript: "4.7.4" } });
+    const [open] = (await approvals.list()).open;
+    expect(tellProblem(state, open!.installed)).toContain("and your project uses 4.7.4.");
+    expect(tellSolution(open!.solution).suggestion).toContain("typescript from 4.7.4 to");
+    expect((await approvals.refresh()).problems[JEST.id]).toMatchObject({ installed: "4.7.4" });
   });
 
   test("a change that the Skeptic refused gets a fixed sentence, chosen by what code found and never by the Skeptic's words", () => {

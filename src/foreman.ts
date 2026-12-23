@@ -65,6 +65,9 @@ function severityRank(job: Job): number {
 
 /** The files a job will change, as far as code knows them. */
 export function filesOf({ package: change, file }: Job): string[] {
+  if (change?.kind === "update" && change.place !== undefined) {
+    return [`the package files of ${change.place.tool}${change.place.folder === "" ? "" : ` in ${change.place.folder}`}`];
+  }
   if (change !== undefined) {
     return change.kind === "lockfile" ? [LOCKFILE] : [MANIFEST, LOCKFILE];
   }

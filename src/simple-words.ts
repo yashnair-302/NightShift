@@ -158,6 +158,9 @@ function isOlder(one: readonly number[], other: readonly number[]): boolean {
   return place !== undefined && (one[place] ?? 0) < (other[place] ?? 0);
 }
 
+/** npm names the version that it tried, which need not be the installed one. Whoever knows the lockfile puts that version in here. */
+export const USES_OLDER = "your project uses an older one";
+
 /** Which newer version of which package an update needs, if npm's output says it in the one form that is safe to read. */
 function newerNeeded(output: string, changed: readonly string[]): string | undefined {
   const words = output.split(/\s/).filter((word) => !["", "npm", "error", "ERR!"].includes(word));
@@ -178,7 +181,7 @@ function newerNeeded(output: string, changed: readonly string[]): string | undef
   if (sign === undefined || now === undefined || wanted === undefined || !isOlder(now, wanted) || (sign === "^" && wanted[0] === 0)) {
     return undefined;
   }
-  return `It needs ${needed.name} ${least} or ${sign === "^" ? `a later version ${wanted[0]}` : "newer"}, and your project uses ${found.version}.`;
+  return `It needs ${needed.name} ${least} or ${sign === "^" ? `a later version ${wanted[0]}` : "newer"}, and ${USES_OLDER}.`;
 }
 
 /** Packages that do not fit together, a lost connection or a time limit, else the given words. */
@@ -249,6 +252,8 @@ const STARTS: [start: string, words: Words][] = [
   // Making the change
   ["npm could not make package-lock.json", (reason, changed) =>
     describeNpm(reason, changed, "The new package versions could not be prepared. The exact cause is not clear from here.")],
+  ["the package files could not be changed", (reason, changed) =>
+    describeNpm(reason, changed, "The new package versions could not be prepared. The exact cause is not clear from here.")],
   ["npm left no readable", "The new package versions could not be prepared. The exact cause is not clear from here."],
   ["npm changed nothing", "The update changed nothing, so there was nothing to use."],
   ["package.json or package-lock.json is missing", "The project's list of packages was not found, so the update could not be made."],
@@ -311,7 +316,10 @@ const STARTS: [start: string, words: Words][] = [
   ["the debt scout, an ai model, thought this fix risky", "An AI helper thought this fix risky."],
   ["this kind of change always needs a person", NEVER_ALONE],
   ["a person must merge this kind of change", NEVER_ALONE],
+  ["the settings do not say that the tests cover", "NightShift does not know whether your tests check this part of the project, so you merge it. To change that, name the files that your tests cover in the settings file."],
   ["the change is over the size limit", "The change is too large to be merged without you."],
+  ["a person undid this change", "You undid this change, so NightShift does not make it again without your clear yes."],
+  ["a file that is not text was changed", "A file that is not text was changed, such as a picture. Nobody can see what changed in it, so it is not merged without you."],
   ["a second try was rejected before its push", "A second version of the change was refused, so the pull request still holds the first one."],
   ["not rechecked at the end of the shift", "It was not checked again at the end of the shift, so something may have changed."],
   ["it could not be read again", "It could not be checked again at the end of the shift, so something may have changed."],
@@ -340,6 +348,10 @@ const STARTS: [start: string, words: Words][] = [
   ["the newest state of the reports", "NightShift could not check everything again that older reports name."],
   ["held back, because the saved state", DAMAGED],
   ["its saved state cannot be read", DAMAGED],
+  ["they ask for packages in a form that", "The project asks for these packages in an unusual way, so their updates need a person."],
+  ["the package registry gave no usable answer", "The online list of packages gave no usable answer about this package. NightShift asks again later."],
+  ["the packages could not be listed", "The project's packages could not be listed, so nothing is known about updates for them. NightShift tries it again later."],
+  ["the package file ", LIST_WRONG],
   ["released too recently", TOO_NEW],
   ["its release date is unknown", TOO_NEW],
   ["still in the queue when the shift ended", "There was no time left for this. A later shift may do it."],
@@ -397,6 +409,8 @@ const PARTS: [part: string, words: string][] = [
   [", which is not a plain version range", "The project asks for this package in an unusual way, so the update needs a person."],
   [", but the job updates it to ", "The change asked for another version than this update is about, so it was refused."],
   [" was added to or removed from ", LIST_WRONG],
+  [" changed or removed more than the package files", "The package tool changed more files than it may, so the update was not used."],
+  [" chose another version of ", "The package tool chose another version than this update is about, so it was not used."],
   [" was changed, but only a package job may", LIST_WRONG],
   [" was changed, but this job may only change ", LIST_WRONG],
   ["package.json cannot be read as JSON", "The project's list of packages could not be read after the change, so it was refused."],

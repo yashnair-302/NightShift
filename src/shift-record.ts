@@ -2,6 +2,7 @@ import path from "node:path";
 import { readText, writeFileAtomic } from "./atomic-file.ts";
 import { exists } from "./paths.ts";
 import { SetupError } from "./setup-error.ts";
+import { lastSignIn } from "./log-story.ts";
 import { readLog, type LoggedEntry } from "./step-log.ts";
 
 /** The latest shift, as saved in `shift.json`. */
@@ -87,7 +88,7 @@ export async function openShift({ stateFolder, runsFolder, until, now, only }: {
   if (saved !== undefined && !saved.finished && Date.parse(saved.end) === until.getTime() && saved.only === only) {
     const folder = path.join(runsFolder, saved.folder);
     const earlier = await readLog(folder);
-    const lastSign = earlier.at(-1)?.time ?? saved.start;
+    const lastSign = lastSignIn(earlier) ?? saved.start;
     return { record: saved, folder, earlier, goneMs: Math.max(0, now.getTime() - Date.parse(lastSign)) };
   }
   const record: ShiftRecord = {

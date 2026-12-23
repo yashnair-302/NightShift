@@ -6,13 +6,15 @@
 import type { CommandCount } from "./flaky-check.ts";
 import type { FlakyFacts } from "./flaky-story.ts";
 import { isGroup, SEVERITIES, updatesOf, type Job, type PackageChange, type PackageUpdate } from "./job.ts";
+import { tellLimitPause } from "./limit-pause.ts";
 import { localTime } from "./local-time.ts";
 import { describeGone, duration, jobOf, LONGEST_GAP_MS, type Span, type StoryKind, type StoryStep } from "./log-story.ts";
 import type { ChangeFacts, Check, PullGroup } from "./pull-facts.ts";
 import { isReady, needsDecision, type FinishedJob, type OpenPull, type ReportFacts } from "./report-facts.ts";
+import { tellRestart } from "./restart.ts";
 import { describeOpinion, nameJob, namesIn, shownName, simplify, simplifyAll, type Place } from "./simple-words.ts";
 import { count, oneLine, plainLine } from "./text.ts";
-import { GROUP_GIVEN_UP, simpleMeaningOf, whyParked } from "./went-wrong.ts";
+import { GROUP_GIVEN_UP, NO_TRY_USED, simpleMeaningOf, whyParked } from "./went-wrong.ts";
 
 const MOST_STEPS = 5;
 /** With more pull requests than this, a step tells how many there are instead of naming each. */
@@ -42,15 +44,21 @@ const named = (pulls: readonly OpenPull[]): string =>
 
 const isFew = (pulls: readonly OpenPull[]): boolean => pulls.length <= MOST_NAMED;
 
-export type Status = "finished" | "stopped" | "running" | "cut off";
+export type Status = "finished" | "stopped" | "stopped by a person" | "given up" | "running" | "cut off";
 
 /** The files cannot prove that a shift still runs. A running one writes a heartbeat, so a long silence speaks against it. */
-export function statusOf({ record, stoppedBecause, seenAt, lastSign }: Pick<ReportFacts, "record" | "stoppedBecause" | "seenAt" | "lastSign">): Status {
+export function statusOf({ record, stoppedBecause, guard, seenAt, lastSign }: Pick<ReportFacts, "record" | "stoppedBecause" | "guard" | "seenAt" | "lastSign">): Status {
   if (record.finished) {
     return "finished";
   }
+  if (guard?.is === "stopped") {
+    return "stopped by a person";
+  }
   if (stoppedBecause !== undefined) {
     return "stopped";
+  }
+  if (guard?.is === "gave up" || guard?.is === "damaged") {
+    return "given up";
   }
   return Date.parse(seenAt) - Date.parse(lastSign) > LONGEST_GAP_MS ? "cut off" : "running";
 }
@@ -60,6 +68,8 @@ function statusSentence(facts: ReportFacts): string {
   const texts: Record<Status, string> = {
     finished: "",
     stopped: `The shift stopped early at ${time}, because of a problem. ${simplify(facts.stoppedBecause, "shift")} `,
+    "stopped by a person": `A person stopped the shift at ${localTime(facts.guard?.time ?? "")}. `,
+    "given up": `The shift stopped before its end, and it does not start again by itself; its last sign of life is from ${time}. `,
     running: `The shift was still running when this was written; its latest sign of life is from ${time}. `,
     "cut off": `The shift was probably cut off, because its last sign of life is from ${time}. `,
   };
@@ -75,8 +85,26 @@ function mergedPart({ merged, decided }: ReportFacts): string[] {
   return parts.length === 0 ? ["nothing was merged"] : parts;
 }
 
+/** What waits for a person's answer in the approve command. */
+export interface Questions {
+  /** The jobs that have a suggested solution. */
+  solutions: ReadonlySet<string>;
+  /** How many undone changes could be made again. */
+  undone: number;
+}
+
+export const NO_QUESTIONS: Questions = { solutions: new Set(), undone: 0 };
+
+function questionParts({ solutions, undone }: Questions): string[] {
+  const wait = (number: number): string => (number === 1 ? "waits" : "wait");
+  return [
+    ...(solutions.size === 0 ? [] : [`${count(solutions.size, "suggested solution")} ${wait(solutions.size)} for your answer`]),
+    ...(undone === 0 ? [] : [`${count(undone, "undone change")} ${wait(undone)} for your answer`]),
+  ];
+}
+
 /** The whole answer in one sentence. A shift that did not end by itself says so first. */
-export function headline(facts: ReportFacts): string {
+export function headline(facts: ReportFacts, questions = NO_QUESTIONS): string {
   const verbs: [PullGroup, string, string][] = [
     ["ready", "is ready to merge", "are ready to merge"],
     ["look", "needs a closer look", "need a closer look"],
@@ -87,8 +115,10 @@ export function headline(facts: ReportFacts): string {
   const parts = found.map(({ number, one, many }, index) => `${index === 0 ? count(number, "change") : number} ${number === 1 ? one : many}`);
   const open = facts.parked.filter(needsDecision).length;
   const decisions = open === 0 ? [] : [`${count(open, "job")} without a pull request ${open === 1 ? "needs" : "need"} your decision`];
-  return `${statusSentence(facts)}${joinAnd([...(parts.length === 0 ? ["No pull request waits for you"] : parts), ...decisions, ...mergedPart(facts)])}.`;
+  return `${statusSentence(facts)}${joinAnd([...(parts.length === 0 ? ["No pull request waits for you"] : parts), ...decisions, ...questionParts(questions), ...mergedPart(facts)])}.`;
 }
+
+const GO_ON = "Start a shift again when it suits you. It goes on with the unfinished job first.";
 
 /** A shift of the approve command goes on with that command, and any other one with a new shift. */
 function statusStep(facts: ReportFacts): string[] {
@@ -98,8 +128,10 @@ function statusStep(facts: ReportFacts): string[] {
   const steps: Record<Status, string[]> = {
     finished: [],
     stopped: ["Solve the problem that stopped the shift, then start a shift again. It goes on with the unfinished job first."],
+    "stopped by a person": [GO_ON],
+    "given up": [`Look at what stopped the shift, under "What went wrong", and solve it. ${GO_ON}`],
     running: ["Wait for the end of the shift if you can. What is below may still change."],
-    "cut off": ["Start a shift again when it suits you. It goes on with the unfinished job first."],
+    "cut off": [GO_ON],
   };
   return steps[statusOf(facts)];
 }
@@ -191,13 +223,16 @@ function decisionStep({ parked }: ReportFacts): string[] {
   return [`Decide about ${which}: make each change by hand, or leave it. Their reasons are in report.md.`];
 }
 
-function solutionStep(solutions: number): string[] {
-  const which = solutions === 1 ? "the suggested solution" : `the ${solutions} suggested solutions`;
-  return solutions === 0 ? [] : [`Decide about ${which} under "Not solved, and what could help".`];
+function solutionStep({ solutions, undone }: Questions): string[] {
+  const which = solutions.size === 1 ? "the suggested solution" : `the ${solutions.size} suggested solutions`;
+  return [
+    ...(solutions.size === 0 ? [] : [`Decide about ${which} under "Not solved, and what could help".`]),
+    ...(undone === 0 ? [] : [`Decide whether ${undone === 1 ? "the change" : `the ${undone} changes`} under "Changes that you undid" may be made again.`]),
+  ];
 }
 
-/** What the reader should do, in the order in which it works. `solutions` is how many of them wait for an answer. */
-export function stepsToTake(facts: ReportFacts, solutions = 0): string[] {
+/** What the reader should do, in the order in which it works. */
+export function stepsToTake(facts: ReportFacts, questions = NO_QUESTIONS): string[] {
   const ready = pullsIn(facts, "ready");
   const resultOf = (pull: OpenPull): string | undefined => facts.mergeOrder[facts.open.indexOf(pull)]?.result;
   const later = ready.filter((pull) => resultOf(pull) === "conflicts with the ones before it");
@@ -209,7 +244,7 @@ export function stepsToTake(facts: ReportFacts, solutions = 0): string[] {
     ...conflictSteps(later, now),
     ...lookSteps(pullsIn(facts, "look"), pullsIn(facts, "not yet")),
     ...closeStep(pullsIn(facts, "close")),
-    ...solutionStep(solutions),
+    ...solutionStep(questions),
     ...decisionStep(facts),
     ...(facts.damaged.length === 0 ? [] : [`Look at ${count(facts.damaged.length, "saved job")} that cannot be read, named further down.`]),
   ];
@@ -244,7 +279,13 @@ function describePackage(change: PackageChange): { what: string; why: string } {
         fixes === 0 ? "No security hole is known that they fix." : `${fixes} of them ${fixes === 1 ? "fixes" : "fix"} a known security hole.`}`,
     };
   }
-  const { level, vulnerability } = change;
+  const { level, vulnerability, place } = change;
+  if (place !== undefined) {
+    return {
+      what: `Updates the package ${showUpdates([change])}, with ${shownName(place.tool, "its package tool")}.`,
+      why: `Keeps the package up to date (a ${level} update). Whether it fixes a known security hole was not checked.`,
+    };
+  }
   return {
     what: `Updates the package ${showUpdates([change])}.`,
     why: vulnerability === null
@@ -324,6 +365,7 @@ function risksOf({ job, change, review }: OpenPull): { short: string; long: stri
     [job.risky === true, "an AI helper thought it risky", "An AI helper thought this fix risky."],
     [change !== null && change.testFiles > 0, "it changes tests", "It changes tests, so passed tests say less about it."],
     [change?.isLarge === true && !hasOnlyPackageFiles(change), "a large change", "It is a large change, so more can hide in it."],
+    [change?.hasNoLimit === true && change.binary > 0, "a file that is not text", "It changes a file that is not text, so nobody can see what changed in it."],
     [review === null, "nobody reviewed it", "Nobody reviewed its newest version, not even the AI reviewer."],
     [change === null, "its files are not known", "Whether it is large or changes tests is not known."],
   ];
@@ -338,7 +380,7 @@ export function describeRisks(pull: OpenPull): string[] {
   const isLong = isLongLockfile(pull.change);
   const risks = risksOf(pull).map(({ long }) => long);
   return [
-    ...(risks.length > 0 ? risks : [`NightShift found none of these: a major update, a changed test, ${isLong ? "" : "a large change, "}a missing review.`]),
+    ...(risks.length > 0 ? risks : [`NightShift found none of these: a major update, a changed test, ${isLong || pull.change?.hasNoLimit === true ? "" : "a large change, "}a missing review.`]),
     ...(isLong ? ["It has many changed lines, but most of them are written automatically, so their number says little."] : []),
   ];
 }
@@ -530,13 +572,16 @@ export function describeLength({ kind, start, end }: Span): string {
 }
 
 /** A pause, a restart or a gap: what it was, and what it means. */
-export function describeStill({ kind, label }: Span): { what: string; means: string } {
+export function describeStill({ kind, label, restart, limit }: Span): { what: string; means: string } {
+  if (limit !== undefined) {
+    return { what: "Pause", means: `${tellLimitPause(limit)} ${NO_TRY_USED}` };
+  }
   if (kind === "pause") {
     const start = "pause: ";
     return { what: "Pause", means: `${simplify(label.startsWith(start) ? label.slice(start.length) : label, "pause")} ${simpleMeaningOf("pause").means}` };
   }
   if (kind === "restart") {
-    return { what: "Restart", means: simpleMeaningOf("crash").means };
+    return { what: "Restart", means: restart === undefined ? simpleMeaningOf("crash").means : tellRestart(restart) };
   }
   const { means, act } = simpleMeaningOf("gap");
   return { what: "No sign of life", means: `NightShift noted nothing in this time. ${means} ${act}` };
@@ -613,6 +658,8 @@ function endWithoutLine(facts: ReportFacts): Ending {
     finished: { word: "How it ended is not known", rest: [", because nothing was noted about it."] },
     running: { word: "Still running", rest: [" when this was written. The problem is not solved yet."] },
     stopped: { word: "Not finished", rest: [`, because the shift stopped. ${STILL_THERE} ${simplify(facts.stoppedBecause, "shift")}`] },
+    "stopped by a person": { word: "Not finished", rest: [`, because a person stopped the shift. ${STILL_THERE} ${simpleMeaningOf("unfinished").act}`] },
+    "given up": { word: "Not finished", rest: [`, because the shift stopped before its end. ${STILL_THERE} ${simpleMeaningOf("unfinished").act}`] },
     "cut off": { word: "Not finished", rest: [`, because the shift was probably cut off. ${STILL_THERE} ${simpleMeaningOf("unfinished").act}`] },
   };
   return endings[statusOf(facts)];

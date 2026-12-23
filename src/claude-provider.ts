@@ -91,7 +91,7 @@ function failureOf(run: ClaudeRun, result: unknown, now: Date): Error {
   const reason = `Claude Code exited with code ${run.exitCode}: ${lastLines(text) || "it gave no reason"}`;
   const limit = findUsageLimit(text, now);
   if (limit !== undefined) {
-    return new TemporaryProblem(reason, limit.resumeAt);
+    return new TemporaryProblem(reason, limit.resumeAt, limit.mostWaitMs);
   }
   if (isSetupTrouble(text) || SETUP_WORDS.test(text)) {
     return new SetupError(reason);

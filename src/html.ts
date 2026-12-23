@@ -64,8 +64,78 @@ export const linkToShift = (folder: string, label: string): Html => html`<a clas
 /** The same from the page of another shift. */
 export const linkToOtherShift = (folder: string, label: string): Html => html`<a class="plain" href="../${folder}/${REPORT_PAGE}">${label}</a>`;
 
+/** The same on the pages that the app shows. */
+export const linkToAppShift = (folder: string, label: string): Html => html`<a class="plain" href="/shift/${folder}">${label}</a>`;
+export const linkToStart = (label: string): Html => html`<a class="plain" href="/">${label}</a>`;
+
+export interface ButtonPlan {
+  label: string;
+  /** The action and what it takes. The app checks all of it again. */
+  action: string;
+  values?: Readonly<Record<string, string>>;
+  /** Why it cannot be used now. Then it is switched off, and this is shown. */
+  whyNot?: string | undefined;
+  /** The id of an input field whose text goes along as `value`. */
+  field?: string;
+}
+
+/** Some buttons in a row, with each reason why one is off said once below them. */
+export function buttons(plans: readonly ButtonPlan[]): Html {
+  const reasons = [...new Set(plans.flatMap(({ whyNot }) => whyNot ?? []))];
+  return html`<div class="buttons">${plans.map(({ label, action, values = {}, whyNot, field }) => html`<button type="button" data-do="${action}" data-values="${JSON.stringify(values)}"${
+    field === undefined ? NOTHING : html` data-field="${field}"`}${whyNot === undefined ? NOTHING : html` disabled`}>${label}</button>`)}</div>${
+    reasons.map((reason) => html`<p class="quiet">${reason}</p>`)}`;
+}
+
+/** "20 seconds ago", which the page counts on by itself. Without the script it is the time. */
+export const ago = (time: string, clock: string): Html => html`<time datetime="${time}" data-ago="${time}">at ${clock}</time>`;
+
 /** Folded away. It opens without a script. */
 export const details = (summary: string, body: Html): Html => html`<details><summary>${summary}</summary>${body}</details>`;
+
+/** One piece of a page of the app, which can change without the others. */
+export interface Block {
+  id: string;
+  /** Changes with every change of the piece. */
+  hash: string;
+  text: string;
+}
+
+export function blockOf(id: string, body: Html): Block {
+  return { id, hash: createHash("sha256").update(body.text).digest("hex").slice(0, 16), text: body.text };
+}
+
+const writeBlock = ({ id, hash, text }: Block): Html => html`<section data-block="${id}" data-hash="${hash}">${new Html(text)}</section>`;
+
+/** Only the app's own files and requests to itself. It goes along as a header, and nothing in the page is inline. */
+export const APP_POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/** A page of the app. `secret` is new at each start and is in no saved file. `view` names the page for its updates. */
+export function writeAppPage({ title, view, secret, blocks }: { title: string; view: string; secret: string; blocks: readonly Block[] }): string {
+  return `${html`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="nightshift-secret" content="${secret}">
+<title>${title}</title>
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body data-view="${view}">
+<p id="closed" class="note" role="alert" hidden></p>
+<div id="said" class="said" role="status"></div>
+<main id="blocks">${blocks.map(writeBlock)}</main>
+<dialog id="ask" aria-labelledby="question"><p id="question"></p><div class="buttons"><button type="button" id="yes">Yes</button><button type="button" id="no">No</button></div></dialog>
+<noscript><p>The buttons need JavaScript. The saved reports in the folder "runs" work without it.</p></noscript>
+</body>
+</html>`.text}\n`;
+}
+
+/** Changes our own fixed sentences, for the pages of the app. */
+export const reword = (body: Html, words: readonly (readonly [string, string])[]): Html =>
+  new Html(words.reduce((text, [from, to]) => text.replaceAll(escapeHtml(from), () => escapeHtml(to)), body.text));
 
 /** A whole page. Its policy allows its own style sheet by hash, and no script and no request at all. */
 export function writePage(title: string, body: Html): string {

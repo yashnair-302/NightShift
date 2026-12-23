@@ -5,12 +5,14 @@ import { FLAKY_FILE, readFlakyState } from "./flaky-check.ts";
 import { flakyFactsIn, type FlakyFacts } from "./flaky-story.ts";
 import { plainOrder } from "./foreman.ts";
 import type { Git } from "./git.ts";
+import { guardNewsIn, type GuardNews } from "./guard-news.ts";
 import { isGroup, PERSON_DECIDES, updatesOf, type FirstFailure, type Job, type JobState, type Review } from "./job.ts";
 import {
-  baseIn, debtIn, goneTime, jobOf, jobTime, rebuildsIn, rejectionsIn, spentIn, splitsIn, stopReason, timelineIn, troublesIn, useByRole,
+  baseIn, debtIn, goneTime, jobOf, jobTime, lastSignIn, rebuildsIn, rejectionsIn, spentIn, splitsIn, stopReason, timelineIn, troublesIn, useByRole,
   type DebtCount, type Event, type Rejection, type RoleUse, type Span,
 } from "./log-story.ts";
 import { tryMerges, type MergeTry } from "./merge-order.ts";
+import { readMerges, type Merge } from "./merged.ts";
 import { checksOf, groupOf, hasMoved, readChange, reviewNow, type ChangeFacts, type Check, type Known, type PullGroup } from "./pull-facts.ts";
 import type { PullRequestReport } from "./pull-request-watch.ts";
 import { READY } from "./pull-requests.ts";
@@ -89,10 +91,14 @@ export interface ReportFacts {
   /** What this shift's files do not tell, in words. */
   notKnown: string[];
   timeline: Span[];
+  /** The languages and package tools that the shift found, in words. Absent in older saved facts. */
+  project?: { text: string; hasNpm: boolean };
   /** The jobs of the timeline that did not end in this shift. Absent in older saved facts. */
   unfinished?: Job[];
   /** The shift's own end, or null if none was recorded. */
   stoppedBecause: string | undefined;
+  /** Why the shift does not start again by itself, if there is news about that. Absent in older saved facts. */
+  guard?: GuardNews;
   lastSign: string;
   ranMs: number;
   /** The jobs that ended in this shift. */
@@ -104,6 +110,8 @@ export interface ReportFacts {
   /** Jobs that are held back, because their saved state cannot be read. */
   damaged: DamagedJob[];
   merged: FinishedJob[];
+  /** The merges that the crew itself made. Absent in older saved facts. */
+  merges?: Merge[];
   /** Pull requests of this shift that a person merged or closed. */
   decided: { job: Job; link: string; how: "merged" | "closed" }[];
   /** One for each open pull request that is not to be closed, in the order of `open`. */
@@ -375,7 +383,10 @@ export async function collectFacts(place: ReportPlace, earlier?: ShiftRecord): P
   ordered.forEach((pull, index) => {
     pull.checks = checksOf(knownOf.get(pull)!, mergeOrder[index]);
   });
-  const lastSign = entries.findLast(({ jobId }) => jobId !== "reporter")?.time ?? record.start;
+  const lastSign = lastSignIn(entries.filter(({ jobId }) => jobId !== "reporter")) ?? record.start;
+  const guard = guardNewsIn(entries);
+  const project = entries.findLast(({ event }) => event === "project");
+  const merged = finished.filter(({ state }) => state.outcome === "merged");
   const end = Date.parse(record.finishedAt ?? lastSign);
   const timeline = timelineIn(entries);
   const inTimeline = new Set(timeline.filter(({ kind }) => kind === "job").map((span) => jobOf(span).id));
@@ -388,6 +399,8 @@ export async function collectFacts(place: ReportPlace, earlier?: ShiftRecord): P
     timeline,
     unfinished: records.map(({ job }) => job).filter(({ id }) => inTimeline.has(id) && !endedNow.has(id)),
     stoppedBecause: record.finished ? undefined : stopReason(entries),
+    ...(guard === undefined ? {} : { guard }),
+    ...(project?.detail === undefined ? {} : { project: { text: project.detail, hasNpm: project.data?.["hasNpm"] === true } }),
     lastSign,
     ranMs: Math.max(0, end - Date.parse(record.start) - goneTime(entries)),
     finished,
@@ -395,7 +408,8 @@ export async function collectFacts(place: ReportPlace, earlier?: ShiftRecord): P
     recheckedAt: recheck?.time ?? null,
     parked: finished.filter(({ state }) => state.outcome === "parked" && state.prNumber === null),
     damaged: earlier === undefined ? await checkpoints.damaged() : [],
-    merged: finished.filter(({ state }) => state.outcome === "merged"),
+    merged,
+    merges: await readMerges(git, settings.targetRepo, merged, entries),
     decided,
     mergeOrder,
     rejected: rejectionsIn(entries).map((rejection) => ({ ...rejection, title: titles.get(rejection.jobId) ?? rejection.jobId })),

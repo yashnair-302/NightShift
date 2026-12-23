@@ -85,7 +85,9 @@ test("report and dashboard write the pages with sizes and conflicts from real gi
   expect(again).toContain("<li>Merge pull request 1.</li>");
   expect(await issues()).toEqual([]);
   const asked = (await readFile(calls, "utf8")).split("\n").filter((line) => line !== "").map((line) => (JSON.parse(line) as { args: string[] }).args);
-  expect(asked.map((args) => args[args.indexOf("--method") + 1])).toEqual(["GET", "GET"]);
+  expect(asked.map((args) => args[args.indexOf("--method") + 1])).toEqual(["GET", "GET", "GET"]);
+  // The list first, and then each one that is not in it.
+  expect(asked[0]!.at(-1)).toContain("pulls?state=all");
 });
 
 describe("the approve command", () => {

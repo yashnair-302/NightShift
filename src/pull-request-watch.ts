@@ -5,7 +5,8 @@ import { systemClock, type Clock } from "./clock.ts";
 import type { WaitForGate } from "./gate.ts";
 import type { GitHub, PullRequest } from "./github.ts";
 import type { JobState, NewIssues } from "./job.ts";
-import { readMergeable, readOwn, type ExpectedPlace } from "./pull-requests.ts";
+import { createPullList, type ListingGitHub } from "./pull-list.ts";
+import { readMergeable, readOwn, strangenessOf, type ExpectedPlace } from "./pull-requests.ts";
 import { SetupError } from "./setup-error.ts";
 import type { Patiently } from "./temporary-problem.ts";
 import { plainLine } from "./text.ts";
@@ -33,7 +34,7 @@ export type PullRequestReport = { jobId: string; number: number; url: string | n
 
 export interface WatchOptions {
   checkpoints: Pick<CheckpointStore, "list">;
-  github: Pick<GitHub, "read">;
+  github: Pick<GitHub, "read"> & ListingGitHub;
   place: ExpectedPlace;
   /** Should look only once: a gate without a result is reported, not waited for. */
   readGate: WaitForGate;
@@ -48,6 +49,8 @@ type Watched = JobState & { prNumber: number };
 /** Reads how the pull requests of the finished jobs are doing now. It changes none of them, and no job. */
 export async function watchPullRequests(options: WatchOptions): Promise<PullRequestReport[]> {
   const { checkpoints, github, place, readGate, patiently, stateFolder, clock = systemClock } = options;
+
+  const list = createPullList(github);
 
   const lookAtOpen = async (pr: PullRequest, checkedCommit: string): Promise<OpenPullRequest> => {
     const { number, headCommit, mergeable } = pr;
@@ -69,7 +72,9 @@ export async function watchPullRequests(options: WatchOptions): Promise<PullRequ
   const lookAt = async ({ job, prNumber: number, prUrl: url, resetTo }: Watched): Promise<PullRequestReport> => {
     const about = { jobId: job.id, number, url };
     try {
-      const pr = await readMergeable(() => patiently(() => readOwn(github, number, job.id, place)), clock);
+      // Only an open one is asked about alone, because the list does not say whether it has a conflict.
+      const closed = await list.findClosed(number);
+      const pr = closed === undefined ? await readMergeable(() => patiently(() => readOwn(github, number, job.id, place)), clock) : strangenessOf(closed, job.id, place) ?? closed;
       if (typeof pr === "string") {
         return { ...about, state: "unreadable", problem: pr };
       }

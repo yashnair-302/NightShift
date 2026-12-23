@@ -9,6 +9,7 @@ import { assertJobId, type Job } from "./job.ts";
 import { lastLines } from "./outcome.ts";
 import type { Change, TestRunner, Verdict } from "./ports.ts";
 import type { ProgramRun } from "./program.ts";
+import { isRecipeFile, NPM_PROJECT, testsOf, variablesFor, type Project } from "./project.ts";
 import { SetupError } from "./setup-error.ts";
 import { LONGEST_TEST_SECONDS } from "./solution.ts";
 import type { StepLog } from "./step-log.ts";
@@ -39,6 +40,8 @@ export interface TestRunnerOptions {
   installTimeLimitSeconds: number;
   /** For the archive on its way to the container. */
   temporaryFolder: string;
+  /** Without it, npm alone looks after the packages. */
+  project?: Project;
 }
 
 export interface JobTestOptions extends TestRunnerOptions {
@@ -71,9 +74,9 @@ export async function hasArchiveAttributes(git: Git, targetRepo: string, commit:
  * nothing about the code. The packages must then be installed in a folder of its own.
  */
 export async function needsInstall(
-  { container, git, targetRepo, projectFolder }: Pick<TestRunnerOptions, "container" | "git" | "targetRepo" | "projectFolder">, commit: string,
+  { container, git, targetRepo, projectFolder, project = NPM_PROJECT }: Pick<TestRunnerOptions, "container" | "git" | "targetRepo" | "projectFolder" | "project">, commit: string,
 ): Promise<boolean> {
-  if (!(await listFiles(git, targetRepo, commit)).has(LOCKFILE)) {
+  if (!project.hasNpm || !(await listFiles(git, targetRepo, commit)).has(LOCKFILE)) {
     return false;
   }
   const wanted = await git(["cat-file", "blob", `${commit}:${LOCKFILE}`], { cwd: targetRepo });
@@ -87,24 +90,44 @@ export interface CommandRun {
 }
 
 /** The run of each test command, or of the install if that failed, so that no test ran. */
-export type CommandRuns = { failedInstall: ProgramRun } | { runs: CommandRun[] };
+export type CommandRuns = { failedInstall: ProgramRun; command: readonly string[] } | { runs: CommandRun[] };
 
-export type CommandOptions = Pick<TestRunnerOptions, "commands" | "timeLimitSeconds" | "installTimeLimitSeconds">;
+export type CommandOptions = Pick<TestRunnerOptions, "commands" | "timeLimitSeconds" | "installTimeLimitSeconds" | "project">;
 
-/** Runs the test commands in a folder, all at the same time. It throws if the container is the problem and not the code. */
+/** Whether the packages of other tools than npm must be installed in each new folder. */
+const hasInstalls = ({ parts }: Project): boolean => parts.some(({ recipe }) => recipe.install.length > 0);
+
+/** What a folder in the container needs for the project: the packages that are linked, and the variables of the recipes. */
+export const folderFor = (project: Project, projectFolder: string, installsNpm: boolean) => ({
+  // Other packages are installed in the folder itself, never in the shared one.
+  linkPackagesFrom: installsNpm || !project.hasNpm ? null : projectFolder,
+  ...(project.parts.length === 0 ? {} : { variables: (cache: string) => variablesFor(project, cache) }),
+});
+
+/**
+ * Runs the test commands in a folder, all at the same time. `install` is about npm; the other tools always install first. It throws if
+ * the container is the problem and not the code.
+ */
 export async function runTestCommands(
   options: CommandOptions, folder: WorkFolder, install: boolean, afterInstall: () => Promise<void> = async () => {},
 ): Promise<CommandRuns> {
-  const { commands, timeLimitSeconds, installTimeLimitSeconds } = options;
-  if (install) {
-    const run = await folder.run(CLEAN_INSTALL, installTimeLimitSeconds * 1_000, KEPT_BYTES);
+  const { commands, timeLimitSeconds, installTimeLimitSeconds, project = NPM_PROJECT } = options;
+  const installs = [
+    ...(install ? [{ command: CLEAN_INSTALL, place: "" }] : []),
+    ...project.parts.filter(({ recipe }) => recipe.install.length > 0).map((part) => ({ command: part.recipe.install, place: part.folder })),
+  ];
+  for (const { command, place } of installs) {
+    const run = await folder.run(command, installTimeLimitSeconds * 1_000, KEPT_BYTES, place);
     if (run.exitCode !== 0) {
       await folder.assertSameContainer();
-      return { failedInstall: run };
+      return { failedInstall: run, command };
     }
+  }
+  if (installs.length > 0) {
     await afterInstall();
   }
-  const runs = await Promise.all(commands.map(async (command) => ({ command, run: await folder.run(command, timeLimitSeconds * 1_000, KEPT_BYTES) })));
+  const tests = testsOf(project, commands.map((command) => [...command]));
+  const runs = await Promise.all(tests.map(async ({ command, folder: place }) => ({ command, run: await folder.run(command, timeLimitSeconds * 1_000, KEPT_BYTES, place) })));
   const failed = runs.filter(({ run }) => run.exitCode !== 0);
   if (failed.length === 0) {
     return { runs };
@@ -119,7 +142,7 @@ export async function runTestCommands(
 }
 
 const failuresIn = (result: CommandRuns): CommandRun[] =>
-  ("failedInstall" in result ? [{ command: CLEAN_INSTALL, run: result.failedInstall }] : result.runs.filter(({ run }) => run.exitCode !== 0));
+  ("failedInstall" in result ? [{ command: result.command, run: result.failedInstall }] : result.runs.filter(({ run }) => run.exitCode !== 0));
 
 const describeRuns = (failed: readonly CommandRun[]): string => failed.map(({ run, command }) => describeRun(command, run)).join("\n\n");
 
@@ -154,18 +177,17 @@ function secondsFor({ approved }: Job, usual: number): number {
 
 /** Runs the target's tests, always inside the container and never on this machine. */
 export function createTestRunner(options: JobTestOptions): TestRunner {
-  const { container, git, targetRepo, changes, projectFolder, temporaryFolder, records, log, withContainer = withoutWaiting } = options;
+  const { container, git, targetRepo, changes, projectFolder, temporaryFolder, records, log, withContainer = withoutWaiting, project = NPM_PROJECT } = options;
   const folders = createContainerFolders(container, temporaryFolder);
 
   const runInFolder = ({ job, commit }: Change, install: boolean, afterInstall?: () => Promise<void>): Promise<CommandRuns> => folders.use({
     name: job.id,
     archive: (file) => archiveFiles(git, targetRepo, commit, file),
-    // Other packages are installed in the job's own folder, never in the shared one.
-    linkPackagesFrom: install ? null : projectFolder,
+    ...folderFor(project, projectFolder, install),
   }, (folder) => runTestCommands({ ...options, timeLimitSeconds: secondsFor(job, options.timeLimitSeconds) }, folder, install, afterInstall));
 
   /** The base branch asks for other packages than the shared ones. If they cannot be installed, that is not the fix's fault. */
-  const runWithBasePackages = async (change: Change): Promise<CommandRuns | Verdict> => {
+  const runWithBasePackages = async (change: Change, installsNpm: boolean): Promise<CommandRuns | Verdict> => {
     const { id } = change.job;
     const { installs, installFailure } = await records.read(id);
     if (installs >= MOST_INSTALLS) {
@@ -176,7 +198,7 @@ export function createTestRunner(options: JobTestOptions): TestRunner {
     const takeBack = () => records.change(id, { installs });
     let result: CommandRuns;
     try {
-      result = await runInFolder(change, true, takeBack);
+      result = await runInFolder(change, installsNpm, takeBack);
     } catch (error) {
       await takeBack();
       throw error;
@@ -193,7 +215,7 @@ export function createTestRunner(options: JobTestOptions): TestRunner {
   };
 
   /** Tests that only ran out of time run once more. The count is on disk, so a crash gives no further run. */
-  const runTests = async (change: Change, changesPackages: boolean, attempt: number): Promise<Verdict> => {
+  const runTests = async (change: Change, { changesNpm, changesPackages }: { changesNpm: boolean; changesPackages: boolean }, attempt: number): Promise<Verdict> => {
     const { job, commit } = change;
     for (;;) {
       const { timeouts } = await records.read(job.id);
@@ -202,8 +224,9 @@ export function createTestRunner(options: JobTestOptions): TestRunner {
         return outOfTime(earlier.reason);
       }
       await container.startedAt();
-      const isOutdated = !changesPackages && (await needsInstall(options, commit));
-      const result = isOutdated ? await runWithBasePackages(change) : await runInFolder(change, changesPackages);
+      const installsNpm = changesNpm || (await needsInstall(options, commit));
+      const installsBase = !changesPackages && (installsNpm || hasInstalls(project));
+      const result = installsBase ? await runWithBasePackages(change, installsNpm) : await runInFolder(change, installsNpm);
       const verdict = "passed" in result ? result : judge(result);
       if ("passed" in verdict) {
         return verdict;
@@ -218,7 +241,9 @@ export function createTestRunner(options: JobTestOptions): TestRunner {
     async run(change, attempt) {
       const { job, baseCommit, commit } = change;
       assertJobId(job.id);
-      const changesPackages = (await changes.files(baseCommit, commit)).some((file) => PACKAGE_FILE.test(file.path));
+      const files = (await changes.files(baseCommit, commit)).map((file) => file.path);
+      const changesNpm = files.some((file) => PACKAGE_FILE.test(file));
+      const changesPackages = changesNpm || files.some((file) => isRecipeFile(project, file));
       // The fixer already checked this, but a package change must never reach the container unchecked.
       const forbidden = changesPackages ? await changes.forbidden(baseCommit, commit, job) : undefined;
       if (forbidden !== undefined) {
@@ -227,7 +252,7 @@ export function createTestRunner(options: JobTestOptions): TestRunner {
       if (await hasArchiveAttributes(git, targetRepo, commit)) {
         return { passed: false, isFinal: true, reason: "A .gitattributes file uses export-ignore or export-subst, so the tests would not see exactly this commit." };
       }
-      return withContainer({ jobId: job.id, step: "tests", attempt }, () => runTests(change, changesPackages, attempt));
+      return withContainer({ jobId: job.id, step: "tests", attempt }, () => runTests(change, { changesNpm, changesPackages }, attempt));
     },
   };
 }

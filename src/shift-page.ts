@@ -1,17 +1,18 @@
 import type { Marks } from "./marks.ts";
 import {
-  ALREADY_SOLVED, APPROVE_COMMAND, APPROVE_HINT, countSolved, findNotSolved, isSolvedNow, NOT_SOLVED, stillToDo, tellPull, type NotSolved,
+  ALREADY_SOLVED, APPROVE_COMMAND, APPROVE_HINT, countSolved, findNotSolved, isSolvedNow, NOT_SOLVED, questionsIn, stillToDo, tellPull, tellUndone, UNDONE, type NotSolved,
 } from "./not-solved.ts";
-import { details, html, link, linkToIndex, linkToOtherShift, NOTHING, numberBox, writePage, type Html, type SectionId } from "./html.ts";
+import { MERGED, mergesFrom, tellMerge, type Merge } from "./merged.ts";
+import { details, html, link, linkToAppShift, linkToIndex, linkToOtherShift, linkToStart, NOTHING, numberBox, reword, writePage, type Html, type SectionId } from "./html.ts";
 import type { Job } from "./job.ts";
-import { localClock, localDate, localTime, zoneOf } from "./local-time.ts";
+import { localClock, localDate, localTime, spokenDay, spokenTime, zoneOf } from "./local-time.ts";
 import { duration, type DebtCount, type Span } from "./log-story.ts";
 import type { Check, PullGroup } from "./pull-facts.ts";
 import type { LeftOut, OpenPull, ReportFacts } from "./report-facts.ts";
 import type { Paragraph } from "./report.ts";
 import {
   describeChange, describeCheck, describeEnding, describeInShort, describeLength, describeRisks, describeSize, describeSteps, describeStill, findJob, fixedByOpen,
-  GROUPS, headline, PULL_REQUEST, pullsIn, recommendation, statusOf, stepsToTake, tellFailing, tellFlaky, tellRebuild, tellSplit, UNDO, type Rebuild, type Split,
+  GROUPS, headline, PULL_REQUEST, pullsIn, recommendation, statusOf, stepsToTake, tellFailing, tellFlaky, tellRebuild, tellSplit, UNDO, type Questions, type Rebuild, type Split,
 } from "./sentences.ts";
 import { describeOpinion, isTechnical, namesIn, nameWork, simplify, simplifyAll } from "./simple-words.ts";
 import { describeSpent, dollars } from "./spending.ts";
@@ -29,7 +30,20 @@ export interface PageView {
   marks?: Marks | undefined;
   /** The folder of the newest shift, only on the page of an older one. */
   newest?: string | undefined;
+  /** Only in the app: the buttons for a problem, by its job, or for an undone change, by the key of its answer. */
+  app?: { buttonsFor: (about: { jobId: string } | { key: string }) => Html };
 }
+
+export const OPEN_APP = "Open NightShift to use the buttons and to see the newest state.";
+
+/** The app has buttons where the saved pages name a command. */
+const APP_WORDS = [
+  ["Decide about it with the approve command.", "Decide about it with the buttons on its card."],
+  [" To apply it, run the approve command.", ""],
+  ["To apply it, run the approve command.", "Choose what to do."],
+  ["To answer, run the approve command. Without a clear yes it is not made again.", "Without a clear yes it is not made again."],
+  ["Run the approve command again when it suits you. It goes on with the unfinished work first.", "Press Solve now again when it suits you. It goes on with the unfinished work first."],
+] as const;
 
 const SIGNS: Record<Check["result"], string> = { good: "✓", bad: "✗", unsure: "!", unknown: "?" };
 
@@ -92,13 +106,22 @@ function writeNow(pull: OpenPull, { marks, newest }: PageView): Html {
 <p>${link(pull.link, `Open pull request ${pull.number}`, "button")}</p>`;
 }
 
+/** What a person had to do with this work before. */
+function writeEarlier({ approved, undone }: Job): Html {
+  if (approved?.solution.kind === "again") {
+    return html`<p>You undid this change on ${spokenDay(approved.solution.at)}, and then you asked for it again.</p>`;
+  }
+  return html`${approved === undefined ? NOTHING : html`<p>It was made from a solution that you approved.</p>`}${
+    undone === undefined ? NOTHING : html`<p>You undid an earlier version of this update, ${undone.version}, on ${spokenDay(undone.at)}.</p>`}`;
+}
+
 function writeCard(pull: OpenPull, place: number, view: PageView): Html {
   const { what, why } = describeChange(pull.job);
   return html`<li class="card" id="pull-${pull.number}">
 <p class="place">${describePlace(pull, place)}${pull.isFromEarlierNight ? ", from an earlier night" : ""}</p>
 <h4>${what}</h4>
 <p>${why}</p>
-${pull.job.approved === undefined ? NOTHING : html`<p>It was made from a solution that you approved.</p>`}${writeNow(pull, view)}
+${writeEarlier(pull.job)}${writeNow(pull, view)}
 <ul class="checks">${pull.checks.map(writeCheck)}</ul>
 <p class="place">${describeInShort(pull)}</p>
 ${writeDetails(pull)}
@@ -124,27 +147,62 @@ const writeTrouble = ({ time, what, means, needsYou, act, jobId }: Trouble, { ma
   ? html`<strong>${what}</strong><br>${ALREADY_SOLVED}`
   : html`${time === null ? "" : `${localTime(time)}: `}<strong>${what}</strong><br>${means}<br>${needsYou ? "This needs you: " : ""}${act}`);
 
-function writeWrong(facts: ReportFacts, view: PageView): Html {
-  const troubles = wentWrong(facts);
+/** That undone changes wait too. They are no trouble, so the number does not count them. */
+const tellUndoneToo = (undone: number): string => (undone === 0 ? "" : `. ${count(undone, "undone change")} ${undone === 1 ? "needs" : "need"} you too`);
+
+function writeWrong(facts: ReportFacts, view: PageView, questions: Questions): Html {
+  const troubles = wentWrong(facts, questions.solutions);
   const unknown = facts.notKnown.length === 0 ? NOTHING : html`<p>Not known for this shift: ${facts.notKnown.join("; ")}.</p>`;
   if (troubles.length === 0) {
     return html`<p>NightShift noted nothing that went wrong.</p>${unknown}`;
   }
   const needs = troubles.filter(({ needsYou }) => needsYou).length;
-  return html`<p>${count(troubles.length, "thing")} went wrong or took a wait. Of these, ${needs === 0 ? "none" : needs} need${needs === 1 ? "s" : ""} you.</p>${unknown}${
+  return html`<p>${count(troubles.length, "thing")} went wrong or took a wait. Of these, ${needs === 0 ? "none" : needs} need${needs === 1 ? "s" : ""} you${tellUndoneToo(questions.undone)}.</p>${unknown}${
     bullets(troubles.map((trouble) => writeTrouble(trouble, view)))}`;
 }
 
-function writeNotSolved(found: readonly NotSolved[]): Html {
-  const command = html`<p>The approve command: <code>${APPROVE_COMMAND}</code><br>${APPROVE_HINT}</p>`;
-  const cards = found.map(({ title, problem, suggestion, risk, note }) => html`<li class="card">
+function writeNotSolved(found: readonly NotSolved[], { app }: PageView): Html {
+  const command = app === undefined ? html`<p>The approve command: <code>${APPROVE_COMMAND}</code><br>${APPROVE_HINT}</p>` : NOTHING;
+  const cards = found.map(({ jobId, title, problem, suggestion, risk, note }) => html`<li class="card">
 <h3>${title}</h3>
 <p>The problem: ${problem}</p>
 ${suggestion === undefined ? NOTHING : html`<p>Suggested solution: ${suggestion}</p>`}${risk === undefined ? NOTHING : html`<p>What could go wrong: ${risk}</p>`}
-<p><strong>${note}</strong></p>
+<p><strong>${note}</strong></p>${app?.buttonsFor({ jobId }) ?? NOTHING}
 </li>`);
   return found.length === 0 ? NOTHING : html`<h2>${NOT_SOLVED}</h2>
 ${found.some(({ canApprove }) => canApprove) ? command : NOTHING}${folded(cards, (some) => html`<ul class="plain-list">${some}</ul>`, MOST_CARDS)}`;
+}
+
+function writeMerge(merge: Merge, { marks, app }: PageView): Html {
+  const { what, why, undone, files, commit, unknown, pull, undo } = tellMerge(merge, marks);
+  const list = files.length === 0 ? NOTHING : html`<p>Changed files:</p><ul>${files.map((file) => html`<li>${file}</li>`)}</ul>`;
+  const place = commit === undefined
+    ? html`<p>${unknown ?? ""}</p>`
+    : html`<p>${link(commit.link, "See exactly what changed")}</p><p>The commit to revert: ${link(commit.link, commit.short)}</p>`;
+  return html`<li class="card">
+<h3>${what}</h3>${undone === undefined ? NOTHING : html`<p><strong>${undone}</strong></p>`}
+<p>${why}</p>
+${list}${place}
+<p>${link(pull.link, `Open pull request ${pull.number}`)}</p>
+${undo.map((line) => html`<p>${line}</p>`)}${commit === undefined || undone !== undefined || app !== undefined ? NOTHING : details("Details", html`<p>For developers: <code>${commit.command}</code></p>`)}
+</li>`;
+}
+
+function writeMerges(facts: ReportFacts, view: PageView): Html {
+  const merges = facts.merges ?? mergesFrom(facts.merged);
+  return merges.length === 0 ? NOTHING : html`<h2>${MERGED}</h2>
+${folded(merges.map((merge) => writeMerge(merge, view)), (some) => html`<ul class="plain-list">${some}</ul>`, MOST_CARDS)}`;
+}
+
+/** Only on the newest page, because the questions are about now. */
+function writeUndone({ marks, newest, app }: PageView): Html {
+  const cards = newest === undefined ? tellUndone(marks).map(({ key, title, question, what, link: address, note }) => html`<li class="card">
+<h3>${title}</h3>
+<p>${question}</p><p>${what}</p><p>${link(address, "See the change that was undone")}</p>
+<p><strong>${note}</strong></p>${app?.buttonsFor({ key }) ?? NOTHING}
+</li>`) : [];
+  return cards.length === 0 ? NOTHING : html`<h2>${UNDONE}</h2>
+${app === undefined ? html`<p>The approve command: <code>${APPROVE_COMMAND}</code><br>${APPROVE_HINT}</p>` : NOTHING}${folded(cards, (some) => html`<ul class="plain-list">${some}</ul>`, MOST_CARDS)}`;
 }
 
 const LANES: { name: string; kinds: Span["kind"][]; style: string }[] = [
@@ -192,6 +250,11 @@ ${LEGEND}`;
 
 /** What is known now about a job of the night that was not solved then. */
 function writeSince(job: Job | undefined, { finished }: ReportFacts, { marks }: PageView): Html {
+  const merged = finished.find(({ state }) => state.job.id === job?.id && state.outcome === "merged")?.state.prNumber ?? null;
+  const undone = merged === null ? undefined : marks?.pulls[merged]?.undone;
+  if (undone !== undefined) {
+    return html`<p>Since then: Undone on ${spokenTime(undone)}.</p>`;
+  }
   const number = finished.find(({ state }) => state.job.id === job?.id && state.outcome !== "merged")?.state.prNumber ?? null;
   const told = number === null ? undefined : tellPull(marks, number);
   if (told?.isDone === true) {
@@ -240,22 +303,22 @@ function expected(now: number | null | undefined, fixed: number): string {
   return now === null || now === undefined ? `not known, ${fixed} fewer than now` : `${Math.max(0, now - fixed)} expected, ${fixed} fewer`;
 }
 
-function writeBoxes(facts: ReportFacts): Html {
+function writeBoxes(facts: ReportFacts, questions: Questions): Html {
   const { debt: { end }, open, spent } = facts;
   const fixed = fixedByOpen(open);
-  const troubles = wentWrong(facts);
+  const troubles = wentWrong(facts, questions.solutions);
   const needs = troubles.filter(({ needsYou }) => needsYou).length;
   const debtBox = (name: string, now: number | null | undefined, fixes: number): Html =>
     numberBox("numbers", known(now), `${name} now. Expected after all merges: ${now === null || now === undefined ? `${fixes} fewer` : Math.max(0, now - fixes)}`);
   return html`<ul class="boxes">${GROUPS.map(({ group, name }) => {
     const { length } = pullsIn(facts, group);
     return length === 0 ? NOTHING : numberBox(SECTIONS[group], String(length), name);
-  })}${numberBox("wrong", String(troubles.length), `Went wrong or took a wait. ${needs === 0 ? "None needs you" : `${needs} ${needs === 1 ? "needs" : "need"} you`}`)}${
+  })}${numberBox("wrong", String(troubles.length), `Went wrong or took a wait. ${needs === 0 ? "None needs you" : `${needs} ${needs === 1 ? "needs" : "need"} you`}${tellUndoneToo(questions.undone)}`)}${
     debtBox("SonarQube issues", end?.openIssues, fixed.issues)}${debtBox("Vulnerable packages", end?.vulnerablePackages, fixed.packages)}${
     numberBox("numbers", dollars(spent.usd), `Estimated cost${spent.unknownRuns === 0 ? "" : `, without ${count(spent.unknownRuns, "run")} of unknown cost`}`)}</ul>`;
 }
 
-function writeNumbers({ debt: { start, end }, open, spent, sonarLink }: ReportFacts): Html {
+function writeNumbers({ debt: { start, end }, open, spent, sonarLink, project }: ReportFacts): Html {
   const fixed = fixedByOpen(open);
   const row = (name: string, read: (debt: DebtCount | undefined) => number | null | undefined, fixes: number): Html =>
     html`<tr><th scope="row">${name}</th><td>${known(read(start))}</td><td>${known(read(end))}</td><td>${expected(read(end), fixes)}</td></tr>`;
@@ -263,7 +326,7 @@ function writeNumbers({ debt: { start, end }, open, spent, sonarLink }: ReportFa
   return html`<div class="scroll" tabindex="0" role="region" aria-label="Before and after"><table><caption>In the project itself, without the open pull requests</caption>
 <thead><tr><th scope="col"></th><th scope="col">At the start</th><th scope="col">At the end</th><th scope="col">Once all open pull requests are merged</th></tr></thead>
 <tbody>${row("Open SonarQube issues", (debt) => debt?.openIssues, fixed.issues)}${row("Vulnerable packages", (debt) => debt?.vulnerablePackages, fixed.packages)}</tbody></table></div>
-<p>The AI cost ${describeSpent(spent)}. ${unknown}</p><p>${link(sonarLink, "Open the project on SonarQube Cloud")}</p>`;
+<p>The AI cost ${describeSpent(spent)}. ${unknown}</p><p>${link(sonarLink, "Open the project on SonarQube Cloud")}</p>${project === undefined ? NOTHING : html`<p>${project.text}</p>`}`;
 }
 
 function writeLeftOut(leftOut: LeftOut[] | null): Html {
@@ -315,9 +378,9 @@ const writeParagraph = (paragraph: Paragraph): Html => ("text" in paragraph && !
   : NOTHING);
 
 /** That the report is old, and how much of it is solved since then. */
-function writeNote(facts: ReportFacts, { marks, newest }: PageView): Html {
+function writeNote(facts: ReportFacts, { marks, newest, app }: PageView): Html {
   const solved = countSolved(facts, marks);
-  const old = newest === undefined ? NOTHING : html`This is an old report. Things may have changed since then. ${linkToOtherShift(newest, "Open the newest report")}`;
+  const old = newest === undefined ? NOTHING : html`This is an old report. Things may have changed since then. ${(app === undefined ? linkToOtherShift : linkToAppShift)(newest, "Open the newest report")}`;
   const between = newest === undefined || solved === undefined ? NOTHING : html`<br>`;
   return newest === undefined && solved === undefined ? NOTHING : html`<p class="note">${old}${between}${solved ?? ""}</p>`;
 }
@@ -332,40 +395,59 @@ function writeChecked({ marks }: PageView): Html {
   return html`<p class="quiet">${last}${failed}</p>`;
 }
 
-/** One shift as a whole page. */
-export function writeShiftPage(facts: ReportFacts, paragraph: Paragraph, view: PageView = {}): string {
+/** The page in pieces, each with a name, so that the app can bring one up to date and leave the others alone. */
+function writePieces(facts: ReportFacts, paragraph: Paragraph, view: PageView): { head: Html; pieces: [id: string, body: Html][] } {
   const { rebuilds, splits, leftOut } = facts;
   const notSolved = findNotSolved(facts, view.marks);
-  const steps = stepsToTake(stillToDo(facts, view.marks), notSolved.filter(({ canApprove }) => canApprove).length);
-  return writePage(`NightShift, ${localTime(facts.record.start)}`, html`<header>
-<p>${linkToIndex("All shifts")}</p>
-${writeNote(facts, view)}
+  const questions = questionsIn(facts, view.marks, view.newest === undefined);
+  const steps = stepsToTake(stillToDo(facts, view.marks), questions);
+  const head = html`<p>${view.app === undefined ? linkToIndex("All shifts") : linkToStart("Back to the start page")}</p>
+${view.app === undefined ? html`<p class="quiet">${OPEN_APP}</p>` : NOTHING}${writeNote(facts, view)}
 <h1>NightShift report, ${localTime(facts.record.start)}</h1>
-<p class="answer">${headline(facts)}</p>
+<p class="answer">${headline(facts, questions)}</p>
 <p class="quiet">${PULL_REQUEST}</p>
-${writeBoxes(facts)}
-${writeHead(facts)}${writeChecked(view)}
-</header>
-<main>
-<h2>${view.newest === undefined ? "What to do now" : "What to do then"}</h2>
-<ol class="steps">${steps.map((step) => html`<li>${step}</li>`)}</ol>
-${writeParagraph(paragraph)}
-${writeNotSolved(notSolved)}
-<h2>The open pull requests</h2>
-${writeCards(facts, view)}
-<h2 id="wrong">What went wrong</h2>
-${writeWrong(facts, view)}
-<h2>The night as a timeline</h2>
-${writeTimeline(facts, view)}
-<h2 id="numbers">Before and after</h2>
-${writeNumbers(facts)}
-<h2>Left out and why</h2>
-${writeLeftOut(leftOut)}
-<h2>Tests that were run again</h2>
-${writeFlaky(facts)}
-<h2>Rebuilt pull requests</h2>
+${writeBoxes(facts, questions)}
+${writeHead(facts)}${view.app === undefined ? writeChecked(view) : NOTHING}`;
+  const pieces: [string, Html][] = [
+    ["steps", html`<h2>${view.newest === undefined ? "What to do now" : "What to do then"}</h2>
+<ol class="steps">${steps.map((step) => html`<li>${step}</li>`)}</ol>`],
+    ["merges", writeMerges(facts, view)],
+    ["words", writeParagraph(paragraph)],
+    ["undone", writeUndone(view)],
+    ["not-solved", writeNotSolved(notSolved, view)],
+    ["open", html`<h2>The open pull requests</h2>
+${writeCards(facts, view)}`],
+    ["went-wrong", html`<h2 id="wrong">What went wrong</h2>
+${writeWrong(facts, view, questions)}`],
+    ["timeline", html`<h2>The night as a timeline</h2>
+${writeTimeline(facts, view)}`],
+    ["before-after", html`<h2 id="numbers">Before and after</h2>
+${writeNumbers(facts)}`],
+    ["left-out", html`<h2>Left out and why</h2>
+${writeLeftOut(leftOut)}`],
+    ["again", html`<h2>Tests that were run again</h2>
+${writeFlaky(facts)}`],
+    ["rebuilt", html`<h2>Rebuilt pull requests</h2>
 ${rebuilds.length === 0 ? html`<p>No pull request was made again or replaced by a newer version during this shift, as far as NightShift noted.</p>` : bullets(rebuilds.map(writeRebuild))}
 ${splits.length === 0 ? NOTHING : html`<h2>Groups that were split up</h2>${bullets(splits.map(writeSplit))}`}
-<p>The technical details are in report.md in the same folder.</p>
-</main>`);
+<p>The technical details are in report.md in the same folder.</p>`],
+  ];
+  return { head, pieces };
+}
+
+/** One shift as a whole page, which works without the app and without a script. */
+export function writeShiftPage(facts: ReportFacts, paragraph: Paragraph, view: PageView = {}): string {
+  const { head, pieces } = writePieces(facts, paragraph, view);
+  return writePage(`NightShift, ${localTime(facts.record.start)}`, html`<header>
+${head}
+</header>
+<main>
+${pieces.map(([, body]) => html`${body}
+`)}</main>`);
+}
+
+/** The same page for the app, in pieces. */
+export function writeShiftPieces(facts: ReportFacts, paragraph: Paragraph, view: PageView): [id: string, body: Html][] {
+  const { head, pieces } = writePieces(facts, paragraph, view);
+  return [["head", head] as [string, Html], ...pieces].map(([id, body]) => [id, reword(body, APP_WORDS)]);
 }

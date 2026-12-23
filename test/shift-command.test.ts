@@ -154,6 +154,19 @@ test("a shift that dies in a job and starts again keeps one folder, one sum and 
   expect(text).toContain("about $0.85");
 }, LIMIT);
 
+test("a shift that reaches the real usage limit in the middle of a job waits for its reset and then finishes that job", async () => {
+  const limit: FakeRun = { exitCode: 1, stderr: "You've hit your 5-hour limit · resets 12am (Asia/Kolkata)\n" };
+  const { shift, log, recorded, entries, report } = await setUp({ tirion: [limit, GOOD] });
+  expect(await shift("--until", "2026-12-21T20:00:00Z")).toBe(0);
+  expect(await recorded()).toHaveLength(2);
+  expect(await entries()).toMatchObject([{ status: "finished", reason: expect.stringContaining("merged") }]);
+  const lines = (await log()).filter(({ jobId }) => jobId === JOB_ID);
+  expect(lines.filter(({ event }) => event === "paused")).toMatchObject([{ data: { until: "2026-12-21T18:31:00.000Z" } }]);
+  expect(lines.every(({ attempt }) => attempt === 1)).toBe(true);
+  expect(lines.find(({ event }) => event === "resumed")!.detail).toMatch(/^The AI usage limit was reached\. NightShift waited from .* and then went on with the same job\.$/);
+  expect(await report()).toContain("1 merged by the crew");
+}, LIMIT);
+
 test("a job that reaches the cap may finish; then no model is asked, and the shift stays up until its end", async () => {
   const { shift, asked, log, report } = await setUp({ settings: { maxShiftUsd: 0.3 } });
   expect(await shift("--until", "2026-12-21T20:00:00Z")).toBe(0);
@@ -225,8 +238,8 @@ test("the heartbeat beats during a long step and during a pause, and stops with 
   const { shiftWith, log } = await setUp({ tirion: [limitedFor("10m"), GOOD] });
   expect(await shiftWith("2026-12-21T18:30:00Z", { clock, timer })).toBe(0);
   const beats = (await log()).filter(({ event }) => event === "heartbeat").map(({ detail }) => detail!);
-  expect(beats.some((beat) => beat.includes(`now: job ${JOB_ID}, step fix, try 1; 0 jobs done`))).toBe(true);
-  expect(beats.some((beat) => beat.includes("now: paused until 2026-12-21T18:1"))).toBe(true);
+  expect(beats.some((beat) => beat.includes("making the change for \"Update left-pad") && beat.includes("0 jobs done, 0 waiting."))).toBe(true);
+  expect(beats.some((beat) => beat.startsWith("NightShift has been waiting for ") && beat.includes("The AI's usage limit was reached."))).toBe(true);
   expect(beats.at(-1)).toContain("an estimate at list prices");
   expect(hasStopped).toBe(true);
 }, LIMIT);

@@ -18,7 +18,7 @@ function setUp(audit: Partial<ProgramRun>, npm: Partial<ProgramRun>[] = []) {
     },
   };
   const options: LookOptions = {
-    fetchBase: async () => "base", git: async () => "{}", targetRepo: "repo", folderName: "check-shift", folders, container: fakeContainer({ npm }).container,
+    fetchBase: async () => "base", git: async () => "{}", targetRepo: "repo", githubRepo: "owner/target", folderName: "check-shift", folders, container: fakeContainer({ npm }).container,
     sonar: { latestAnalysis: async () => undefined, openIssues: async () => [] },
     github: { read: async () => Promise.reject(new Error("away")), openPulls: async () => [], changedFiles: async () => [] }, now: () => new Date("2026-12-23T18:00:00Z"),
   };

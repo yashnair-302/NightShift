@@ -1,14 +1,17 @@
+import { PACKAGE_FILE } from "./change-policy.ts";
 import { systemClock, type Clock } from "./clock.ts";
-import { isSmall, type ChangeReader, type SizeLimits } from "./diff.ts";
+import { describeLimits, isSmall, type ChangeReader, type SizeLimits } from "./diff.ts";
 import type { WaitForGate } from "./gate.ts";
 import { GitHubRefusal, type CommitCheck, type GitHub, type PullRequest } from "./github.ts";
 import type { Job } from "./job.ts";
 import { lastLines } from "./outcome.ts";
 import type { Change, ChecksResult, MergeResult, Parked, PublishResult, PullRequests } from "./ports.ts";
+import { isCovered, isPartFile, NPM_PROJECT, type Project } from "./project.ts";
 import type { Remote } from "./remote.ts";
 import { whyReviewStops } from "./review.ts";
 import { TemporaryProblem, type Patiently } from "./temporary-problem.ts";
 import { codeBlock, safeTitle } from "./text.ts";
+import { isCommitId } from "./undone.ts";
 import { branchOf } from "./worktrees.ts";
 
 const CHECKS_POLL_MS = 30_000;
@@ -33,6 +36,15 @@ export interface PullRequestOptions {
   gateTimeLimitSeconds: number;
   authorEmail: string;
   clock?: Clock;
+  /** Without it, it is an npm project. */
+  project?: Project;
+}
+
+/** An npm project keeps its own rules. In any other one, only package files of the job and files that the settings name as covered may be merged alone. */
+function mayMergeFile(project: Project, { package: change }: Job, path: string): boolean {
+  const place = change?.kind === "update" ? change.place : undefined;
+  const part = project.parts.find(({ id, folder }) => id === place?.recipe && folder === place.folder);
+  return isCovered(project, path) || (part !== undefined && isPartFile(part, path)) || (project.hasNpm && change !== undefined && place === undefined && PACKAGE_FILE.test(path));
 }
 
 function textFor(summary: string): string {
@@ -57,7 +69,7 @@ export interface ExpectedPlace {
 }
 
 /** Why a pull request is not the one this job may use, or undefined if it is. */
-function strangenessOf(pr: PullRequest, jobId: string, { githubRepo, baseBranch }: ExpectedPlace): string | undefined {
+export function strangenessOf(pr: PullRequest, jobId: string, { githubRepo, baseBranch }: ExpectedPlace): string | undefined {
   const wrong = [
     ...(sameName(pr.baseRepo, githubRepo) ? [] : [`it belongs to ${pr.baseRepo}`]),
     ...(sameName(pr.headRepo, githubRepo) ? [] : [`its branch is in ${pr.headRepo ?? "a deleted repo"}`]),
@@ -88,7 +100,7 @@ export async function readMergeable(read: () => Promise<PullRequest | string>, c
 
 export function createPullRequests(options: PullRequestOptions): PullRequests {
   const { github, remote, changes, waitForGate, readAutoMerge, patiently, githubRepo, baseBranch, limits } = options;
-  const { gateTimeLimitSeconds, authorEmail, clock = systemClock } = options;
+  const { gateTimeLimitSeconds, authorEmail, clock = systemClock, project = NPM_PROJECT } = options;
 
   const parked = (reason: string, pullRequest?: PullRequest): Parked => ({
     status: "parked",
@@ -169,15 +181,17 @@ export function createPullRequests(options: PullRequestOptions): PullRequests {
   };
 
   /** Also used after a crash or when a person merged it, so it only finishes what is left to do. */
-  const finishMerged = async ({ job, commit }: Change, pr: PullRequest): Promise<MergeResult> => {
+  const finishMerged = async ({ job, commit }: Change, pr: PullRequest, wasMerged = false): Promise<MergeResult> => {
     const branch = branchOf(job.id);
     // A branch that moved on holds someone else's work.
     if ((await remote.headOf(branch)) === commit) {
       await remote.deleteBranch(branch);
     }
     const mergeCommit = pr.mergeCommit ?? "unknown";
-    const undo = `To undo it, run "git revert ${mergeCommit}" on an up to date ${baseBranch} and push that, or press Revert on ${pr.url}`;
-    return { status: "merged", mergeCommit, undo };
+    const undo = isCommitId(mergeCommit)
+      ? `To undo it, run "git revert ${mergeCommit}" on an up to date ${baseBranch} and push that, or press Revert on ${pr.url}`
+      : `To undo it, press Revert on ${pr.url}`;
+    return { status: "merged", mergeCommit, undo, ...(wasMerged ? { wasMerged } : {}) };
   };
 
   /** Why the crew may not merge an open pull request, or undefined if it may. The setting is read last. */
@@ -200,14 +214,26 @@ export function createPullRequests(options: PullRequestOptions): PullRequests {
     if (stop !== undefined) {
       return stop;
     }
-    const small = isSmall(await changes.size(baseCommit, commit), limits);
+    // A diff that cannot be read throws here, so it never merges.
+    const size = await changes.size(baseCommit, commit);
     if (!(await readAutoMerge())) {
       return READY;
     }
     if (job.mayMergeAlone !== true) {
       return "a person must merge this kind of change";
     }
-    return small ? undefined : `the change is over the size limit of ${limits.maxMergeFiles} files and ${limits.maxMergeLines} changed lines`;
+    const files = project.hasNpm && project.parts.length === 0 ? [] : await changes.files(baseCommit, commit);
+    const uncovered = files.find(({ path }) => !mayMergeFile(project, job, path));
+    if (uncovered !== undefined) {
+      return `the settings do not say that the tests cover ${uncovered.path}`;
+    }
+    if (isSmall(size, limits)) {
+      return undefined;
+    }
+    const limit = describeLimits(limits);
+    return limit === undefined
+      ? `a file that is not text was changed, so nobody can see what changed in it: ${size.binaryFiles.join(", ")}`
+      : `the change is over the size limit of ${limit}`;
   };
 
   const mergeOnce = async (change: Change, number: number): Promise<MergeResult> => {
@@ -220,7 +246,7 @@ export function createPullRequests(options: PullRequestOptions): PullRequests {
       throw new TemporaryProblem("GitHub does not say yet whether the pull request has a conflict.");
     }
     if (pr.isMerged) {
-      return finishMerged(change, pr);
+      return finishMerged(change, pr, true);
     }
     if (!pr.isOpen) {
       return parked("a person closed the pull request", pr);

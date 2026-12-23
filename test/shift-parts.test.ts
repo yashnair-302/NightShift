@@ -5,6 +5,7 @@ import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { createAgent, type AgentOptions, type AskAgent } from "../src/agent.ts";
 import { createFixer } from "../src/fixer.ts";
 import { HEARTBEAT_MS, startHeartbeat, systemTimer } from "../src/heartbeat.ts";
+import { spokenClock } from "../src/local-time.ts";
 import { useByRole } from "../src/log-story.ts";
 import { createPublicText } from "../src/public-text.ts";
 import { rememberAnswers, rememberForAnHour, withoutAges } from "../src/remembered.ts";
@@ -184,21 +185,67 @@ test("the watch says what is going on now", async () => {
     await watch.log.write(line(changes));
     return watch.doing();
   };
-  expect(watch.doing()).toBe("starting");
-  const waiting = createShiftWatch({ write: async () => {} }, [], () => later(12 * 60_000));
+  expect(watch.doing()).toBe("NightShift has been starting for 0 seconds.");
+  let now = START;
+  const waiting = createShiftWatch({ write: async () => {} }, [], () => now);
   await waiting.log.write(line({ step: "tests", event: "paused", data: { waitsFor: "Docker or the container", since: START.toISOString() } }));
-  expect(waiting.doing()).toBe("paused since 2026-12-21T18:00:00.000Z, for 12 min, until Docker or the container answers again (job job-1, step tests, try 1)");
-  expect(await after({})).toBe("job job-1, step fix, try 1");
-  expect(await after({ event: "paused", data: { until: "later" } })).toBe("paused until later (job job-1, step fix, try 1)");
-  expect(await after({ jobId: "shift", step: "shift", event: "heartbeat" })).toContain("paused until later");
-  expect(await after({ jobId: "shift", step: "shift", event: "waiting", data: { until: "later" } })).toContain("waiting until later");
-  expect(await after({ jobId: "shift", step: "shift", event: "cap" })).toBe("waiting until an unknown time, because the spending cap is reached");
-  expect(await after({ jobId: "shift", step: "shift" })).toBe("between two jobs");
-  expect(await after({ jobId: "scout", step: "scout" })).toBe("scout");
+  now = later(12 * 60_000);
+  expect(waiting.doing()).toBe("NightShift has been waiting until Docker or the container answers again for 12 minutes.");
+  expect(await after({})).toBe('NightShift has been making the change for one piece of work for 0 seconds.');
+  const until = later(HOUR).toISOString();
+  const paused = await after({ event: "paused", detail: "Claude usage limit reached.", data: { until } });
+  expect(paused).toBe(`NightShift has been waiting for 0 seconds, until ${spokenClock(until)}. The AI's usage limit was reached.`);
+  expect(await after({ jobId: "shift", step: "shift", event: "heartbeat" })).toBe(paused);
+  expect(await after({ jobId: "shift", step: "shift", event: "waiting", data: { until: "later" } })).toContain("waiting for new work for 0 seconds, because there is nothing to do.");
+  expect(await after({ jobId: "shift", step: "shift", event: "cap" })).toContain("because its spending limit is reached");
+  expect(await after({ jobId: "shift", step: "shift" })).toContain("choosing what to do next");
+  expect(await after({ jobId: "shift", step: "shift", event: "finished", detail: "2 jobs ran, 0 merged" })).toContain("writing the report");
+  expect(await after({ jobId: "scout", step: "scout" })).toContain("looking for problems in the code that it can solve");
+});
+
+test("the watch says for how long a step goes on, also after a pause in it", async () => {
+  let now = START;
+  const watch = createShiftWatch({ write: async () => {} }, [], () => now);
+  const doing = () => watch.doing((id) => (id === "job-1" ? "Update a from 1.0.0 to 1.1.0" : undefined));
+  await watch.log.write(line({ attempt: 2 }));
+  now = later(4 * 60_000);
+  await watch.log.write(line({ attempt: 2, event: "asked" }));
+  expect(doing()).toBe('NightShift has been making the change for "Update a from 1.0.0 to 1.1.0" (second try) for 4 minutes.');
+  await watch.log.write(line({ attempt: 2, event: "paused", detail: "Claude usage limit reached." }));
+  now = later(7 * 60_000);
+  expect(doing()).toContain("NightShift has been waiting for 3 minutes.");
+  await watch.log.write(line({ attempt: 2, event: "resumed" }));
+  expect(doing()).toContain("for 7 minutes.");
+  await watch.log.write(line({ step: "tests" }));
+  expect(doing()).toContain("testing the change for");
+  expect(doing()).toContain("for 0 seconds.");
 });
 
 describe("the heartbeat", () => {
-  test("beats every 10 minutes, also after a failed beat, and stops", async () => {
+  test("does not start a second beat while the first one is still written, and waits for it at the end", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
+    let started = 0;
+    let finish = (): void => {};
+    const stop = startHeartbeat(() => {
+      started += 1;
+      return new Promise((resolve) => { finish = resolve; });
+    }, systemTimer);
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS * 5);
+    expect(started).toBe(1);
+    finish();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS);
+    expect(started).toBe(2);
+    let hasStopped = false;
+    const stopping = stop().then(() => { hasStopped = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hasStopped).toBe(false);
+    finish();
+    await stopping;
+  });
+
+  test("beats every minute, also after a failed beat, and stops", async () => {
+    expect(HEARTBEAT_MS).toBe(60_000);
     vi.useFakeTimers();
     onTestFinished(() => void vi.useRealTimers());
     let beats = 0;

@@ -1,7 +1,8 @@
-import { isSmall, type ChangeReader, type ChangeSize, type FileChange, type SizeLimits } from "./diff.ts";
+import { describeLimits, isSmall, type ChangeReader, type ChangeSize, type FileChange, type SizeLimits } from "./diff.ts";
 import { describeIssue } from "./gate.ts";
 import type { FirstFailure, Job, NewIssues, PackageUpdate, ReplacedPull } from "./job.ts";
 import type { Change, Summaries } from "./ports.ts";
+import { spokenDay } from "./local-time.ts";
 import { describeReview, reviewOf } from "./review.ts";
 import { plainLine } from "./text.ts";
 
@@ -89,6 +90,14 @@ function describePackage(change: Job["package"]): string[] {
       made,
     ];
   }
+  if (change.place !== undefined) {
+    const { tool, folder } = change.place;
+    return [
+      `Package: ${describeUpdate(change)}`,
+      `Known vulnerability fixed: not checked for ${plainLine(tool)}`,
+      `${plainLine(tool)} changed the package files${folder === "" ? "" : ` in ${plainLine(folder)}`} in the container; Tirion changed only code that the update needs.`,
+    ];
+  }
   const { vulnerability } = change;
   const advisories = vulnerability?.advisories.map((advisory) => `, ${plainLine(advisory)}`).join("") ?? "";
   return [
@@ -105,12 +114,24 @@ function describeReplaced({ number, url, because }: ReplacedPull): string {
     : `${start} was outdated, because there is a newer version now. The work was done again from the latest base commit.`;
 }
 
-function describeJob({ id, title, file, rule, issues = [], package: change, replaces, approved }: Job): string[] {
+/** Where this work comes from, if a person had something to do with it before. */
+function describeEarlier({ approved, undone }: Job): string[] {
+  if (approved?.solution.kind === "again") {
+    return [`This change was made before, and a person undid it on ${spokenDay(approved.solution.at)}. A person then asked for it again, so a person must merge it.`];
+  }
+  return [
+    ...(approved === undefined ? [] : ["A person approved a solution for this work, which had failed before. This pull request was made from it."]),
+    ...(undone === undefined ? [] : [`An earlier version of this update, ${plainLine(undone.version)}, was undone by a person on ${spokenDay(undone.at)}.`]),
+  ];
+}
+
+function describeJob(job: Job): string[] {
+  const { id, title, file, rule, issues = [], package: change, replaces } = job;
   const left = issues.length - MOST_ISSUES;
   return [
     `Job: ${plainLine(title)} (${id})`,
     ...(replaces === undefined ? [] : [describeReplaced(replaces)]),
-    ...(approved === undefined ? [] : ["A person approved a solution for this work, which had failed before. This pull request was made from it."]),
+    ...describeEarlier(job),
     ...describePackage(change),
     ...(file === undefined ? [] : [`File: ${plainLine(file)}`]),
     ...(rule === undefined ? [] : [`Rule: ${plainLine(rule)}`]),
@@ -122,9 +143,12 @@ function describeJob({ id, title, file, rule, issues = [], package: change, repl
 
 function describeSize(size: ChangeSize, limits: SizeLimits): string {
   const { files, added, removed } = size;
-  const limit = `the limit of ${count(limits.maxMergeFiles, "file")} and ${count(limits.maxMergeLines, "changed line")}`;
-  const verdict = isSmall(size, limits) ? `Small: within ${limit}.` : `Large: over ${limit}, or not a text file.`;
-  return `Size: ${count(files, "file")}, ${count(removed, "line")} removed, ${count(added, "line")} added. ${verdict}`;
+  const start = `Size: ${count(files, "file")}, ${count(removed, "line")} removed, ${count(added, "line")} added.`;
+  const limit = describeLimits(limits);
+  if (limit === undefined) {
+    return size.binaryFiles.length === 0 ? start : `${start} A file that is not text was changed, so a person must look.`;
+  }
+  return `${start} ${isSmall(size, limits) ? `Small: within the limit of ${limit}.` : `Large: over the limit of ${limit}, or not a text file.`}`;
 }
 
 function describeSkeptic(change: Change): string {

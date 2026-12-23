@@ -28,6 +28,8 @@ export interface FakeGitHub {
   origin: string;
   login: string;
   repo: { full_name: string; archived: boolean; default_branch: string; permissions: { push: boolean } };
+  /** Its languages and their bytes; TypeScript alone by default. */
+  languages?: Record<string, number>;
   pulls: FakePull[];
   /** The other checks at each reading; the last entry stays. */
   checkRuns: Record<string, unknown>[][];
@@ -152,11 +154,20 @@ async function answer(method: string, address: string, stdin: string): Promise<u
   if (route === inRepo) {
     return state.repo;
   }
+  if (route === `${inRepo}/languages`) {
+    return state.languages ?? { TypeScript: 1_000 };
+  }
   if (route === `${inRepo}/pulls`) {
     if (method === "POST") {
       return open(JSON.parse(stdin) as Parameters<typeof open>[0]);
     }
-    const branch = new URLSearchParams(query).get("head")?.split(":")[1];
+    const wanted = new URLSearchParams(query);
+    const branch = wanted.get("head")?.split(":")[1];
+    if (branch === undefined && wanted.get("state") === "all") {
+      const [size, page] = [Number(wanted.get("per_page")), Number(wanted.get("page"))];
+      // As GitHub does, the list never says whether there is a conflict.
+      return state.pulls.toSorted((one, other) => other.number - one.number).slice(size * (page - 1), size * page).map((pull) => ({ ...withHead(pull), mergeable: undefined }));
+    }
     return state.pulls.filter((pull) => (branch === undefined ? pull.state === "open" : pull.head.ref === branch)).map(withHead);
   }
   if (route.startsWith(`${inRepo}/pulls/`) && route.endsWith("/files")) {

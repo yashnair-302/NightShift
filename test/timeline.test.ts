@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, expect, test } from "vitest";
 import { escapeHtml } from "../src/html.ts";
 import { initialState, PERSON_DECIDES, type JobState } from "../src/job.ts";
-import { localClock, localDate } from "../src/local-time.ts";
+import { localClock, localDate, spokenClock } from "../src/local-time.ts";
 import { writeDashboard, writeReport } from "../src/night-report.ts";
 import { describeChange, recommendation } from "../src/sentences.ts";
 import type { StepLogEntry } from "../src/step-log.ts";
@@ -186,7 +186,7 @@ test("a pause and a gap have a time, a length and a meaning", async () => {
   const { entries } = await build({ lines: [
     [0, {}], line(1, "debt-a", "fix", "paused", { detail: "Tirion exited with code 75: Claude usage limit reached." }), line(6, "debt-a", "fix", "resumed"), [40, { event: "heartbeat" }],
   ] });
-  expect(entries[0]).toContain(`${clock(1)} to ${clock(6)}, 5 min</p><h3>Pause</h3><p>The AI&#39;s usage limit was reached. NightShift waited, and a wait does not use up a try.</p>`);
+  expect(entries[0]).toContain(`${clock(1)} to ${clock(6)}, 5 min</p><h3>Pause</h3><p>The AI usage limit was reached. NightShift waited from ${spokenClock(at(1).toISOString())} to ${spokenClock(at(6).toISOString())} and then went on with the same job. A wait does not use up a try.</p>`);
   expect(entries[1]).toContain(`${clock(6)} to ${clock(40)}, 34 min</p><h3>No sign of life</h3><p>NightShift noted nothing in this time.`);
 });
 

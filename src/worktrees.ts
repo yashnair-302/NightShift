@@ -6,6 +6,7 @@ import { createGit, type Git } from "./git.ts";
 import { assertJobId, type Job } from "./job.ts";
 import { exists, isInside, isSamePath, unlessMissing } from "./paths.ts";
 import type { Worktrees } from "./ports.ts";
+import type { Project } from "./project.ts";
 
 export interface WorktreeOptions {
   targetRepo: string;
@@ -18,6 +19,8 @@ export interface WorktreeOptions {
   /** The author and committer of every commit. */
   authorName: string;
   authorEmail: string;
+  /** Without it, only the package files of npm are known. */
+  project?: Project;
 }
 
 export type CommitResult =
@@ -125,7 +128,7 @@ async function removeStaleLocks(gitDir: string, branch: string): Promise<void> {
   await Promise.all(locks.map((lock) => rm(lock, { force: true })));
 }
 
-type Author = Pick<WorktreeOptions, "authorName" | "authorEmail">;
+type Author = Pick<WorktreeOptions, "authorName" | "authorEmail" | "project">;
 
 function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: string, author: Author): JobWorktree {
   // The .git file in the worktree can be edited by whoever works there, so git is never asked to read it.
@@ -185,7 +188,7 @@ function openWorktree(git: Git, { path: worktree, branch }: Place, gitDir: strin
       if (files.length === 0) {
         return rejected("no files were changed");
       }
-      const forbidden = await forbiddenChange(run, parent, tree, changes, job);
+      const forbidden = await forbiddenChange(run, parent, tree, changes, job, author.project);
       if (forbidden !== undefined) {
         return rejected(forbidden, files);
       }

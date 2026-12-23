@@ -15,15 +15,20 @@ export interface StateLock {
 
 export type LockState = (stateFolder: string) => Promise<StateLock>;
 
-/**
- * The name of the lock, made from the folder's real path. Windows removes a named pipe with its process, and Linux an
- * abstract socket, which starts with a zero byte. Other systems have neither, so there the socket is a file.
- */
-export async function lockAddress(stateFolder: string, platform: NodeJS.Platform = process.platform): Promise<string> {
+/** The name for everything that belongs to one state folder, made from the folder's real path. */
+export async function lockName(stateFolder: string, platform: NodeJS.Platform = process.platform): Promise<string> {
   const real = await realLocation(stateFolder);
   // Windows sees no difference between capital and small letters.
   const hash = createHash("sha256").update(platform === "win32" ? real.toLowerCase() : real).digest("hex").slice(0, NAME_LENGTH);
-  const name = `nightshift-${hash}`;
+  return `nightshift-${hash}`;
+}
+
+/**
+ * Windows removes a named pipe with its process, and Linux an abstract socket, which starts with a zero byte. Other systems
+ * have neither, so there the socket is a file. `use` tells a second lock of the same folder from the first one.
+ */
+export async function lockAddress(stateFolder: string, platform: NodeJS.Platform = process.platform, use = ""): Promise<string> {
+  const name = `${await lockName(stateFolder, platform)}${use}`;
   if (platform === "win32") {
     return `\\\\.\\pipe\\${name}`;
   }
@@ -64,21 +69,42 @@ async function isLeftover(address: string): Promise<boolean> {
   }
 }
 
-/** Lets only one process at a time work with a state folder. It writes nothing in there, and nothing is left to clean up. */
-export const lockState: LockState = async (stateFolder) => {
-  const address = await lockAddress(stateFolder);
+/** Undefined if another process holds the lock at this address. */
+async function take(address: string): Promise<StateLock | undefined> {
   let server = await listen(address);
   if (server === undefined && address.startsWith("/") && (await isLeftover(address))) {
     await rm(address, { force: true });
     server = await listen(address);
   }
-  if (server === undefined) {
-    throw new SetupError(`Another NightShift run already works with ${stateFolder}. Only one shift or single job may do so at a time, so this one ends without changing anything. Wait until the other one ends, or stop it.`);
-  }
   const held = server;
-  return {
+  return held && {
     release: () => new Promise((resolve) => {
       held.close(() => resolve());
     }),
   };
+}
+
+/** Lets only one process at a time work with a state folder. It writes nothing in there, and nothing is left to clean up. */
+export const lockState: LockState = async (stateFolder) => {
+  const lock = await take(await lockAddress(stateFolder));
+  if (lock === undefined) {
+    throw new SetupError(`Another NightShift run already works with ${stateFolder}. Only one shift or single job may do so at a time, so this one ends without changing anything. Wait until the other one ends, or stop it.`);
+  }
+  return lock;
 };
+
+/** Lets only one guard at a time look after a state folder. It does not get in the way of a shift. */
+export const lockGuard = async (stateFolder: string): Promise<StateLock | undefined> => take(await lockAddress(stateFolder, process.platform, "-guard"));
+
+/** Whether a process holds the state folder. It only knocks and never takes the lock, so no start is refused because of it. */
+export async function isStateLocked(stateFolder: string): Promise<boolean> {
+  const socket = connect(await lockAddress(stateFolder));
+  try {
+    await once(socket, "connect");
+    return true;
+  } catch (error) {
+    return codeOf(error) !== "ENOENT" && codeOf(error) !== "ECONNREFUSED";
+  } finally {
+    socket.destroy();
+  }
+}

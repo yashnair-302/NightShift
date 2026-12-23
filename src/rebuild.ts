@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import { readText, writeFileAtomic } from "./atomic-file.ts";
 import type { CheckpointStore, DamagedJob, JobRecord } from "./checkpoint-store.ts";
 import type { Clock } from "./clock.ts";
-import { levelOf, type DependencyScoutResult } from "./dependency-scout.ts";
+import type { DependencyScoutResult } from "./dependency-scout.ts";
 import { GitHubRefusal, type GitHub, type PullRequest } from "./github.ts";
 import { formGroups, groupJob, isDecided, isRejectedTwice, isSmallUpdate, versionsOf } from "./groups.ts";
-import type { ApprovedPlan, Approvals } from "./approvals.ts";
-import { assertJobId, isGroup, isPair, updatesOf, type EarlierTry, type Job, type JobState, type ReplacedPull } from "./job.ts";
-import { readMergeable, readOwn, type ExpectedPlace } from "./pull-requests.ts";
+import type { ApprovedPlan, Approvals, UndoneWork } from "./approvals.ts";
+import { assertJobId, isGroup, isPair, packageKey, updatesOf, type EarlierTry, type Job, type JobState, type PackageUpdate, type ReplacedPull } from "./job.ts";
+import { createPullList, type ListingGitHub, type PullList } from "./pull-list.ts";
+import { readMergeable, readOwn, strangenessOf, type ExpectedPlace } from "./pull-requests.ts";
+import { stepOf } from "./recipe-reader.ts";
 import type { ScoutResult } from "./scout.ts";
 import { SetupError } from "./setup-error.ts";
 import { endsWork } from "./shift-over.ts";
@@ -23,6 +25,7 @@ const HASH_LENGTH = 8;
 const HINT_START = 500;
 const HINT_END = 1_000;
 const CLOSED_BY_PERSON = "a person closed its pull request, and a closed one stays closed";
+const UNDONE_BY_PERSON = "a person undid this change, so it is only made again after a clear yes";
 const LOGGED = { jobId: "rebuild", step: "rebuild", attempt: 1 } as const;
 
 /** What the scouts found for one base commit. Undefined means that a scout has no result for it yet. */
@@ -87,7 +90,7 @@ export interface Rebuilds {
 
 export interface RebuildOptions {
   checkpoints: Pick<CheckpointStore, "list" | "damaged">;
-  github: Pick<GitHub, "read" | "comments" | "comment" | "close">;
+  github: Pick<GitHub, "read" | "comments" | "comment" | "close"> & ListingGitHub;
   place: ExpectedPlace;
   patiently: Patiently;
   clock: Clock;
@@ -103,7 +106,7 @@ export interface RebuildOptions {
   /** The jobs of the queue, which still names the packages of a group whose own saved state cannot be read. */
   queuedJobs?: () => Promise<Job[]>;
   /** The solutions that a person approved for work that failed. */
-  approvals?: Pick<Approvals, "plan" | "remake">;
+  approvals?: Pick<Approvals, "plan" | "remake"> & Partial<Pick<Approvals, "undone">>;
 }
 
 /** What GitHub said about a pull request when this base commit was new. */
@@ -172,7 +175,7 @@ export function isSameWork(one: Job, other: Job, exactly: boolean): boolean {
   }
   const [updates, otherUpdates] = [updatesOf(one), updatesOf(other)];
   if (updates.length > 0 && otherUpdates.length > 0) {
-    return updates.some(({ name, to }) => otherUpdates.some((update) => update.name === name && (!exactly || update.to === to)));
+    return updates.some((mine) => otherUpdates.some((update) => packageKey(update) === packageKey(mine) && (!exactly || update.to === mine.to)));
   }
   return change.kind === otherChange.kind && (!exactly || JSON.stringify(change) === JSON.stringify(otherChange));
 }
@@ -183,7 +186,11 @@ const membersIn = (group: Job, jobs: readonly Job[]): Job[] =>
 
 /** Whether a job updates a package of the other one to a newer version. */
 export const isNewer = (job: Job, old: Job): boolean =>
-  updatesOf(job).some(({ name, to }) => updatesOf(old).some((update) => update.name === name && levelOf(update.to, to) !== undefined));
+  updatesOf(job).some((mine) => updatesOf(old).some((update) => packageKey(update) === packageKey(mine) && stepOf(update.to, mine.to) !== undefined));
+
+/** Whether nothing is known now about any package of the place that an update is about. */
+const isInPlace = ({ isWholePlace, place }: DependencyScoutResult["skipped"][number], update: PackageUpdate): boolean =>
+  isWholePlace === true && update.place !== undefined && packageKey({ name: "", place: update.place }) === packageKey({ name: "", ...(place === undefined ? {} : { place }) });
 
 /** The scouts' new job for the same work, that it is done already, why there is none, or that nobody knows yet. */
 function findAgain(job: Job, { debt, deps }: Found): Job | "fixed" | "unknown" | { why: string } {
@@ -193,8 +200,8 @@ function findAgain(job: Job, { debt, deps }: Found): Job | "fixed" | "unknown" |
     if (deps === undefined) {
       return "unknown";
     }
-    const names = change.kind === "update" ? [change.name] : change.packages.map(({ name }) => name);
-    const skipped = deps.skipped.find(({ name }) => names.includes(name));
+    const names = change.kind === "update" ? [packageKey(change)] : change.packages.map(({ name }) => name);
+    const skipped = deps.skipped.find((one) => names.includes(packageKey(one)) || (change.kind === "update" && isInPlace(one, change)));
     const members = isGroup(job) ? membersIn(job, deps.jobs) : [];
     if (members.length > 0) {
       return groupJob(members);
@@ -209,6 +216,25 @@ function findAgain(job: Job, { debt, deps }: Found): Job | "fixed" | "unknown" |
   }
   const skipped = debt.skipped.find((one) => one.file === file && one.rule === rule);
   return [...debt.jobs, ...debt.risky].find(same) ?? (skipped === undefined ? "fixed" : { why: `the debt scout skipped it: ${skipped.reason}` });
+}
+
+/** The scouts' jobs without the work that a person undid, and with a note on each newer version of such work. */
+function leaveOutUndone({ debt, deps }: Found, undone: readonly UndoneWork[]): { found: Found; blocked: Job[]; marked: Job[] } {
+  const isBlocked = (job: Job): boolean => undone.some((one) => isSameWork(one.job, job, true));
+  const note = (job: Job): Job => {
+    const old = undone.find((one) => isNewer(job, one.job));
+    const version = updatesOf(old?.job ?? {}).find((one) => updatesOf(job).some((update) => packageKey(update) === packageKey(one)))?.to;
+    return old === undefined || version === undefined ? job : { ...job, undone: { at: old.at, version } };
+  };
+  const jobs = (deps?.jobs ?? []).filter((job) => !isBlocked(job)).map(note);
+  return {
+    found: {
+      debt: debt && { ...debt, jobs: debt.jobs.filter((job) => !isBlocked(job)), risky: debt.risky.filter((job) => !isBlocked(job)) },
+      deps: deps && { ...deps, jobs },
+    },
+    blocked: [...(debt?.jobs ?? []), ...(debt?.risky ?? []), ...(deps?.jobs ?? [])].filter(isBlocked),
+    marked: jobs.filter((job) => job.undone !== undefined),
+  };
 }
 
 export function chainsOf(records: readonly JobRecord[]): Chain[] {
@@ -321,6 +347,8 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
     pulls: Map<number, Standing>;
     /** Their conflict or their work is not known yet, so the next scan looks again. */
     undecided: Job[];
+    /** Which pull requests are merged or closed already, so that only the open ones are asked about one by one. */
+    list: PullList;
   }
   let latest: Look | undefined;
   const told = new Map<number | string, string>();
@@ -429,7 +457,8 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
     if (state === undefined || state.outcome === "merged") {
       return;
     }
-    const pr = await readWithConflict(state);
+    const closed = await look.list.findClosed(state.prNumber);
+    const pr = closed === undefined ? await readWithConflict(state) : strangenessOf(closed, state.job.id, place) ?? closed;
     if (typeof pr === "string") {
       return;
     }
@@ -445,7 +474,7 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
   };
 
   const lookAtAll = async (base: string, found: Found, records: readonly JobRecord[], chains: readonly Chain[]): Promise<Look> => {
-    const look: Look = { base, jobs: [], pulls: new Map(), undecided: [] };
+    const look: Look = { base, jobs: [], pulls: new Map(), undecided: [], list: createPullList(github) };
     const newestOf = (chain: Chain): number => publishedIn(chain).at(-1)?.prNumber ?? 0;
     // Of two pull requests for the same work, the newer one is rebuilt.
     for (const chain of chains.toSorted((one, other) => newestOf(other) - newestOf(one))) {
@@ -714,6 +743,11 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
       const found = await approvals?.plan(look.base);
       const hasTwin = (job: Job): boolean => {
         const chain = chains.find((one) => one.some((record) => record.job.id === job.repeats?.jobId));
+        if (job.approved?.solution.kind === "again") {
+          // The merged job that did this work before is no twin, because a person undid it.
+          return [...look.jobs, ...records.filter(({ checkpoint }) => finalStateOf(checkpoint) === undefined).map((record) => record.job)]
+            .some((one) => one.id !== job.id && isSameWork(one, job, true));
+        }
         return chain === undefined || findTwin(job, chain, records, look.jobs) !== undefined;
       };
       plan.jobs.push(...(found?.jobs ?? []).filter((job) => !hasTwin(job)));
@@ -895,7 +929,10 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
   };
 
   return {
-    async plan(base, found) {
+    async plan(base, given) {
+      // Without this answer nothing may be planned, because a change that a person undid could be made again.
+      const undone = (await approvals?.undone?.(base)) ?? [];
+      const { found, blocked, marked } = leaveOutUndone(given, undone);
       const { split } = await readNotes(file);
       const damaged = await checkpoints.damaged();
       const all = chainsOf(await checkpoints.list());
@@ -925,7 +962,13 @@ export function createRebuilds(options: RebuildOptions): Rebuilds {
         jobs.push(...groups);
         again.push(...groups);
       }
-      return { jobs, covered: new Set(scouted.filter(isCovered).map(({ id }) => id)), neverAgain: repeats.neverAgain };
+      const covered = new Set([...blocked, ...scouted.filter(isCovered)].map(({ id }) => id));
+      // The scouts' own jobs do not know that a person undid an earlier version, so these take their place.
+      const noted = marked.filter(({ id }) => !covered.has(id) && !jobs.some((job) => job.id === id));
+      return {
+        jobs: [...jobs, ...noted], covered: new Set([...covered, ...noted.map(({ id }) => id)]),
+        neverAgain: [...repeats.neverAgain, ...blocked.map(({ id, title }) => ({ id, title, why: UNDONE_BY_PERSON }))],
+      };
     },
 
     async settle() {

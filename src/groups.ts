@@ -46,9 +46,9 @@ export function groupJob(members: readonly Job[]): Job {
   };
 }
 
-/** A patch or minor update that the dependency scout called safe and that fixes no known vulnerability. */
+/** A patch or minor update of npm that the dependency scout called safe and that fixes no known vulnerability. Other tools make one update at a time. */
 export const isSmallUpdate = ({ package: change, mayMergeAlone }: Job): boolean =>
-  change?.kind === "update" && change.level !== "major" && change.vulnerability === null && mayMergeAlone === true;
+  change?.kind === "update" && change.place === undefined && change.level !== "major" && change.vulnerability === null && mayMergeAlone === true;
 
 /** Groups of at most 8 packages. A rest of fewer than 3 stays as it is, each with a job of its own. */
 export function formGroups(jobs: readonly Job[]): Job[] {

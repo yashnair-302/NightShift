@@ -3,6 +3,7 @@ import path from "node:path";
 import { createGit } from "./git.ts";
 import { cleanJob, isPackageChange, type Job } from "./job.ts";
 import { isInside, isSamePath, realLocation, unlessMissing } from "./paths.ts";
+import { possibleNames, problemsInRecipes, recipesWith, type Recipe } from "./recipes.ts";
 import { SetupError } from "./setup-error.ts";
 
 export interface Settings {
@@ -35,7 +36,7 @@ export interface Settings {
   containerName: string;
   /** Where the target and its installed packages are inside the container. */
   containerProjectFolder: string;
-  /** Each command is a list of arguments. They run at the same time. */
+  /** Each command is a list of arguments. They run at the same time. Empty if the recipes say how to test. */
   testCommands: string[][];
   testTimeLimitSeconds: number;
   /** How long one npm install in the container may take. */
@@ -46,15 +47,19 @@ export interface Settings {
   flakyCheckSeconds: number;
   /** Once the models of one shift cost this much, no new job starts. An estimate at list prices, in US dollars. */
   maxShiftUsd: number;
-  /** The largest change that may merge by itself. Lines are the added and the removed ones together. */
-  maxMergeFiles: number;
-  maxMergeLines: number;
+  /** The largest change that may merge by itself, or null for no limit. Lines are the added and the removed ones together. */
+  maxMergeFiles: number | null;
+  maxMergeLines: number | null;
   /** While this is false, the crew never merges anything. */
   autoMerge: boolean;
   /** Whether each shift opens one issue with its report in the fork. A file without it means false. */
   reportIssue: boolean;
   /** Whether small, safe updates share one pull request. A file without it means false. */
   groupSmallUpdates: boolean;
+  /** Used instead of GitHub's answer. Empty means that GitHub is asked. */
+  languages: string[];
+  /** What differs from the built-in recipes, and recipes for other languages. */
+  recipes: Record<string, Partial<Recipe>>;
 }
 
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -106,9 +111,14 @@ const commands: Check = (value) =>
     : 'must be a list of commands, each a list of arguments such as ["npx", "tsc"]';
 const wholeNumber: Check = (value) =>
   Number.isSafeInteger(value) && (value as number) >= 1 ? undefined : "must be a whole number of at least 1";
+const wholeNumberOrNone: Check = (value) =>
+  value === null || wholeNumber(value) === undefined ? undefined : "must be a whole number of at least 1, or null for no limit";
 const amount: Check = (value) =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? undefined : "must be a number of US dollars above 0";
 const yesOrNo: Check = (value) => (typeof value === "boolean" ? undefined : "must be true or false");
+
+const names: Check = (value) =>
+  Array.isArray(value) && value.every((name) => typeof name === "string" && name !== "") ? undefined : 'must be a list of names such as ["python", "typescript"]';
 
 const CHECKS: Record<keyof Settings, Check> = {
   targetRepo: absolutePath,
@@ -139,20 +149,40 @@ const CHECKS: Record<keyof Settings, Check> = {
   idleWaitSeconds: seconds,
   flakyCheckSeconds: secondsOrOff,
   maxShiftUsd: amount,
-  maxMergeFiles: wholeNumber,
-  maxMergeLines: wholeNumber,
+  maxMergeFiles: wholeNumberOrNone,
+  maxMergeLines: wholeNumberOrNone,
   autoMerge: yesOrNo,
   reportIssue: yesOrNo,
   groupSmallUpdates: yesOrNo,
+  languages: names,
+  // Each problem in them is told on its own.
+  recipes: () => undefined,
 };
+
+/** What a file may leave out: settings that came later, and those that only an npm project needs. */
+const DEFAULTS = { reportIssue: false, groupSmallUpdates: false, languages: [], recipes: {}, testCommands: [], containerProjectFolder: "" };
 
 function problemsInFields(values: Record<string, unknown>): string[] {
   const unknown = Object.keys(values).filter((name) => !Object.hasOwn(CHECKS, name));
   const wrong = Object.entries(CHECKS).flatMap(([name, check]) => {
-    const problem = values[name] === undefined ? "is missing" : check(values[name]);
+    if (values[name] === undefined) {
+      return Object.hasOwn(DEFAULTS, name) ? [] : [`"${name}" is missing`];
+    }
+    const problem = check(values[name]);
     return problem === undefined ? [] : [`"${name}" ${problem}`];
   });
-  return [...wrong, ...unknown.map((name) => `"${name}" is not a setting`)];
+  return [...wrong, ...problemsInLanguages(values), ...unknown.map((name) => `"${name}" is not a setting`)];
+}
+
+/** Wrong recipes, and names of languages that no recipe knows. */
+function problemsInLanguages({ languages = [], recipes = {} }: Record<string, unknown>): string[] {
+  const wrong = problemsInRecipes(recipes);
+  if (wrong.length > 0 || names(languages) !== undefined) {
+    return wrong;
+  }
+  const possible = possibleNames(recipesWith(recipes as Settings["recipes"]));
+  return (languages as string[]).filter((name) => !possible.includes(name.toLowerCase()))
+    .map((name) => `"languages" has ${JSON.stringify(name)}, which NightShift does not know. Possible names: ${possible.join(", ")}`);
 }
 
 async function gitProblem({ gitExecutable }: Settings): Promise<string | undefined> {
@@ -229,10 +259,9 @@ function refuse(file: string, problems: readonly string[]): void {
 
 /** Reads and checks the settings, and reports every problem it finds at once. */
 export async function loadSettings(file: string): Promise<Settings> {
-  // Settings files from before these settings existed stay good.
-  const values = { reportIssue: false, groupSmallUpdates: false, ...(await readObject(file)) };
+  const values = await readObject(file);
   refuse(file, problemsInFields(values));
-  const settings = values as unknown as Settings;
+  const settings = { ...DEFAULTS, ...values } as unknown as Settings;
   const gitTrouble = await gitProblem(settings);
   const problems = await Promise.all([
     gitTrouble,

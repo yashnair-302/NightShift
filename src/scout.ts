@@ -5,6 +5,7 @@ import type { AskAgent } from "./agent.ts";
 import { writeFileAtomic } from "./atomic-file.ts";
 import { findForbiddenChange } from "./change-policy.ts";
 import { assertJobId, type Job } from "./job.ts";
+import { isCovered, NPM_PROJECT, type Project } from "./project.ts";
 import { SetupError } from "./setup-error.ts";
 import type { SonarClient, SonarIssue } from "./sonar.ts";
 import type { StepLog } from "./step-log.ts";
@@ -13,7 +14,6 @@ import { questionAfter } from "./usable-answer.ts";
 
 const ID_PREFIX = "debt-";
 const HASH_LENGTH = 16;
-const TESTED_FILE = /\.[cm]?[jt]sx?$/i;
 const URGENT_TYPES = new Set(["BUG", "VULNERABILITY"]);
 const ANSWER_TRIES = 2;
 const LONGEST_REASON = 300;
@@ -109,7 +109,7 @@ function rank(type: string): number {
 }
 
 /** Why no job can be made for this file, or undefined if one can. */
-async function whyDropped({ file }: Candidate, files: Base["files"]): Promise<string | undefined> {
+async function whyDropped({ file }: Candidate, files: Base["files"], project?: Project): Promise<string | undefined> {
   if (file === null) {
     return "the issue is about the whole project, not a file";
   }
@@ -117,7 +117,7 @@ async function whyDropped({ file }: Candidate, files: Base["files"]): Promise<st
   if (mode === undefined) {
     return "the file is not in the base branch";
   }
-  const forbidden = await findForbiddenChange([{ path: file, mode }], async () => "");
+  const forbidden = await findForbiddenChange([{ path: file, mode }], async () => "", { project });
   return forbidden === undefined ? undefined : `the fixer may not change this file (${forbidden})`;
 }
 
@@ -126,7 +126,7 @@ function describeIssue({ line, message }: SonarIssue): string {
   return `- ${place}: ${JSON.stringify(message)}`;
 }
 
-export function jobFrom({ id, file, rule, type, issues }: Candidate): Job {
+export function jobFrom({ id, file, rule, type, issues }: Candidate, project: Project = NPM_PROJECT): Job {
   return {
     id,
     title: `Fix ${rule} in ${file}`,
@@ -143,7 +143,7 @@ export function jobFrom({ id, file, rule, type, issues }: Candidate): Job {
       "Make the smallest change that fixes these issues, and keep the behaviour the same.",
       "Do not add NOSONAR, do not disable or delete tests, and do not edit scan settings.",
     ].join("\n"),
-    mayMergeAlone: TESTED_FILE.test(file ?? ""),
+    mayMergeAlone: file !== null && isCovered(project, file),
     ...(file === null ? {} : { file }),
     rule,
     issues: issues.map(({ line, message }) => ({ line, message })),
@@ -152,8 +152,8 @@ export function jobFrom({ id, file, rule, type, issues }: Candidate): Job {
 }
 
 /** The same job, but a person must merge it, because the agent thought it risky. */
-function riskyJobFrom(candidate: Candidate, reason: string): Job {
-  const job = jobFrom(candidate);
+function riskyJobFrom(candidate: Candidate, reason: string, project?: Project): Job {
+  const job = jobFrom(candidate, project);
   const note = `\n\nThe debt scout, an AI model, thought this fix risky (${JSON.stringify(reason)}), so a person will review it. Keep the change as small as you can.`;
   return { ...job, instructions: `${job.instructions}${note}`, mayMergeAlone: false, risky: true };
 }
@@ -212,6 +212,8 @@ export interface ScoutOptions {
   base: Base;
   ask: AskAgent;
   log: StepLog;
+  /** Without it, it is an npm project. */
+  project?: Project;
 }
 
 /** The issues of a scan of exactly the base commit, because the line numbers are wrong for any other. */
@@ -229,7 +231,7 @@ async function readIssues(sonar: SonarClient, base: Base): Promise<SonarIssue[]>
 }
 
 /** Turns the open issues into jobs. Code finds and orders them; the agent can only leave some out. */
-export async function scout({ sonar, base, ask, log }: ScoutOptions): Promise<ScoutResult> {
+export async function scout({ sonar, base, ask, log, project }: ScoutOptions): Promise<ScoutResult> {
   await log.write({ ...LOGGED, attempt: 1, event: "started" });
   const skipped: Skipped[] = [];
   const skip = ({ id, file, rule }: Candidate, reason: string): void => {
@@ -238,7 +240,7 @@ export async function scout({ sonar, base, ask, log }: ScoutOptions): Promise<Sc
 
   const candidates: Candidate[] = [];
   for (const candidate of groupIssues(await readIssues(sonar, base))) {
-    const reason = await whyDropped(candidate, base.files);
+    const reason = await whyDropped(candidate, base.files, project);
     if (reason === undefined) {
       candidates.push(candidate);
     } else {
@@ -252,11 +254,11 @@ export async function scout({ sonar, base, ask, log }: ScoutOptions): Promise<Sc
   for (const candidate of candidates) {
     const decision = decisions.get(candidate.id);
     if (decision?.keep) {
-      jobs.push(jobFrom(candidate));
+      jobs.push(jobFrom(candidate, project));
     } else {
       const reason = decision === undefined ? "the agent did not mention it" : `the agent: ${decision.reason}`;
       skip(candidate, reason);
-      risky.push(riskyJobFrom(candidate, reason));
+      risky.push(riskyJobFrom(candidate, reason, project));
     }
   }
   const known = new Set(candidates.map(({ id }) => id));

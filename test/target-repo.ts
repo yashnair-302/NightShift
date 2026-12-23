@@ -79,6 +79,8 @@ export function settingsFor(target: { repo: string; worktreesFolder: string }): 
     autoMerge: true,
     reportIssue: false,
     groupSmallUpdates: false,
+    languages: [],
+    recipes: {},
   };
 }
 

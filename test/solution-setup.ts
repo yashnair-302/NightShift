@@ -62,6 +62,8 @@ export interface World {
   isGitHubAway: boolean;
   isNpmAway: boolean;
   asked: string[];
+  /** The commits of the base branch that undo another one. */
+  reverts: { commit: string; at: string; undoes: string; isOpposite?: boolean }[];
 }
 
 export const ISSUE: SonarIssue = { key: "1", rule: "typescript:S1", type: "CODE_SMELL", message: "Prefer that.", file: "src/a.ts", line: 7 };
@@ -76,11 +78,11 @@ export function createWorld(changes: Partial<World> = {}): World {
   return {
     base: "base-1", versions: { "jest-extended": "4.0.2", typescript: "4.9.5", "ts-jest": "29.1.1" },
     releases: { typescript: { "4.9.5": 900, "5.0.2": 600, "5.9.3": 90, "5.9.4": 2, "6.0.0": 60, "5.10.0-beta.1": 30, "5.8.9": 100 } }, takenBack: ["5.8.9"],
-    analysed: "base-1", issues: [ISSUE], pulls: {}, files: {}, isGitHubAway: false, isNpmAway: false, asked: [], ...changes,
+    analysed: "base-1", issues: [ISSUE], pulls: {}, files: {}, isGitHubAway: false, isNpmAway: false, asked: [], reverts: [], ...changes,
   };
 }
 
-function lookOptions(world: World, base: string | undefined): LookOptions {
+export function lookOptions(world: World, base: string | undefined): LookOptions {
   const online = (what: string): void => {
     world.asked.push(what);
     if (world.isGitHubAway) {
@@ -88,7 +90,18 @@ function lookOptions(world: World, base: string | undefined): LookOptions {
     }
   };
   const git: Git = async (args) => {
-    const { versions } = world;
+    const { versions, reverts } = world;
+    if (args[0] === "log") {
+      return args.includes("-z") ? reverts.map(({ commit, at, undoes }) => `${commit}\n${at}\nRevert "x"\n\nThis reverts commit ${undoes}.\n`).join("\0") : "";
+    }
+    if (args[0] === "merge-base") {
+      return "";
+    }
+    if (args[0] === "diff-tree") {
+      // Every merge changed the same line, and so did every commit that really undoes one.
+      const revert = reverts.find(({ commit }) => args.at(-2) === commit);
+      return revert?.isOpposite === false ? "+other" : "+same";
+    }
     return args.at(-1)!.endsWith(":package.json")
       ? JSON.stringify({ dependencies: Object.fromEntries(Object.entries(versions).map(([name, version]) => [name, `^${version}`])) })
       : JSON.stringify({ lockfileVersion: 3, packages: Object.fromEntries(Object.entries(versions).map(([name, version]) => [`node_modules/${name}`, { version }])) });
@@ -101,13 +114,18 @@ function lookOptions(world: World, base: string | undefined): LookOptions {
       }
       return base ?? world.base!;
     },
-    git, targetRepo: "repo", folderName: "check-command", now: () => NOW,
+    git, targetRepo: "repo", githubRepo: "owner/target", folderName: "check-command", now: () => NOW,
     folders: { use: async () => Promise.reject(new Error("no folder here")) } as ContainerFolders,
     sonar: { latestAnalysis: async () => ({ key: world.analysed, commit: world.analysed }), openIssues: async () => world.issues },
     github: {
       read: async (number) => {
         online(`read ${number}`);
         return pullFrom(number, world.pulls[number] ?? {});
+      },
+      allPulls: async () => {
+        world.asked.push("list");
+        const problem = world.isGitHubAway ? new Error("error connecting to api.github.com") : undefined;
+        return { problem, pulls: problem === undefined ? Object.entries(world.pulls).map(([number, pull]) => pullFrom(Number(number), pull)) : [] };
       },
       openPulls: async () => {
         online("open pulls");
@@ -140,7 +158,7 @@ export async function setUpSolutions(states: (JobState | JobRecord)[], changes: 
   /** Each call stands for a new process, which knows only what is on disk. */
   const start = (testTimeLimitSeconds = 600): Approvals => createApprovals({
     checkpoints: { list: async () => [...records], damaged: async () => damaged.map((jobId) => ({ jobId, reason: "broken" })) },
-    choices, stateFolder, testTimeLimitSeconds, look: (base) => createLook(lookOptions(world, base)), now: () => NOW,
+    choices, stateFolder, githubRepo: "owner/target", testTimeLimitSeconds, look: (base) => createLook(lookOptions(world, base)), now: () => NOW,
     log: { write: async (entry) => void written.push(entry) },
   });
   return { root, stateFolder, world, records, written, choices, start, approvals: start() };

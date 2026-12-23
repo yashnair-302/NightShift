@@ -10,6 +10,8 @@ const TOOLS = new Set(["babel", "cypress", "eslint", "jest", "karma", "playwrigh
 const TOOL_FILES = ["config", "setup", "workspace"];
 const NAMES = new Set([
   "pytest.ini", "setup.cfg", "conftest.py", "tox.ini", "pyproject.toml", "mypy.ini", "ruff.toml", ".coveragerc", "tslint.json", "biome.json",
+  ".golangci.yml", ".golangci.yaml", "clippy.toml", ".clippy.toml", "rustfmt.toml", "phpunit.xml", "phpunit.xml.dist", "phpstan.neon", "phpstan.neon.dist", "psalm.xml",
+  ".rubocop.yml", ".rspec", "checkstyle.xml", "spotbugs-exclude.xml", "directory.build.props", "directory.build.targets", ".flake8", ".pylintrc", "noxfile.py",
 ]);
 const STARTS = [".eslintrc", ".eslintignore", ".babelrc", ".mocharc"];
 

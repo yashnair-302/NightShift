@@ -17,7 +17,7 @@ export async function sleepUntil(until: Date, clock: Clock): Promise<void> {
   }
 }
 
-/** When to try again after a temporary problem: at the reset time if one is known, else after the usual wait. */
-export function resumeTime(resumeAt: Date | undefined, waitSeconds: number, clock: Clock): Date {
-  return resumeAt ?? new Date(clock.now().getTime() + waitSeconds * 1_000);
+/** When to try again after a temporary problem: at the reset time if one is known, else after the usual wait, which `mostWaitMs` can shorten. */
+export function resumeTime({ resumeAt, mostWaitMs = Infinity }: { resumeAt?: Date | undefined; mostWaitMs?: number | undefined }, waitSeconds: number, clock: Clock): Date {
+  return resumeAt ?? new Date(clock.now().getTime() + Math.min(waitSeconds * 1_000, mostWaitMs));
 }

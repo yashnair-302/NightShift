@@ -122,10 +122,10 @@ describe("what is solved since then is marked on every page", () => {
       expect(text).toContain("Already solved, nothing to do.");
       expect(text).not.toContain("Update both packages");
       expect(text.split(APPROVE)).toHaveLength(2);
-      // What happened that night stays.
-      for (const mark of ['class="answer"', 'class="boxes"']) {
-        expect(page.split(mark)[1]!.split(/<\/(?:p|ul)>/)[0]).toBe(plain.split(mark)[1]!.split(/<\/(?:p|ul)>/)[0]);
-      }
+      // What happened that night stays. Only the solution that waits for an answer now counts as something that needs the reader.
+      const partOf = (text: string, mark: string) => text.split(mark)[1]!.split(/<\/(?:p|ul)>/)[0]!;
+      expect(partOf(page, 'class="answer"')).toBe(partOf(plain, 'class="answer"').replace(" and nothing was merged", ", 1 suggested solution waits for your answer and nothing was merged"));
+      expect(partOf(page, 'class="boxes"')).toBe(partOf(plain, 'class="boxes"').replace("None needs you", "1 needs you"));
     }
   });
 
@@ -167,7 +167,7 @@ describe("what is solved since then is marked on every page", () => {
     expect(later.pulls).toMatchObject({ 1: { is: "merged" }, 2: { is: "replaced", by: 9, isOld: true }, 4: { is: "open", isOld: true } });
     expect(later.problems["deps-jest-extended"]).toMatchObject({ is: "there", advice: "choose", solution: PAIR, isOld: true });
     // Once GitHub does not answer, it is not asked about every other pull request.
-    expect(helper.world.asked.filter((line) => line.startsWith("read "))).toHaveLength(1);
+    expect(helper.world.asked.filter((line) => line.startsWith("read ") || line === "list")).toEqual(["list"]);
 
     // A closed pull request can be opened again, and then loses its mark.
     Object.assign(helper.world, { isGitHubAway: false, base: "base-1", isNpmAway: false, pulls: {} });
@@ -226,6 +226,35 @@ describe("the section for what was not solved", () => {
     expect(markdown.indexOf("## Not solved")).toBeLessThan(markdown.indexOf("## At a glance"));
   });
 
+  test("open solutions and undone changes count as needing the reader, in the headline, the box, the section and the list of shifts", async () => {
+    const { stateFolder, runsFolder, addShift, pageOf, place, read } = await setUpNights([JEST, refused(DEBT)]);
+    const problems: Marks["problems"] = {
+      "deps-jest-extended": { is: "there", advice: "choose", solution: PAIR }, "debt-a": { is: "there", advice: "choose", solution: { kind: "rule", rule: "checks stay on" } },
+    };
+    await saveMarks(stateFolder, marksWith({ problems }));
+    const answer = "No pull request waits for you, 2 suggested solutions wait for your answer and nothing was merged.";
+    expect(await read()).toContain(answer);
+    const page = visibleText(await pageOf(0));
+    expect(page).toContain("2 Went wrong or took a wait. 2 need you");
+    expect(page).toContain("2 things went wrong or took a wait. Of these, 2 need you.");
+    expect(page).toContain(answer);
+    expect(await readFile(path.join(runsFolder, "index.html"), "utf8")).toContain(answer);
+
+    const undone = [{
+      key: "k", title: "Update a from 1.0.0 to 1.1.0", what: "Updates the package a.", link: `https://github.com/owner/target/commit/${"a".repeat(40)}`, at: TIME, isSure: true, advice: "choose" as const,
+    }];
+    await saveMarks(stateFolder, marksWith({ problems, undone }));
+    await writeReport(place);
+    const asked = visibleText(await pageOf(0));
+    expect(asked).toContain("1 undone change waits for your answer");
+    expect(asked).toContain("2 Went wrong or took a wait. 2 need you. 1 undone change needs you too");
+    expect(asked).toContain("You undid this change on ");
+    // Only the newest page asks, because the question is about now.
+    await addShift(24);
+    expect(await pageOf(0)).not.toContain("Changes that you undid");
+    expect(await pageOf(1)).toContain("Changes that you undid");
+  });
+
   test("is left out if there is nothing, and says without a check only what code knows", async () => {
     expect(section(await (await setUpNights([ready(job("debt-1"), 1)])).pageOf(0))).toBe("");
     const { pageOf } = await setUpNights([JEST, failed(job("debt-odd"), "The tests failed.\n\nx")]);
@@ -263,10 +292,10 @@ describe("the section for what was not solved", () => {
 test("the approvals of a shift can be made from its own files", async () => {
   const { stateFolder } = await setUpNights();
   const approvals = createApprovals({
-    checkpoints: createFileCheckpointStore(stateFolder), choices: createChoices(stateFolder), stateFolder, testTimeLimitSeconds: 600, now: () => at(0), log: { write: async () => {} },
+    checkpoints: createFileCheckpointStore(stateFolder), choices: createChoices(stateFolder), stateFolder, githubRepo: "owner/target", testTimeLimitSeconds: 600, now: () => at(0), log: { write: async () => {} },
     look: () => ({
       base: async () => "b", standing: async () => "there", direct: async () => undefined, releases: async () => [], debtJob: async () => undefined,
-      pull: async () => Promise.reject(new Error("away")), pullsOfPeople: async () => [],
+      pull: async () => Promise.reject(new Error("away")), pullsOfPeople: async () => [], history: async () => Promise.reject(new Error("away")),
     }),
   });
   expect((await approvals.list()).open.map(({ state }) => state.job.id)).toEqual(["debt-a"]);

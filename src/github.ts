@@ -58,6 +58,15 @@ export interface RepoFacts {
   isArchived: boolean;
   canPush: boolean;
   defaultBranch: string;
+  isPrivate: boolean;
+}
+
+/** Whose login the GitHub CLI uses. */
+export interface Account {
+  login: string;
+  id: number;
+  /** Null if the account shows none. */
+  name: string | null;
 }
 
 export interface MergeRequest {
@@ -74,12 +83,24 @@ export interface MergeRequest {
  */
 export interface GitHub {
   login(): Promise<string>;
+  account(): Promise<Account>;
+  /** The paths of the files of a branch. GitHub cuts the list of a very large repo. */
+  filesOf(branch: string): Promise<string[]>;
   facts(): Promise<RepoFacts>;
+  /** The languages of the repo and how many bytes of each it holds. */
+  languages(): Promise<Record<string, number>>;
+  /** What is left of the hourly allowance of requests. Asking for it costs none. */
+  allowance(): Promise<{ remaining: number; resetAt: Date }>;
   /** Every pull request from this branch, also closed ones, the latest first. */
   find(branch: string): Promise<PullRequest[]>;
   read(number: number): Promise<PullRequest>;
   /** Every open pull request, whoever made it. */
   openPulls(): Promise<PullRequest[]>;
+  /**
+   * Every pull request, also closed ones, the newest first, but never whether it has a conflict. If a later page fails, the ones
+   * before it still count, and `problem` says what went wrong.
+   */
+  allPulls(): Promise<{ pulls: PullRequest[]; problem: Error | undefined }>;
   /** The files that a pull request changes. The patch is null if GitHub does not send one, for example because it is too long. */
   changedFiles(number: number): Promise<{ path: string; patch: string | null }[]>;
   open(request: { title: string; body: string; branch: string; base: string }): Promise<PullRequest>;
@@ -224,6 +245,14 @@ export function createGitHub({ gh, repo, waitSeconds, clock = systemClock }: Git
 
   return {
     login: async () => text(object(await api("GET", "user"), "the user")["login"], "the login"),
+    async account() {
+      const user = object(await api("GET", "user"), "the user");
+      return { login: text(user["login"], "the login"), id: wholeNumber(user["id"], "the account's number"), name: optional(user["name"], "the account's name", text) };
+    },
+    async filesOf(branch) {
+      const answer = object(await api("GET", inRepo(`git/trees/${encodeURIComponent(branch)}?recursive=1`)), "the files");
+      return list(answer["tree"], "the list of files").filter(({ type }) => type === "blob").map((entry) => text(entry["path"], "a file's name"));
+    },
     async facts() {
       const answer = object(await api("GET", `repos/${repo}`), "the repo");
       return {
@@ -231,7 +260,16 @@ export function createGitHub({ gh, repo, waitSeconds, clock = systemClock }: Git
         isArchived: flag(answer["archived"], "archived"),
         canPush: object(answer["permissions"], "permissions")["push"] === true,
         defaultBranch: text(answer["default_branch"], "the default branch"),
+        isPrivate: answer["private"] === true,
       };
+    },
+    async languages() {
+      const answer = object(await api("GET", inRepo("languages")), "the languages");
+      return Object.fromEntries(Object.entries(answer).map(([name, bytes]) => [name, wholeNumber(bytes, "the size of a language")]));
+    },
+    async allowance() {
+      const core = object(object(object(await api("GET", "rate_limit"), "the allowance")["resources"], "the resources")["core"], "the core allowance");
+      return { remaining: wholeNumber(core["remaining"], "what remains"), resetAt: new Date(wholeNumber(core["reset"], "the reset time") * 1_000) };
     },
     async find(branch) {
       const head = encodeURIComponent(`${repo.split("/")[0]}:${branch}`);
@@ -240,6 +278,20 @@ export function createGitHub({ gh, repo, waitSeconds, clock = systemClock }: Git
     },
     read: async (number) => pullRequestFrom(object(await api("GET", inRepo(`pulls/${number}`)), "the pull request")),
     openPulls: async () => (await pages("pulls?state=open")).map(pullRequestFrom),
+    async allPulls() {
+      const pulls: PullRequest[] = [];
+      try {
+        for (let page = 1; ; page += 1) {
+          const found = list(await api("GET", inRepo(`pulls?state=all&sort=created&direction=desc&per_page=${PAGE_SIZE}&page=${page}`)), "the pull requests");
+          pulls.push(...found.map(pullRequestFrom));
+          if (found.length < PAGE_SIZE) {
+            return { pulls, problem: undefined };
+          }
+        }
+      } catch (error) {
+        return { pulls, problem: error as Error };
+      }
+    },
     changedFiles: async (number) => (await pages(`pulls/${number}/files`)).map(({ filename, patch }) => ({
       path: text(filename, "a changed file's name"), patch: optional(patch, "a changed file's patch", text),
     })),

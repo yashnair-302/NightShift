@@ -1,6 +1,7 @@
 import { OmegaRuntime, ProviderRegistry, type ModelProvider, type ModelUsage } from "@future-agi/omega-core";
 import { resumeTime, systemClock, type Clock } from "./clock.ts";
-import { pauseUntil } from "./shift-over.ts";
+import { isJobStep, resumedDetail } from "./limit-pause.ts";
+import { pauseUntil, ShiftOver } from "./shift-over.ts";
 import type { StepLog, StepLogEntry } from "./step-log.ts";
 import { TemporaryProblem } from "./temporary-problem.ts";
 
@@ -16,6 +17,8 @@ export interface AgentOptions {
   clock?: Clock;
   /** The shift's end time. A pause that would last longer ends there with a ShiftOver. */
   endsAt?: Date;
+  /** A pause that would last longer than until then is not begun, and the question ends with a ShiftOver at once. */
+  waitsUntil?: Date;
   /** Runs before every question, and throws if the agent may not be asked. */
   beforeAsking?: () => void;
 }
@@ -56,7 +59,7 @@ function sumOf(runs: readonly ModelRun[]): Record<string, unknown> {
 
 /** An Omega agent without tools. A usage limit is waited out, and the same question is asked again. */
 export function createAgent(options: AgentOptions): AskAgent {
-  const { id, name, instructions, provider, log, waitSeconds, clock = systemClock, endsAt, beforeAsking = () => {} } = options;
+  const { id, name, instructions, provider, log, waitSeconds, clock = systemClock, endsAt, waitsUntil, beforeAsking = () => {} } = options;
 
   const askOnce = async (input: string): Promise<({ answer: string } | { failure: unknown }) & { runs: ModelRun[] }> => {
     // Omega may wrap an error, so the provider's own one is kept to tell a pause from a failure.
@@ -104,10 +107,14 @@ export function createAgent(options: AgentOptions): AskAgent {
       if (!(failure instanceof TemporaryProblem)) {
         throw failure;
       }
-      const until = resumeTime(failure.resumeAt, waitSeconds, clock);
+      const until = resumeTime(failure, waitSeconds, clock);
+      if (waitsUntil !== undefined && until > waitsUntil) {
+        throw new ShiftOver(`it would have to wait until ${until.toISOString()}`);
+      }
+      const from = clock.now().toISOString();
       await log.write({ ...logged, event: "paused", detail: failure.message, data: { until: until.toISOString() } });
       await pauseUntil(until, clock, endsAt);
-      await log.write({ ...logged, event: "resumed" });
+      await log.write({ ...logged, event: "resumed", ...resumedDetail(failure.message, { from, to: clock.now().toISOString(), isJob: isJobStep(logged) }) });
     }
   };
 }

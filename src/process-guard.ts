@@ -7,15 +7,15 @@ const run = promisify(execFile);
 const TRIES = 20;
 
 /**
- * Stops every process whose command line holds the run id, and the processes they started. A process is
- * stopped only while it still has the start time seen in the list, so a reused id is left alone. The run id
- * travels in a variable, or this script would find itself. Prints how many processes held the run id.
+ * Stops the processes that `choose` puts into `$found`, and the processes they started. A process is stopped only while it still
+ * has the start time seen in the list, so a reused id is left alone. What to look for travels in a variable, or a script could
+ * find itself by its own command line. Prints how many processes were found.
  */
-const WINDOWS_SCRIPT = `
+export const stopScript = (choose: string): string => `
 $ErrorActionPreference = 'Stop'
 trap { [Console]::Error.Write($_.Exception.Message); exit 1 }
 $all = @(Get-CimInstance Win32_Process)
-$found = @($all | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:NIGHTSHIFT_RUN_ID) })
+${choose}
 $queue = New-Object System.Collections.Queue
 foreach ($item in $found) { $queue.Enqueue($item) }
 $seen = @{}
@@ -36,20 +36,30 @@ while ($queue.Count -gt 0) {
 [Console]::Out.Write($found.Count)
 `;
 
-async function stopOnWindows(runId: string): Promise<number> {
+const RUN_SCRIPT = stopScript("$found = @($all | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:NIGHTSHIFT_RUN_ID) })");
+
+export type AskWindows = (script: string, variables: Record<string, string>, problem?: string) => Promise<string>;
+
+/** Runs one of our own scripts about processes and returns what it printed. `problem` says what did not work if it fails. */
+export const askWindows: AskWindows = async (script, variables, problem = "Cannot list the running processes") => {
   const powershell = path.join(
     process.env["SystemRoot"] ?? "C:\\Windows",
     "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
   );
-  const encoded = Buffer.from(WINDOWS_SCRIPT, "utf16le").toString("base64");
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
   const { stdout } = await run(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
-    env: { ...process.env, NIGHTSHIFT_RUN_ID: runId },
+    env: { ...process.env, ...variables },
     windowsHide: true,
     timeout: 60_000,
   }).catch((cause: Error & { stderr?: string }) => {
     // The error's own message is the whole encoded script, which helps nobody.
-    throw new Error(`Cannot list the running processes: ${cause.stderr?.trim() || "PowerShell failed"}`);
+    throw new Error(`${problem}: ${cause.stderr?.trim() || "PowerShell failed"}`);
   });
+  return stdout;
+};
+
+async function stopOnWindows(runId: string): Promise<number> {
+  const stdout = await askWindows(RUN_SCRIPT, { NIGHTSHIFT_RUN_ID: runId });
   if (!/^\d+$/.test(stdout.trim())) {
     throw new Error(`Cannot list the running processes: ${stdout}`);
   }

@@ -170,8 +170,8 @@ describe("a normal night", () => {
     const wrong = part(page, "What went wrong");
     for (const words of [
       "Given up without a pull request: Drop the old login. Something went wrong during this work. The technical details are in report.md.",
-      "NightShift stopped unexpectedly and was started again.", "NightShift was not running for a while.", "NightShift waited for 5 min. The AI",
-      "usage limit was reached.",
+      "NightShift stopped unexpectedly and was started again.", "NightShift was not running for a while.", "The AI usage limit was reached. NightShift waited from ",
+      " and then went on with the same job.",
     ]) {
       expect(wrong).toContain(words);
       expect(issue).toContain(words);

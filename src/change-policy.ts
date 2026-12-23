@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import { updatesOf, type Job, type PackageUpdate } from "./job.ts";
+import { updatesOf, type Job, type PackagePlace, type PackageUpdate } from "./job.ts";
+import { isPartFile, isRecipeFile, type Project } from "./project.ts";
 import { countDisabledTests, countTests, findNewHiding, isInstalled, isTestFile } from "./test-words.ts";
 
 export interface ChangedFile {
@@ -16,12 +17,14 @@ export interface PolicyContext {
    * when there is no change yet, because the rules about the text of a file then check nothing.
    */
   readFile?: (path: string, side: "old" | "new") => Promise<string | undefined>;
+  /** Names the package files of other tools than npm. Without it there are none. */
+  project?: Pick<Project, "parts"> | undefined;
 }
 
 /** Files of npm and other package managers, anywhere in the repo. */
 export const PACKAGE_FILE = /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/i;
 /** Files that a package manager writes, so nobody reads or writes them by hand. */
-export const LOCKFILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/i;
+export const LOCKFILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|composer\.lock|Gemfile\.lock|go\.sum|packages\.lock\.json)$/i;
 const DELETED = "000000";
 const MANIFEST = "package.json";
 const LOCKFILE = "package-lock.json";
@@ -120,8 +123,41 @@ async function manifestProblem(updates: readonly PackageUpdate[], readFile: Poli
   return updates.map((update) => versionProblem(update, before, after)).find((problem) => problem !== undefined);
 }
 
+/** An update with another tool than npm changes only the package files of its own recipe in its own folder. The tool wrote them, and no model did. */
+async function placeProblem(files: readonly ChangedFile[], place: PackagePlace, { project, readFile }: PolicyContext): Promise<string | undefined> {
+  const part = project?.parts.find(({ id, folder }) => id === place.recipe && folder === place.folder);
+  if (part === undefined) {
+    return `the package files of ${place.tool} are not known any more`;
+  }
+  const isPackageFile = (path: string): boolean => PACKAGE_FILE.test(path) || isRecipeFile(project!, path);
+  const outside = files.find(({ path }) => isPackageFile(path) && !isPartFile(part, path));
+  if (outside !== undefined) {
+    return `${outside.path} was changed, but this job may only change the package files of ${place.tool}${place.folder === "" ? "" : ` in ${place.folder}`}`;
+  }
+  const deleted = files.find(({ path, mode }) => isPartFile(part, path) && mode === DELETED);
+  if (deleted !== undefined) {
+    return `${deleted.path} was deleted`;
+  }
+  // A tool may write a lockfile that was not there, but it never adds a list of packages.
+  for (const { path } of files.filter((file) => isPartFile({ ...part, recipe: { ...part.recipe, files: part.recipe.files.slice(0, 1) } }, file.path))) {
+    if (readFile !== undefined && (await readFile(path, "old")) === undefined) {
+      return `the package file ${path} was added`;
+    }
+  }
+  return undefined;
+}
+
 /** A package file may change only in a package job, and only as that job says. */
-async function packageProblem(files: readonly ChangedFile[], { job, readFile }: PolicyContext): Promise<string | undefined> {
+async function packageProblem(files: readonly ChangedFile[], context: PolicyContext): Promise<string | undefined> {
+  const { job, readFile, project } = context;
+  const place = job?.package?.kind === "update" ? job.package.place : undefined;
+  if (place !== undefined) {
+    return placeProblem(files, place, context);
+  }
+  const ofRecipe = project === undefined ? undefined : files.find(({ path }) => isRecipeFile(project, path));
+  if (ofRecipe !== undefined) {
+    return `${ofRecipe.path} was changed, but only a package job may change a package file`;
+  }
   const changed = files.filter(({ path }) => PACKAGE_FILE.test(path));
   if (changed.length === 0) {
     return undefined;
@@ -192,7 +228,8 @@ async function textProblem(files: readonly ChangedFile[], readFile: NonNullable<
     if (hiding !== undefined) {
       return `${file.path} adds "${hiding}", which hides a problem instead of solving it`;
     }
-    const problem = isTestFile(file.path) ? testProblem(file) : undefined;
+    // Rust keeps many of its tests in the same files as the code.
+    const problem = isTestFile(file.path) || file.path.endsWith(".rs") ? testProblem(file) : undefined;
     if (problem !== undefined) {
       return problem;
     }

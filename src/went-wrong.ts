@@ -1,6 +1,9 @@
+import type { GuardNews } from "./guard-news.ts";
 import { isGroup, type Job, type JobState } from "./job.ts";
+import { tellLimitPause } from "./limit-pause.ts";
 import type { Event, TroubleKind } from "./log-story.ts";
 import { needsDecision, type FinishedJob, type ReportFacts } from "./report-facts.ts";
+import { tellRestart } from "./restart.ts";
 import { nameJob, namesIn, nameWork, quoteSimple, simplify } from "./simple-words.ts";
 
 export interface Trouble {
@@ -20,6 +23,8 @@ type Meaning = Pick<Trouble, "means" | "needsYou" | "act">;
 
 const nothing = (means: string, act = "You do not need to do anything."): Meaning => ({ means, needsYou: false, act });
 const needsYou = (means: string, act: string): Meaning => ({ means, needsYou: true, act });
+
+export const NO_TRY_USED = "A wait does not use up a try.";
 
 const MEANINGS: Record<TroubleKind, Meaning> = {
   crash: nothing("NightShift was not running for a while. It went on from its last saved step."),
@@ -41,6 +46,11 @@ const MEANINGS: Record<TroubleKind, Meaning> = {
   "no brief": nothing("The second try went on without the advice of an AI model."),
   pause: nothing("NightShift waited, and a wait does not use up a try."),
   gap: needsYou("Nothing was written in the log. The computer may have slept, or one step took very long.", "Check that the computer stays awake at night."),
+  "gave up": needsYou(
+    "The shift ended before its end time, and it does not start again by itself.",
+    "Solve what stopped it, which is named in this list, then start a shift again. It goes on with the unfinished job first.",
+  ),
+  "no task": nothing("If the shift is closed or crashes, it stays stopped until a person starts it again.", "Nothing to do, as long as the shift runs to its end."),
   other: nothing("This part of the work failed at that moment, and the shift went on without it."),
 };
 
@@ -80,10 +90,13 @@ export function whyParked({ job, parkReason, reviews = [] }: JobState): string {
   return `${simplify(parkReason, "job", namesIn(job))}${quoteSimple(review?.simple)}`;
 }
 
-function describeParked(one: FinishedJob): Trouble {
+const HAS_SOLUTION = needsYou("There is no change to merge for this work, but there is a suggested solution.", "Decide about it with the approve command.");
+
+function describeParked(one: FinishedJob, hasSolution: boolean): Trouble {
   const { job } = one.state;
   const isOpen = needsDecision(one);
-  const givenUp = isGroup(job) ? GROUP_GIVEN_UP : GIVEN_UP;
+  const withoutSolution = isGroup(job) ? GROUP_GIVEN_UP : GIVEN_UP;
+  const givenUp = hasSolution ? HAS_SOLUTION : withoutSolution;
   return {
     time: null,
     jobId: job.id,
@@ -97,15 +110,25 @@ const afterPlace = (text: string): string => text.slice(text.indexOf(": ") + 2);
 const PAUSE = /^pause of ((?:\d{1,4} h )?\d{1,4} min)/;
 const SILENCE = /^nothing was logged for ((?:\d{1,4} h )?\d{1,4} min)/;
 
+/** Why nothing starts the shift again. The reason itself holds the words of a developer. */
+function tellGaveUp(guard: GuardNews | undefined): string {
+  if (guard?.is !== "gave up") {
+    return "NightShift does not start again by itself, because its own notes for that cannot be read.";
+  }
+  return guard.why === "crashes"
+    ? "NightShift stopped six times in a row soon after its start, so it does not try again by itself."
+    : `NightShift does not start again by itself, because something needs a person. ${simplify(guard.reason, "shift")}`;
+}
+
 /** What happened, in simple words. The text of a line itself never comes out. */
-function describeTrouble({ kind, text }: Event, jobs: readonly Job[]): string {
+function describeTrouble({ kind, text, restart, limit }: Event, jobs: readonly Job[], guard: GuardNews | undefined): string {
   const work = (): string => {
     const id = /^job ([a-z0-9-]{1,100})(?::| is )/.exec(text)?.[1];
     const job = jobs.find((one) => one.id === id);
     return job === undefined ? "One piece of work" : `"${nameJob(job)}"`;
   };
   const texts: Record<TroubleKind, () => string> = {
-    crash: () => "NightShift stopped unexpectedly and was started again.",
+    crash: () => (restart === undefined ? "NightShift stopped unexpectedly and was started again." : tellRestart(restart)),
     stopped: () => `The shift stopped early. ${simplify(text, "shift")}`,
     "cut short": () => "The end time or the spending limit came while NightShift was still busy.",
     timeout: () => (text.includes("the fixer's run: ") ? "The AI ran out of time, so there is no finished change." : "The tests took too long and were stopped."),
@@ -119,8 +142,10 @@ function describeTrouble({ kind, text }: Event, jobs: readonly Job[]): string {
     worktree: () => "An old working copy of the project could not be removed.",
     "no review": () => "The AI reviewer gave no usable answer.",
     "no brief": () => "An AI helper gave no advice for a second try.",
-    pause: () => `NightShift waited${PAUSE.exec(text) === null ? "" : ` for ${PAUSE.exec(text)![1]}`}. ${simplify(afterPlace(text), "pause")}`,
+    pause: () => (limit !== undefined ? tellLimitPause(limit) : `NightShift waited${PAUSE.exec(text) === null ? "" : ` for ${PAUSE.exec(text)![1]}`}. ${simplify(afterPlace(text), "pause")}`),
     gap: () => `NightShift gave no sign of life${SILENCE.exec(text) === null ? "" : ` for ${SILENCE.exec(text)![1]}`}.`,
+    "gave up": () => tellGaveUp(guard),
+    "no task": () => "NightShift could not arrange that this shift starts again by itself.",
     other: () => simplify(text, "shift"),
   };
   // A kind that only a later version knows is still a trouble.
@@ -133,14 +158,20 @@ function describeRejected({ title, attempt, by, reason, simple }: ReportFacts["r
   return `Refused on try ${attempt}: ${work}. ${why}`;
 }
 
-/** Everything that did not go well, in simple words, what needs the reader first and then by time. */
-export function wentWrong({ troubles, rejected, parked, damaged, secondTry, finished, open, unfinished = [] }: ReportFacts): Trouble[] {
+/** Everything that did not go well, in simple words, what needs the reader first and then by time. `solutions` names the jobs with a suggested one. */
+export function wentWrong(
+  { troubles, rejected, parked, damaged, secondTry, finished, open, unfinished = [], guard }: ReportFacts, solutions: ReadonlySet<string> = new Set(),
+): Trouble[] {
   const jobs = [...finished.map(({ state }) => state.job), ...open.map(({ job }) => job), ...unfinished];
   const fixedLater = new Set(secondTry.map(({ state }) => state.job.id));
   const list: Trouble[] = [
     ...damaged.map(({ reason }): Trouble => ({ time: null, what: simplify(reason, "job"), ...simpleMeaningOf("damaged") })),
-    ...parked.map(describeParked),
-    ...troubles.map((event): Trouble => ({ time: event.time, what: describeTrouble(event, jobs), ...(simpleMeaningOf(event.kind) ?? MEANINGS.other) })),
+    ...parked.map((one) => describeParked(one, solutions.has(one.state.job.id))),
+    // The sentence about a restart starts with its own time.
+    ...troubles.map((event): Trouble => ({
+      time: event.restart === undefined ? event.time : null, what: describeTrouble(event, jobs, guard),
+      ...(event.limit === undefined ? simpleMeaningOf(event.kind) ?? MEANINGS.other : nothing(NO_TRY_USED)),
+    })),
     ...rejected.map((rejection): Trouble => ({
       time: null,
       what: describeRejected(rejection, jobs.find(({ id }) => id === rejection.jobId)),

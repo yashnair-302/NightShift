@@ -1,11 +1,14 @@
 import type { Terminal } from "./approve.ts";
 import type { Clock } from "./clock.ts";
-import { createContainer, type Container } from "./docker.ts";
+import { ContainerAway, createContainer, type Container } from "./docker.ts";
 import { createGit, type Git } from "./git.ts";
 import { createGitHub, GitHubRefusal, type GitHub } from "./github.ts";
+import type { GuardSeams } from "./guard.ts";
 import type { Timer } from "./heartbeat.ts";
 import { createProgram } from "./program.ts";
+import { isNotFound, notFound } from "./project.ts";
 import { createRemote, type IsExpectedAddress, type Remote } from "./remote.ts";
+import type { Readiness } from "./guard-decision.ts";
 import type { LockState } from "./state-lock.ts";
 import type { Settings } from "./settings.ts";
 import { SetupError } from "./setup-error.ts";
@@ -26,6 +29,10 @@ export interface TestSeams {
   lockState?: LockState;
   /** Answers instead of a person. */
   terminal?: Terminal;
+  /** The scheduled task, the processes and the keys of a shift that starts again by itself. */
+  guard?: GuardSeams;
+  /** Opens the app's address instead of the user's browser. */
+  openBrowser?: (address: string) => Promise<void>;
 }
 
 export interface Services {
@@ -68,6 +75,9 @@ async function githubProblems({ githubRepo, baseBranch }: Settings, { github, pa
       ...(defaultBranch === baseBranch ? [] : [`the default branch of ${githubRepo} is ${defaultBranch}, but "baseBranch" is ${baseBranch}`]),
     ];
   } catch (error) {
+    if (isNotFound(error)) {
+      return [...problems, `"githubRepo" cannot be read: ${notFound(githubRepo)}`];
+    }
     if (error instanceof GitHubRefusal) {
       return [...problems, `"githubRepo" cannot be read: ${error.message}`];
     }
@@ -75,15 +85,46 @@ async function githubProblems({ githubRepo, baseBranch }: Settings, { github, pa
   }
 }
 
-/** Checks everything that a crew run needs from GitHub and Docker, and reports every problem at once. */
-export async function checkServices(settings: Settings, services: Services): Promise<void> {
+export interface ServiceProblem {
+  text: string;
+  /** False if it can go away by itself, such as a missing connection or a Docker that is still starting. */
+  needsPerson: boolean;
+}
+
+/** Everything that a crew run would miss now, from GitHub and, unless told otherwise, from Docker. */
+export async function findProblems(settings: Settings, services: Services, needsContainer = true): Promise<ServiceProblem[]> {
   const checks = await Promise.allSettled([
     githubProblems(settings, services),
     services.remote.checkAddress().then(() => []),
-    services.container.startedAt().then(() => []),
+    ...(needsContainer ? [services.container.startedAt().then(() => [])] : []),
   ]);
-  const problems = checks.flatMap((check) => (check.status === "fulfilled" ? check.value : [(check.reason as Error).message]));
+  return checks.flatMap((check) => {
+    if (check.status === "fulfilled") {
+      return check.value.map((text) => ({ text, needsPerson: true }));
+    }
+    const error = check.reason as Error;
+    return [{ text: error.message, needsPerson: error instanceof SetupError && !(error instanceof ContainerAway) }];
+  });
+}
+
+const listProblems = (problems: readonly ServiceProblem[]): string => `The crew cannot start:\n${problems.map(({ text }) => `- ${text}`).join("\n")}`;
+
+/** Checks everything that a crew run needs from GitHub and Docker, and reports every problem at once. */
+export async function checkServices(settings: Settings, services: Services): Promise<void> {
+  const problems = await findProblems(settings, services);
   if (problems.length > 0) {
-    throw new SetupError(`The crew cannot start:\n${problems.map((text) => `- ${text}`).join("\n")}`);
+    throw new SetupError(listProblems(problems));
   }
+}
+
+/** One quick look at whether a shift could start now. After the end time only GitHub is needed. */
+export async function lookAtServices(settings: Settings, seams: TestSeams, isClosing: boolean): Promise<Readiness> {
+  // Nothing waits here, because the guard looks again in a minute.
+  const services: Services = { ...createServices(settings, seams), patiently: (work) => work() };
+  const problems = await findProblems(settings, services, !isClosing);
+  const forPerson = problems.filter(({ needsPerson }) => needsPerson);
+  if (forPerson.length > 0) {
+    return { is: "person", reason: listProblems(forPerson) };
+  }
+  return { is: problems.length === 0 ? "ready" : "not yet" };
 }

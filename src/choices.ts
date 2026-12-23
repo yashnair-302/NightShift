@@ -22,6 +22,14 @@ export interface SavedChoice {
   at: string;
 }
 
+/** What was not used stays approved, but for the next shift. */
+export async function keepForNextShift(stateFolder: string): Promise<void> {
+  const choices = createChoices(stateFolder);
+  for (const choice of (await choices.read()).choices.filter((one) => one.choice === "now")) {
+    await choices.save({ ...choice, choice: "next" });
+  }
+}
+
 export interface Choices {
   /** Every choice that can be read, and how many cannot. One that cannot be read counts as no answer. */
   read(): Promise<{ choices: SavedChoice[]; damaged: number }>;

@@ -1,11 +1,15 @@
+import { isJobStep, isLimitPause, type LimitPause } from "./limit-pause.ts";
 import type { RebuildNews, SplitNews } from "./rebuild.ts";
+import { readRestart, type Restart } from "./restart.ts";
 import { amountOr, createTally, type Spent } from "./spending.ts";
 import type { LoggedEntry } from "./step-log.ts";
 import { count, oneLine } from "./text.ts";
 
 const MINUTE_MS = 60_000;
-/** The heartbeat writes every 10 minutes, so a longer silence means that something was wrong. */
-export const LONGEST_GAP_MS = 15 * MINUTE_MS;
+/** The heartbeat writes every minute, so a longer silence means that something was wrong. */
+export const LONGEST_GAP_MS = 5 * MINUTE_MS;
+/** The same for a log from before that, when it wrote every 10 minutes. */
+const LONGEST_OLD_GAP_MS = 15 * MINUTE_MS;
 const REJECTED = "rejected: ";
 const NEEDS_PERSON = "needs a person: ";
 const NO_REVIEW = "no review: ";
@@ -17,13 +21,17 @@ const STOPPED = "the shift stopped: ";
 /** What sort of trouble it was, from which the report tells what it means for a person. */
 export type TroubleKind =
   | "crash" | "stopped" | "cut short" | "timeout" | "fixer" | "scout" | "job" | "damaged" | "unfinished" | "recheck" | "report"
-  | "worktree" | "no review" | "no brief" | "pause" | "gap" | "other";
+  | "worktree" | "no review" | "no brief" | "pause" | "gap" | "gave up" | "no task" | "other";
 
 /** Something that the log shows, with the time of its line. The text may hold someone else's words. */
 export interface Event {
   time: string;
   kind: TroubleKind;
   text: string;
+  /** Absent in older logs and for everything that is no restart. */
+  restart?: Restart;
+  /** Only for a wait for the AI's usage limit. Absent in older saved facts. */
+  limit?: LimitPause;
 }
 
 /** A part of the night, from one line of the log to another. */
@@ -33,6 +41,10 @@ export interface Span {
   end: string;
   /** For a job, `jobOf` reads its id and its end from this. */
   label: string;
+  /** Who started the shift again and why it had stopped. Absent in older logs. */
+  restart?: Restart;
+  /** Only for a wait for the AI's usage limit. Absent in older saved facts. */
+  limit?: LimitPause;
   /** What the shift noted about the end of a job. Absent in older saved facts. */
   reason?: string;
   /** The important steps of a job in this part of the night. Absent in older saved facts. */
@@ -94,6 +106,31 @@ export function goneTime(entries: readonly LoggedEntry[]): number {
   return entries.filter(({ event }) => event === "restarted").reduce((sum, { data }) => sum + (amountOr(data?.["goneMs"]) ?? 0), 0);
 }
 
+/** The last line that the shift itself wrote. What the guard or a person noted after its end is no sign of life. */
+export const lastSignIn = (entries: readonly LoggedEntry[]): string | undefined => entries.findLast((entry) => !isFromOutside(entry))?.time;
+
+/** Lines that the guard, the app or a person wrote and not the shift itself. */
+function isFromOutside({ event }: LoggedEntry): boolean {
+  return event === "guard" || event === "setting";
+}
+
+const RUNS_UNTIL = "the shift runs until ";
+
+/** What a restart line tells, with what the lines around it say about the work. */
+function restartAt(entries: readonly LoggedEntry[], index: number): { restart?: Restart } {
+  const { time, data } = entries[index]!;
+  const known = readRestart(data);
+  if (known === undefined) {
+    return {};
+  }
+  const until = entries.find(({ detail }) => detail?.startsWith(RUNS_UNTIL) === true)?.detail?.slice(RUNS_UNTIL.length);
+  const hadJob = entries.slice(0, index).findLast((entry) => isJobLine(entry) || entry.event === "restarted");
+  const next = hadJob !== undefined && hadJob.event === "started" ? "job" : "work";
+  const isOver = until !== undefined && Date.parse(until) <= Date.parse(time);
+  const stoppedAt = new Date(Date.parse(time) - (amountOr(data?.["goneMs"]) ?? 0)).toISOString();
+  return { restart: { ...known, stoppedAt, startedAt: time, to: isOver ? "close" : next } };
+}
+
 /** Each pause, from its own line to the next one that is no heartbeat. */
 function pausesIn(entries: readonly LoggedEntry[]): { entry: LoggedEntry; end: LoggedEntry; isOpen: boolean }[] {
   const lines = entries.filter(({ event }) => event !== "heartbeat");
@@ -103,23 +140,39 @@ function pausesIn(entries: readonly LoggedEntry[]): { entry: LoggedEntry; end: L
   });
 }
 
+/** What a wait for the usage limit was, or nothing for any other pause. */
+function limitIn(entry: LoggedEntry, end: LoggedEntry, isOpen: boolean): { limit?: LimitPause } {
+  if (!isLimitPause(entry.detail ?? "")) {
+    return {};
+  }
+  const how = end.event === "resumed" ? "went on" : "cut off";
+  return { limit: { from: entry.time, to: end.time, end: isOpen ? "open" : how, isJob: isJobStep(entry) } };
+}
+
 function describePauses(entries: readonly LoggedEntry[]): Event[] {
   return pausesIn(entries).map(({ entry, end, isOpen }) => {
     const length = duration(timeOf(end) - timeOf(entry));
     const note = isOpen ? ", with no line after it" : "";
-    return { time: entry.time, kind: "pause", text: `pause of ${length}${note} (${entry.jobId}, ${entry.step}): ${entry.detail ?? "no reason given"}` };
+    return { time: entry.time, kind: "pause", text: `pause of ${length}${note} (${entry.jobId}, ${entry.step}): ${entry.detail ?? "no reason given"}`, ...limitIn(entry, end, isOpen) };
   });
 }
 
+const isBeat = ({ event }: LoggedEntry): boolean => event === "heartbeat";
+/** The heartbeats of every minute start with these words, and older ones do not. */
+const isFrequent = (beat: LoggedEntry | undefined): boolean => beat?.detail?.startsWith("NightShift ") === true;
+
 /** The long silences. A restart already names its own gap. */
 function gapsIn(entries: readonly LoggedEntry[]): { start: string; end: string; text: string }[] {
+  // A log may hold both kinds, if a newer version went on with the shift. Before the first one, that one counts.
+  let isNew = isFrequent(entries.find(isBeat));
   return entries.flatMap((entry, index) => {
     const before = entries[index - 1];
-    if (before === undefined || entry.event === "restarted") {
+    isNew = before !== undefined && isBeat(before) ? isFrequent(before) : isNew;
+    if (before === undefined || entry.event === "restarted" || isFromOutside(entry)) {
       return [];
     }
     const gap = timeOf(entry) - timeOf(before);
-    return gap > LONGEST_GAP_MS ? [{ start: before.time, end: entry.time, text: `nothing was logged for ${duration(gap)}` }] : [];
+    return gap > (isNew ? LONGEST_GAP_MS : LONGEST_OLD_GAP_MS) ? [{ start: before.time, end: entry.time, text: `nothing was logged for ${duration(gap)}` }] : [];
   });
 }
 
@@ -152,6 +205,11 @@ function describeFailure(entry: LoggedEntry): Omit<Event, "time"> | undefined {
   if (event === "restarted") {
     return { kind: "crash", text: `crash or stop: ${detail}` };
   }
+  if (event === "guard") {
+    const kinds = new Map<unknown, TroubleKind>([["gave up", "gave up"], ["damaged", "gave up"], ["no task", "no task"]]);
+    const kind = kinds.get(entry.data?.["is"]);
+    return kind && { kind, text: detail };
+  }
   if (event === "unfinished") {
     return jobId === "shift" ? { kind: "cut short", text: `stopped by the end time or the cap: ${detail}` } : undefined;
   }
@@ -181,9 +239,12 @@ function badRunsIn(entries: readonly LoggedEntry[]): Event[] {
 /** Everything that went wrong, oldest first. The reporter runs after the shift and is told about elsewhere. */
 export function troublesIn(all: readonly LoggedEntry[]): Event[] {
   const entries = all.filter(({ jobId }) => jobId !== "reporter");
-  const failures = entries.flatMap((entry) => {
-    const failure = describeFailure(entry);
-    return failure === undefined ? [] : [{ time: entry.time, ...failure }];
+  const lastRestart = entries.findLastIndex(({ event }) => event === "restarted");
+  const failures = entries.flatMap((entry, index): Event[] => {
+    // Once the shift runs again, it does not matter any more that it could not start by itself.
+    const isHistory = entry.event === "guard" && index < lastRestart;
+    const failure = isHistory ? undefined : describeFailure(entry);
+    return failure === undefined ? [] : [{ time: entry.time, ...failure, ...(entry.event === "restarted" ? restartAt(entries, index) : {}) }];
   });
   const gaps = gapsIn(entries).map(({ start, text }): Event => ({ time: start, kind: "gap", text }));
   return [...failures, ...badRunsIn(entries), ...describePauses(entries), ...gaps]
@@ -348,13 +409,13 @@ function jobSpans(entries: readonly LoggedEntry[]): Span[] {
 
 /** The night in parts, by the time they started: the jobs, and when nothing went on. */
 export function timelineIn(all: readonly LoggedEntry[]): Span[] {
-  const entries = all.filter(({ jobId }) => jobId !== "reporter");
-  const pauses = pausesIn(entries).map(({ entry, end }): Span => ({
-    kind: "pause", start: entry.time, end: end.time, label: `pause: ${entry.detail ?? "no reason given"}`,
+  const entries = all.filter(({ jobId, event }) => jobId !== "reporter" && event !== "guard");
+  const pauses = pausesIn(entries).map(({ entry, end, isOpen }): Span => ({
+    kind: "pause", start: entry.time, end: end.time, label: `pause: ${entry.detail ?? "no reason given"}`, ...limitIn(entry, end, isOpen),
   }));
-  const restarts = entries.filter(({ event }) => event === "restarted").map(({ time, data, detail }): Span => {
+  const restarts = entries.flatMap(({ event, time, data, detail }, index): Span[] => {
     const start = new Date(Date.parse(time) - (amountOr(data?.["goneMs"]) ?? 0)).toISOString();
-    return { kind: "restart", start, end: time, label: detail ?? "started again" };
+    return event === "restarted" ? [{ kind: "restart", start, end: time, label: detail ?? "started again", ...restartAt(entries, index) }] : [];
   });
   const gaps = gapsIn(entries).map(({ start, end, text }): Span => ({ kind: "gap", start, end, label: text }));
   return [...jobSpans(entries), ...pauses, ...restarts, ...gaps].toSorted((one, other) => Date.parse(one.start) - Date.parse(other.start));

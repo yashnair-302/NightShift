@@ -46,11 +46,22 @@ export type SolvingUpdate = {
   level: UpdateLevel;
 };
 
+/** The same change once more, although a person undid it. It belongs to exactly one undoing, so a second one asks anew. */
+export type Again = {
+  kind: "again";
+  /** The commit that undid it, and when. */
+  undo: string;
+  at: string;
+  /** The package it is about, if the undone change updated several. */
+  package?: string;
+};
+
 /** What may help a job that the crew could not solve. Only code chooses one, from this list. */
 export type Solution =
   | { kind: "together"; packages: SolvingUpdate[] }
   | { kind: "rule"; rule: RuleName }
-  | { kind: "time"; seconds: number };
+  | { kind: "time"; seconds: number }
+  | Again;
 
 /** The solution that a person approved, in the job that uses it. */
 export type Approved = {
@@ -71,7 +82,7 @@ function isSolvingUpdate(value: unknown): value is SolvingUpdate {
 
 /** Whether a value read from a file is a solution that this code could have chosen. */
 export function isSolution(value: unknown): value is Solution {
-  const { kind, packages, rule, seconds } = (value ?? {}) as Record<string, unknown>;
+  const { kind, packages, rule, seconds, undo, at, package: name } = (value ?? {}) as Record<string, unknown>;
   switch (kind) {
     case "together":
       return Array.isArray(packages) && packages.length === 2 && packages.every(isSolvingUpdate);
@@ -79,6 +90,8 @@ export function isSolution(value: unknown): value is Solution {
       return typeof rule === "string" && Object.hasOwn(RULES, rule);
     case "time":
       return Number.isSafeInteger(seconds) && (seconds as number) >= 1 && (seconds as number) <= LONGEST_TEST_SECONDS;
+    case "again":
+      return typeof undo === "string" && /^[0-9a-f]{40}$/.test(undo) && typeof at === "string" && !Number.isNaN(Date.parse(at)) && (name === undefined || isPackageName(name));
     default:
       return false;
   }
@@ -97,6 +110,8 @@ function contentsOf(solution: Solution): unknown[] {
       return [solution.kind, ...solution.packages.toSorted((one, other) => compareText(one.name, other.name)).map(({ name, to }) => [name, to])];
     case "rule":
       return [solution.kind, RULES[solution.rule].task];
+    case "again":
+      return [solution.kind, solution.undo, solution.package ?? ""];
     default:
       return [solution.kind, solution.seconds];
   }

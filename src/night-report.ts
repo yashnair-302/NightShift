@@ -11,6 +11,8 @@ import { writeMarkdown, type Paragraph } from "./report.ts";
 import { checkParagraph, reporterData } from "./reporter.ts";
 import type { SeenPulls } from "./approvals.ts";
 import { readMarks, type Marks } from "./marks.ts";
+import { questionsIn } from "./not-solved.ts";
+import type { Questions } from "./sentences.ts";
 import { earlierFolders, FACTS_FILE, factsText, publicFacts, readEarlier, readSaved } from "./shift-folders.ts";
 import { endsWork } from "./shift-over.ts";
 import { readShift } from "./shift-record.ts";
@@ -30,7 +32,7 @@ export const saveRecheck = (folder: string, time: Date, pullRequests: readonly P
 /** An earlier paragraph is about older facts, for example from before a restart. */
 export const forgetParagraph = (folder: string): Promise<void> => rm(path.join(folder, PARAGRAPH_FILE), { force: true });
 
-async function readParagraph(folder: string): Promise<Paragraph> {
+export async function readParagraph(folder: string): Promise<Paragraph> {
   const { text, why } = ((await readJson(path.join(folder, PARAGRAPH_FILE))) ?? {}) as Record<string, unknown>;
   if (typeof text === "string") {
     return { text };
@@ -42,6 +44,8 @@ export interface WrittenReport {
   /** The place of `report.md`. */
   file: string;
   facts: ReportFacts;
+  /** What waits for an answer in the approve command. */
+  questions: Questions;
   /** The pages that could not be written, and why. */
   problems: string[];
 }
@@ -82,6 +86,10 @@ async function listEarlier(place: ReportPlace, newest: string | undefined, attem
   }
   return shifts;
 }
+
+/** An earlier shift asks only about its own work. */
+const withQuestions = (shift: ListedShift, marks: Marks | undefined): ListedShift =>
+  (shift.facts === undefined ? shift : { ...shift, questions: questionsIn(shift.facts, marks, false) });
 
 const writeIndex = (place: ReportPlace, shifts: readonly ListedShift[], attempt: Attempt): Promise<void> =>
   attempt(INDEX_PAGE, () => writePublic(path.join(place.runsFolder, INDEX_PAGE), writeIndexPage(shifts)));
@@ -136,9 +144,10 @@ export async function writeReport(place: ReportPlace): Promise<WrittenReport> {
   const { folder } = facts.record;
   const earlier = await listEarlier(place, folder, attempt);
   await writeOldPages(place, earlier, { marks, newest: folder }, attempt);
-  await writeIndex(place, [{ folder, facts }, ...earlier], attempt);
+  const questions = questionsIn(facts, marks);
+  await writeIndex(place, [{ folder, facts, questions }, ...earlier.map((one) => withQuestions(one, marks))], attempt);
   await logProblems(path.dirname(file), problems, place.now);
-  return { file, facts, problems };
+  return { file, facts, questions, problems };
 }
 
 /** Writes the pages of every shift again, also of those from before there were pages. Without any shift there is only the list. */
@@ -154,7 +163,7 @@ export async function writeDashboard(place: ReportPlace): Promise<{ index: strin
   const newest = all.find(({ facts }) => facts !== undefined);
   await writeOldPages(place, all.filter((one) => one === newest), { marks }, attempt);
   await writeOldPages(place, all.filter((one) => one !== newest), { marks, newest: newest?.folder }, attempt);
-  await writeIndex(place, all, attempt);
+  await writeIndex(place, all.map((one) => withQuestions(one, marks)), attempt);
   return { index: path.join(place.runsFolder, INDEX_PAGE), problems };
 }
 

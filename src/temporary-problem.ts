@@ -8,10 +8,13 @@ const FIRST_WAIT_MS = 10_000;
 export class TemporaryProblem extends Error {
   override name = "TemporaryProblem";
   readonly resumeAt: Date | undefined;
+  /** The usual wait is not longer than this, because the problem must end any moment. */
+  readonly mostWaitMs: number | undefined;
 
-  constructor(message: string, resumeAt?: Date) {
+  constructor(message: string, resumeAt?: Date, mostWaitMs?: number) {
     super(message);
     this.resumeAt = resumeAt;
+    this.mostWaitMs = mostWaitMs;
   }
 }
 

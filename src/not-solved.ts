@@ -6,8 +6,10 @@ import { findCause, isUnsolved } from "./cause.ts";
 import type { JobState } from "./job.ts";
 import type { Marks, ProblemMark } from "./marks.ts";
 import type { ReportFacts } from "./report-facts.ts";
-import { nameJob, shownName } from "./simple-words.ts";
-import { RULES, type Solution } from "./solution.ts";
+import type { Questions } from "./sentences.ts";
+import { nameJob, shownName, USES_OLDER } from "./simple-words.ts";
+import { spokenDay, spokenTime } from "./local-time.ts";
+import { RULES, type Again, type Solution } from "./solution.ts";
 import { whyParked } from "./went-wrong.ts";
 
 export const NOT_SOLVED = "Not solved, and what could help";
@@ -18,6 +20,11 @@ const NO_SOLUTION = "No safe solution is known. A person has to do this by hand.
 const NOT_CHECKED = "Not checked again.";
 const YOU_MERGE = "You merge it yourself, so nothing reaches your project without you.";
 const NO_CHANGE = "Then there is again no change to merge, and the try has used some of the AI usage.";
+
+/** The question about a change that a person undid. */
+export const askAgain = ({ at }: Pick<Again, "at">, isSure = true): string => (isSure
+  ? `You undid this change on ${spokenDay(at)}. Do you want to apply it again?`
+  : `This change may have been undone on ${spokenDay(at)}. Do you want to apply it again?`);
 
 /** What a solution does, and what could go wrong with it. */
 export function tellSolution(solution: Solution): { suggestion: string; risk: string } {
@@ -33,6 +40,9 @@ export function tellSolution(solution: Solution): { suggestion: string; risk: st
       risk: `The tests may still take too long. ${NO_CHANGE}`,
     };
   }
+  if (solution.kind === "again") {
+    return { suggestion: askAgain(solution), risk: `What made you undo it may happen again. ${YOU_MERGE}` };
+  }
   const [one, other] = solution.packages.map(({ name, from, to }) => ({ name: shownName(name), from: shownName(from), to: shownName(to) })) as [Record<"name" | "from" | "to", string>, Record<"name" | "from" | "to", string>];
   const major = solution.packages.filter(({ level }) => level === "major").map(({ name }) => shownName(name));
   const size = major.length === 1
@@ -44,8 +54,28 @@ export function tellSolution(solution: Solution): { suggestion: string; risk: st
   };
 }
 
-/** Why the work failed, about the failure that a solution would be for. */
-export const tellProblem = (state: JobState): string => whyParked({ ...state, parkReason: findCause(state, 1).reason });
+/** Why the work failed, about the failure that a solution would be for. `installed` is the lockfile's version of the package that npm asked for. */
+export function tellProblem(state: JobState, installed?: string): string {
+  const text = whyParked({ ...state, parkReason: findCause(state, 1).reason });
+  return installed === undefined ? text : text.replace(USES_OLDER, () => `your project uses ${shownName(installed)}`);
+}
+
+export const UNDONE = "Changes that you undid";
+
+export interface ToldQuestion {
+  key: string;
+  title: string;
+  question: string;
+  what: string;
+  link: string;
+  note: string;
+}
+
+/** The undone changes that wait for an answer or were asked for again. */
+export const tellUndone = (marks: Marks | undefined): ToldQuestion[] => (marks?.undone ?? []).map((one) => ({
+  key: one.key, title: one.title, question: askAgain(one, one.isSure), what: `What it changes: ${one.what}`, link: one.link,
+  note: one.advice === "approved" ? "You said yes. It is made in the next shift, and you merge it yourself." : "To answer, run the approve command. Without a clear yes it is not made again.",
+}));
 
 export interface NotSolved {
   jobId: string;
@@ -99,8 +129,14 @@ export const findNotSolved = ({ parked }: Pick<ReportFacts, "parked">, marks: Ma
   parked.map(({ state }) => state).filter(isUnsolved).map((state) => {
     const { id } = state.job;
     const mark = marks?.problems[id];
-    return { jobId: id, title: nameJob(state.job), problem: tellProblem(state), ...(mark === undefined ? withoutMark(state, marks !== undefined) : readMark(mark)) };
+    return { jobId: id, title: nameJob(state.job), problem: tellProblem(state, mark?.installed), ...(mark === undefined ? withoutMark(state, marks !== undefined) : readMark(mark)) };
   });
+
+/** What waits for an answer in the approve command. Only the newest report asks about undone changes. */
+export const questionsIn = (facts: Pick<ReportFacts, "parked">, marks: Marks | undefined, isNewest = true): Questions => ({
+  solutions: new Set(findNotSolved(facts, marks).filter(({ canApprove }) => canApprove).map(({ jobId }) => jobId)),
+  undone: isNewest ? (marks?.undone ?? []).filter(({ advice }) => advice === "choose").length : 0,
+});
 
 export const isSolvedNow = (marks: Marks | undefined, jobId: string | undefined): boolean => jobId !== undefined && marks?.problems[jobId]?.is === "solved";
 
@@ -113,7 +149,7 @@ export function tellPull(marks: Marks | undefined, number: number): { isDone: bo
   const old = mark === undefined || mark.isOld === true ? ` ${NOT_CHECKED}` : "";
   switch (mark?.is) {
     case "merged":
-      return { isDone: true, text: `Already merged, nothing to do.${old}` };
+      return { isDone: true, text: `${mark.undone === undefined ? "Already merged, nothing to do." : `Merged, and undone on ${spokenTime(mark.undone)}.`}${old}` };
     case "closed":
       return { isDone: true, text: `Closed, nothing to do.${old}` };
     case "replaced":

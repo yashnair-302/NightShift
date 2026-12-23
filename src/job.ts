@@ -40,7 +40,12 @@ export type PackageUpdate = {
   vulnerability: Vulnerability | null;
   /** When the new version was published, or null if npm did not say. */
   releasedAt: string | null;
+  /** Which recipe looks after the package, and where. Absent for npm. Then a tool changes the package files, and Tirion only the code. */
+  place?: PackagePlace;
 };
+
+/** The recipe by its name in the settings, what a reader calls its tool, and the folder of the package files; "" is the top one. */
+export type PackagePlace = { recipe: string; tool: string; folder: string };
 
 /** Updates only the lockfile, with npm and without Tirion, for vulnerable packages that are not direct. */
 export type LockfileUpdate = { kind: "lockfile"; packages: { name: string; severity: Severity }[] };
@@ -77,6 +82,8 @@ export type EarlierTry = {
   secondTry: string;
 };
 
+export type UndoneBefore = { at: string; version: string };
+
 export type Job = {
   id: string;
   title: string;
@@ -102,6 +109,8 @@ export type Job = {
   earlierTry?: EarlierTry;
   /** The solution that a person approved for this work. Only code sets it, and such a job is never merged without a person. */
   approved?: Approved;
+  /** An earlier version of the same update that a person undid. Only code sets it, and only a report and the pull request tell it. */
+  undone?: UndoneBefore;
 };
 
 /** What became of each check of the latest commit, in words. A check that did not run yet is absent. */
@@ -179,6 +188,8 @@ export type JobState = {
   /** The latest fix, written by code for a person to verify. Null if no fix was ever finished. */
   summary: string | null;
   mergeCommit: string | null;
+  /** Absent if the crew merged it. It was merged already when the crew came to that step, so its commit must tell by whom. */
+  mergedBy?: "not sure";
   /** How to undo the merge. */
   undo: string | null;
 };
@@ -198,6 +209,15 @@ function isVulnerability(value: unknown): boolean {
   return isSeverity(severity) && Array.isArray(advisories) && advisories.every((advisory) => typeof advisory === "string");
 }
 
+function isPlace(value: unknown): value is PackagePlace {
+  const { recipe, tool, folder } = (value ?? {}) as Record<string, unknown>;
+  return isText(recipe) && isText(tool) && typeof folder === "string" && !folder.startsWith("/") && !folder.split(/[/\\]/).includes("..");
+}
+
+/** The same package of the same tool in the same folder has the same key, and an npm package has its name. */
+export const packageKey = ({ name, place }: Pick<PackageUpdate, "name" | "place">): string =>
+  (place === undefined ? name : JSON.stringify([place.recipe, place.folder, name]));
+
 /** Whether a value read from a file is a package change that this code could have written. */
 export function isPackageChange(value: unknown): value is PackageChange {
   const fields = (value ?? {}) as Record<string, unknown>;
@@ -212,9 +232,10 @@ export function isPackageChange(value: unknown): value is PackageChange {
     const { packages } = fields;
     return Array.isArray(packages) && packages.length > 0 && packages.every((one) => isPackageChange(one) && one.kind === "update");
   }
-  const { kind, name, from, to, range, level, vulnerability, releasedAt } = fields;
+  const { kind, name, from, to, range, level, vulnerability, releasedAt, place } = fields;
   return kind === "update" && [name, from, to, range].every(isText) && ["patch", "minor", "major"].includes(level as string)
-    && (vulnerability === null || isVulnerability(vulnerability)) && (releasedAt === null || isText(releasedAt));
+    && (vulnerability === null || isVulnerability(vulnerability)) && (releasedAt === null || isText(releasedAt))
+    && (place === undefined || isPlace(place));
 }
 
 /** The direct packages that a job updates: none, one, or those of a group. */
@@ -252,8 +273,8 @@ export const hasFineApproval = ({ approved, mayMergeAlone }: { approved?: unknow
 
 /** Only the known fields that have a value. */
 export function cleanJob({ id, title, instructions, ...rest }: Job): Job {
-  const { mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats, earlierTry, approved } = rest;
-  const optional = Object.entries({ mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats, earlierTry, approved })
+  const { mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats, earlierTry, approved, undone } = rest;
+  const optional = Object.entries({ mayMergeAlone, file, rule, issues, sonarType, risky, package: change, replaces, repeats, earlierTry, approved, undone })
     .filter(([, value]) => value !== undefined);
   return { id, title, instructions, ...Object.fromEntries(optional) };
 }

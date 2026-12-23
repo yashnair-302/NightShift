@@ -32,9 +32,11 @@
   "idleWaitSeconds": 300,
   "flakyCheckSeconds": 900,
   "maxShiftUsd": 10,
-  "maxMergeFiles": 2,
-  "maxMergeLines": 60,
+  "maxMergeFiles": null,
+  "maxMergeLines": null,
   "autoMerge": false,
   "reportIssue": false,
-  "groupSmallUpdates": true
+  "groupSmallUpdates": true,
+  "languages": [],
+  "recipes": {}
 }

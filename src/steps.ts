@@ -136,9 +136,9 @@ export function createSteps(ports: Ports): Record<StepName, Step> {
       if (result.status === "parked") {
         return withParked(state, result);
       }
-      const { mergeCommit, undo } = result;
+      const { mergeCommit, undo, wasMerged } = result;
       const summary = await summaries.write(change, `Merged as ${mergeCommit}. ${undo}`);
-      return { ...withVerdict(state, { passed: true }), outcome: "merged", mergeCommit, undo, summary };
+      return { ...withVerdict(state, { passed: true }), outcome: "merged", mergeCommit, undo, summary, ...(wasMerged === true ? { mergedBy: "not sure" } : {}) };
     },
     park,
     // The step log records this step's outcome; see step-log.ts.

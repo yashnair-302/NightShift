@@ -1,5 +1,5 @@
 import { PACKAGE_FILE } from "./change-policy.ts";
-import { createChangeReader, isSmall, type SizeLimits } from "./diff.ts";
+import { createChangeReader, describeLimits, isSmall, type SizeLimits } from "./diff.ts";
 import type { Git } from "./git.ts";
 import type { JobState, Review } from "./job.ts";
 import type { MergeTry } from "./merge-order.ts";
@@ -28,6 +28,8 @@ export interface ChangeFacts {
   otherFiles: number;
   /** Over the size that may merge by itself. */
   isLarge: boolean;
+  /** There is no such size, so nothing is said about it. */
+  hasNoLimit?: true;
 }
 
 /** What the crew knows about one open pull request. The report is missing if it was not checked again. */
@@ -135,7 +137,7 @@ export async function readChange(git: Git, repo: string, known: Known, limits: S
     const testFiles = paths.filter((path) => !PACKAGE_FILE.test(path) && isTestFile(path)).length;
     return paths.length === 0 ? null : {
       files: size.files, added: size.added, removed: size.removed, binary: size.binaryFiles.length,
-      packageFiles, testFiles, otherFiles: paths.length - packageFiles - testFiles, isLarge: !isSmall(size, limits),
+      packageFiles, testFiles, otherFiles: paths.length - packageFiles - testFiles, ...(describeLimits(limits) === undefined ? { isLarge: false, hasNoLimit: true } : { isLarge: !isSmall(size, limits) }),
     };
   } catch {
     // An old commit may be gone from the repo.

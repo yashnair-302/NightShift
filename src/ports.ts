@@ -95,7 +95,8 @@ export interface Parked {
 }
 
 export type PublishResult = { status: "published"; pullRequest: PullRequestPlace } | Parked;
-export type MergeResult = { status: "merged"; mergeCommit: string; undo: string } | Parked;
+/** `wasMerged`: someone had merged it already, perhaps the crew itself right before a crash. */
+export type MergeResult = { status: "merged"; mergeCommit: string; undo: string; wasMerged?: true } | Parked;
 export type ChecksResult = Verdict & { checks: CheckResults; newIssues?: NewIssues };
 
 export interface PullRequests {
