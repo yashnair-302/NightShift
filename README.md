@@ -5,6 +5,7 @@ A crew of AI agents that looks after a code project while you sleep. It fixes te
 - [What it does](#what-it-does)
 - [How it works](#how-it-works)
 - [How to run it](#how-to-run-it)
+- [A real shift](#a-real-shift)
 - [Try it with an example](#try-it-with-an-example)
 - [Commands](#commands)
 - [Settings](#settings)
@@ -119,6 +120,13 @@ Keep the computer on and awake during the shift. If you only close the window of
 **The saved reports** also work without the app: open `runs/index.html`. Each shift has its own folder there, with the page `report.html`, the same as text in `report.md`, and the full log in `steps.jsonl`.
 
 **To undo a merge,** open its pull request from the section "Merged by NightShift" in the report, press Revert at the bottom, and merge the pull request that GitHub makes from it.
+
+## A real shift
+
+On 23 December 2026, NightShift worked by itself from 4:02 PM to 10:21 PM (Indian time). It ran out of new jobs at 8:07 PM and kept looking for work until the end.
+
+- [The report as a web page](https://yashnair-302.github.io/NightShift/2026-12-23T16-02/report.html), or [as text](runs/2026-12-23T16-02/report.md)
+- [The full log](runs/2026-12-23T16-02/steps.jsonl), exactly as NightShift wrote it. Its times are in UTC, 5 hours 30 minutes behind Indian time.
 
 ## Try it with an example
 
